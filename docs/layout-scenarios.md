@@ -412,9 +412,11 @@ once, so that a push to main builds`. Since 2.27.0 that verb creates the hook wi
 `https://<webhook domain>/webhook/<container name>` (`shop` here) and the fleet's webhook secret,
 sends a ping and says whether the receiver took it. The webhook domain is `[webhook] domain` of
 `bay.fleet.toml`, or `webhook_domain` of the box that runs the container. For a `remote` build it
-is the domain of the build server. The verb needs `github_admin_token` in the vault (see
-[build-pipeline.md](build-pipeline.md#the-push-hook)). A fleet with no token registers the hook by
-hand, in the repo settings, with the same payload URL.
+is the domain of the build server. Since 2.28.0 the verb takes the GitHub token from your `gh`
+login first, so the token stays on your machine. Else it reads `github_admin_token` from the vault,
+for a machine with no `gh` (see [build-pipeline.md](build-pipeline.md#the-push-hook)). Bay never
+stores the token. With neither, register the hook by hand, in the repo settings, with the same
+payload URL.
 
 Where Bay reads the app code, in this order:
 
@@ -594,8 +596,8 @@ steps 3 and 4 runs on the fleet. Each one names it, so it works from any folder:
    `develop` builds: it reaches `eu-2` through the webhook receiver of that box. `eu-2` uses
    `[webhook] domain`, or its own `webhook_domain` (scenario 5 sets one on `infra`). Run
    `bay service add-webhook shop --env staging` once: it creates the GitHub hook
-   `https://<that domain>/webhook/shop-staging` (register it by hand when the fleet has no
-   `github_admin_token`). Staging owns its data: it starts with an empty database.
+   `https://<that domain>/webhook/shop-staging` (register it by hand when there is no `gh` login
+   and no `github_admin_token`). Staging owns its data: it starts with an empty database.
 
 Scenario 11 shows the box and hosts files in more detail.
 
@@ -1395,8 +1397,9 @@ as it is). The compiled file no longer lists the project, so the
 box's webhook receiver gets its service list and image map without it, so a push has no service to build. The `bay up`
 of the removal also stops and disables the build trigger `bay-build@<container>.path` of each
 removed container. The docs make no promise that the old webhook script file on the box is deleted. Remove the GitHub hook
-yourself: `bay service prune-webhooks <owner>/<repo>` lists the hooks that no service claims and deletes
-them on request (it needs `github_admin_token` in the vault). Delete the `bay.toml` from the repo when you
+yourself: `bay service prune-webhooks <owner>/<repo>` lists the hooks under a webhook domain of the fleet
+that no hook target claims, and deletes them on request (it uses your `gh` login, else `github_admin_token`
+in the vault). Delete the `bay.toml` from the repo when you
 no longer want it.
 
 ## What never goes where

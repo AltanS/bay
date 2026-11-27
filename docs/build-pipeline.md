@@ -508,15 +508,46 @@ you must act. Exit 0 when every hook is ok or was made, else 1. A second hook fo
 hook on an old domain for the same container, gets a warning. The verb removes no hook:
 `bay service prune-webhooks` removes the orphans.
 
-**The token.** `github_admin_token` in the vault, as for `prune-webhooks`. It needs write access to
-the webhooks of the repo: the scope `admin:repo_hook` for a classic token, the repository
-permission Webhooks: Read and write for a fine-grained one. The token goes only into the
-`Authorization` header of the calls to `api.github.com`, and the secret only into the body of the
-create or the repair. The verb prints neither. A missing token or secret stops it before any call.
+**The health check and the prune use the same hooks.** Since 2.28.0 `bay validate
+--check-webhook-health` and `bay service prune-webhooks` build their list of expected hooks with
+the same code as this verb, for every pinned project of the fleet. They read every webhook domain
+from `bay.fleet.toml`: `[webhook] domain` and the `webhook_domain` of each box. They no longer read
+`webhook_domain` from `group_vars`.
 
-**By hand.** A fleet with no `github_admin_token` adds the hook in the repo settings, under
-Webhooks: the payload URL above, content type `application/json`, the secret, the push event only.
-GitHub shows the answer to its ping under Recent Deliveries.
+- The health check judges each hook of the env as `add-webhook --check` does. A missing hook,
+  wrong settings, or a last answer other than 200 fail. A hook with no delivery yet is a note. A
+  fleet with no `[webhook]` table gets a warning, and the check skips.
+- An orphan is a hook of the repo whose URL is `https://<domain>/webhook/<name>`, with `<domain>`
+  one of the webhook domains of the fleet, that no current hook target claims. A hook under any
+  other domain is never touched. The health check warns about each orphan. `prune-webhooks
+  <owner>/<repo>` lists them and deletes them after you confirm (`--dry-run` deletes nothing).
+- `prune-webhooks` stops when it cannot tell the hooks of a project (for example, a remote build
+  with no `build_server`). Such a project's hooks would look like orphans.
+
+**The token.** Bay uses your `gh` login first (`gh auth token --hostname github.com`), so the
+token stays on your machine. A fleet can keep `github_admin_token` in the vault for a machine with
+no `gh` login. Bay never stores the token. Since 2.28.0 all three verbs read it this way. Each says
+which source it used, never the value: a line `token: gh login` or `token: vault
+github_admin_token`, and `token_source` (`gh` or `vault`) in the JSON of `add-webhook` and
+`prune-webhooks`. With neither source, the verb stops and names both ways.
+
+`add-webhook` and `prune-webhooks` need write access to the webhooks of the repo. The health check
+needs read access. A classic token needs the scope `repo` or `admin:repo_hook`. A fine-grained
+token needs the repository permission Webhooks: Read and write (Read for the health check). The
+default scopes of `gh auth login` include `repo`. The account must also be allowed to manage the
+hooks of the repo, which on GitHub means an admin of the repo.
+
+When GitHub answers 401, 403 or 404, the error names the source that Bay used. With the `gh`
+login: log in with an account that can write the hooks, or add `github_admin_token` to the vault
+and log out of `gh`. Bay does not try the other source by itself.
+
+The token goes only into the `Authorization` header of the calls to `api.github.com`, and the
+secret only into the body of the create or the repair. The verbs print neither. A missing token or
+secret stops `add-webhook` before any call.
+
+**By hand.** With no `gh` login and no `github_admin_token`, add the hook in the repo settings,
+under Webhooks: the payload URL above, content type `application/json`, the secret, the push event
+only. GitHub shows the answer to its ping under Recent Deliveries.
 
 ## When the repo URL changes
 
@@ -651,8 +682,9 @@ failed build. A failed fetch outside a repo change ends the same way.
    `bay build reset <container>`. A repo change does not reset it (see below).
 6. Remove the hook of the old repo, in its GitHub settings, or with
    `gh api repos/<owner>/<old repo>/hooks` and `gh api -X DELETE repos/<owner>/<old repo>/hooks/<id>`.
-   `bay service prune-webhooks` does not find it: its URL still names a known container. Until
-   it is gone, a push to the old repo starts a build, now of the new repo.
+   `bay service prune-webhooks <owner>/<old repo>` does not find it: its URL is still the URL of
+   a current hook target. Until it is gone, a push to the old repo starts a build, now of the new
+   repo.
 7. The old checkout folder of a local build stays: `/opt/<stack>/builds/shared/<old slug>/`.
    Bay never removes it. When no container builds from it, remove it on the box with
    `sudo rm -rf /opt/<stack>/builds/shared/<old slug>`. The image tags `<image>:<old commit12>`
@@ -732,6 +764,11 @@ matter to Bay. Only the system that builds the image reads it. `bay plan` adds n
 - Run `bay service add-webhook <project> --check`. It reads the hooks of the repo and says, per
   hook, what is wrong and what the receiver answered last. Run it without `--check` to repair the
   hook and ping it (see [The push hook](#the-push-hook)).
+- Run `bay validate --check-webhook-health` to check the hooks of every project of the env at
+  once, with the same rules. Since 2.28.0 it reads the webhook domains from `bay.fleet.toml`. It
+  skips with a warning only when the fleet has no `[webhook]` table.
+- A 401, 403 or 404 from GitHub names the token source (`gh login` or `vault
+  github_admin_token`). Fix that login (see "The token" in [The push hook](#the-push-hook)).
 - Check `docker logs bay-webhook` on the build server (203.0.113.14)
 - Verify the GitHub hook URL is `https://<webhook domain>/webhook/<container name>`, for example
   `https://deploy.example.com/webhook/shop`. The receiver answers a POST only on
@@ -1085,7 +1122,7 @@ emits each one as a separate service, `<project>-<name>`. All of them build
 from one push.
 
 - **One GitHub hook per repo.** Point it at any service of the project, for
-  example `https://<webhook_domain>/webhook/shop`. You do not need a hook for
+  example `https://<webhook domain>/webhook/shop`. You do not need a hook for
   `shop-app` or `shop-worker`.
 - **The receiver fans the push out to the siblings.** The receiver config
   (`webhook-config.json.j2`) gives each service a `siblings` list: the other

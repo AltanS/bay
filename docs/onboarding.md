@@ -67,7 +67,9 @@ needs approval until you run `bay approve`. See **[plan.md](plan.md)**. For an a
 source, the first `bay up` also builds the first image, before it creates the container (since 2.27.0,
 see [plan.md](plan.md#the-first-image)). Then run `bay service add-webhook <project>` once, so that a
 push builds: it creates the GitHub push hook (see
-[build-pipeline.md](build-pipeline.md#the-push-hook)).
+[build-pipeline.md](build-pipeline.md#the-push-hook)). Since 2.28.0 it uses your `gh` login first,
+so the GitHub token stays on your machine. A machine with no `gh` login uses `github_admin_token`
+from the vault. Bay never stores the token.
 
 If you already have a fleet in the older YAML layout, `bay import --fleet <path> --out
 <new path>` writes the new files without changing the old ones. `bay compile` turns
