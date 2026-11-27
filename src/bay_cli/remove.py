@@ -313,6 +313,23 @@ def _check_boxes(
     return True, prediction
 
 
+#: Step kinds that belong to the removed project and leave with it, with no change to bay.toml.
+OWN_STEP_KINDS = ("backup", "job")
+
+
+def _removal_step(step: Mapping[str, Any], name: str) -> dict[str, Any]:
+    """A backup or job step of the removed project, worded for the removal plan."""
+    out = dict(step)
+    if step["kind"] == "job":
+        out["reason"] = (
+            f"scheduled job {step['container']} of {name} is removed; the deploy stops "
+            "its timer and removes its script"
+        )
+    else:
+        out["reason"] = f"{name} leaves: {step['reason']}"
+    return out
+
+
 def make_remove_plan(
     cx: Context,
     name: str,
@@ -473,6 +490,7 @@ def make_remove_plan(
     # The compile without the project must change nothing else.
     box_checked = False
     prediction: dict[str, Any] = {"checked": False, "containers": [], "errors": []}
+    own_steps: list[dict[str, Any]] = []
     pins = {name: target} if target else {}
     drop: dict[str, set[str] | None] = {name: set(envs)} if env is not None else {name: None}
     with planmod.compiled_fleet(cx, pins, cwd=cwd, drop=drop) as comp:
@@ -497,17 +515,40 @@ def make_remove_plan(
                 running=None,
                 owners=comp.owners,
             )
-            # What leaves with the project: its containers, and the owner of a volume it
-            # sets (the entry of volume_owners goes with the project; the files stay).
-            extra = [
-                s
-                for s in diff
-                if not (s["kind"] == "container" and s["action"] == "remove"
-                        and s["container"] in all_names)
-                and not (s["kind"] == "volume" and s["action"] == "update"
-                         and s["risk"] == "safe" and s["container"] in all_names)
-            ]
+            # What leaves with the project: its containers, the owner of a volume it sets
+            # (the entry of volume_owners goes with the project; the files stay), and its
+            # own backup and job entries. The deploy that bay remove runs removes the
+            # backup timers (backup role) and the job timers (deploy_stack role). A
+            # tailnet host needs the headscale and traefik tags, which bay remove does
+            # not run, so it stays a blocker with its own advice.
+            def _own(s: Mapping[str, Any]) -> bool:
+                if s["kind"] == "container":
+                    return s["action"] == "remove" and s["container"] in all_names
+                if s["kind"] == "volume":
+                    return (
+                        s["action"] == "update"
+                        and s["risk"] == "safe"
+                        and s["container"] in all_names
+                    )
+                return s["kind"] in OWN_STEP_KINDS and s.get("project") == name
+
+            extra = [s for s in diff if not _own(s)]
+            own_steps.extend(
+                _removal_step(s, name) for s in diff if s["kind"] in OWN_STEP_KINDS and _own(s)
+            )
             extra += routes.route_steps(current, wanted_data)
+            tailnet = [
+                s for s in extra if s["kind"] == "tailnet_host" and s.get("project") == name
+            ]
+            extra = [s for s in extra if not any(s is t for t in tailnet)]
+            if tailnet:
+                hosts = ", ".join(str(s["resource"]) for s in tailnet)
+                blockers.append(
+                    f"{name} serves tailnet hosts ({hosts}), and bay remove cannot remove "
+                    "their DNS record; remove tailnet_hosts from [deploy.<env>] in the "
+                    "project's bay.toml, run bay up (it removes the DNS record), then run "
+                    "bay remove again"
+                )
             if extra:
                 what = "; ".join(
                     f"{s['kind']} {s['container'] or s['resource']} {s['action']}"
@@ -597,13 +638,15 @@ def make_remove_plan(
         "stale": [],
         "remove": rm,
     }
-    for i, step in enumerate(steps, start=1):
-        step["id"] = f"s{i}"
     if state.dirty and steps:
         blockers.append(
             "the fleet repo has uncommitted changes and a step is destructive; "
             "commit or drop the changes first"
         )
+    # After the box check and the dirty check: both look at container steps only.
+    steps.extend(own_steps)
+    for i, step in enumerate(steps, start=1):
+        step["id"] = f"s{i}"
     sha = planmod.body_sha256(plan)
     plan["plan_sha256"] = sha
     plan["plan_id"] = sha[:12]
