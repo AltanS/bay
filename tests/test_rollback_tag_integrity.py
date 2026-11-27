@@ -389,14 +389,30 @@ def _two_ups(world: dict[str, Path], box: FakeBox) -> tuple[str, str, dict[str, 
     return first, second, prev
 
 
+def _both_images_on_box(
+    monkeypatch: pytest.MonkeyPatch, first: str, second: str
+) -> list[tuple[str, str]]:
+    """The box has both images; since 2.28.0 plain rollback asks before it moves code."""
+    asked: list[tuple[str, str]] = []
+
+    def tags(cx: Any, box_env: str, repo: str) -> dict[str, list[str]]:
+        asked.append((box_env, repo))
+        return {"box-1": sorted([first[:12], second[:12]])}
+
+    monkeypatch.setattr(applymod, "default_tag_lister", tags)
+    return asked
+
+
 def test_rollback_restores_config_and_code(
     world: dict[str, Path], box: FakeBox, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     seen = _code_deploys(monkeypatch, box)
     first, second, prev = _two_ups(world, box)
+    asked = _both_images_on_box(monkeypatch, first, second)
 
     result = cli(world, "rollback", "--json")
     assert result.exit_code == 0, result.output
+    assert asked == [("production", "app/webapp")]  # guard 1: the target image is on the box
     doc = json.loads(result.stdout)
     # Config: the pin moves back and the first commit's bay.toml is compiled.
     assert (doc["commit"], doc["previous_commit"]) == (first, second)
@@ -431,7 +447,8 @@ def test_rollback_freeze_blocks_deploy_until_newer_up(
     import test_track_mode as harness
 
     _code_deploys(monkeypatch, box)
-    first, _, _ = _two_ups(world, box)
+    first, second, _ = _two_ups(world, box)
+    _both_images_on_box(monkeypatch, first, second)
     assert cli(world, "rollback", "--json").exit_code == 0
 
     record = lock_of(world)["envs"]["production"]

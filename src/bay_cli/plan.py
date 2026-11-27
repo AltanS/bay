@@ -2222,6 +2222,80 @@ def running_code(
     return out
 
 
+def running_rows(
+    entries: list[dict[str, Any]], names: Collection[str], pin: str | None = None
+) -> dict[str, list[str]]:
+    """``{container: [commit12, ...]}``: every commit the receipts name, per container.
+
+    Unlike :func:`running_commits`, a container on several boxes keeps one
+    commit per box (sorted, no duplicates). A row with no commit adds nothing.
+    """
+    found: dict[str, set[str]] = {}
+    for entry in entries:
+        receipt = entry.get("receipt")
+        if not isinstance(receipt, Mapping):
+            continue
+        for c in receipt.get("containers") or []:
+            if isinstance(c, Mapping) and c.get("name") in names and c.get("action") != "remove":
+                commit = receipt_row_code(c, pin)[0]
+                if commit:
+                    found.setdefault(str(c["name"]), set()).add(commit)
+    return {name: sorted(commits) for name, commits in found.items()}
+
+
+def rollback_pushed_steps(
+    *,
+    project: str,
+    env: str,
+    in_fleet: bool,
+    pinned_commit: str | None,
+    targets: Mapping[str, str],
+    running: Mapping[str, Sequence[str]],
+) -> list[dict[str, Any]]:
+    """The destructive ``image`` steps of a plain ``bay rollback`` (2.28.0).
+
+    ``targets`` is ``{container: commit}``: where the lock's
+    ``previous.containers`` sends each build container. ``running`` is what the
+    receipt says (:func:`running_rows`). A container whose code is unknown
+    (no commit in the receipt) has no entry, so it gets no step.
+
+    The rollback would move a container away from code that no ``bay up``
+    deployed when its running commit R is
+
+    * a project whose bay.toml lives in the app repo: neither the pinned
+      commit nor the target T;
+    * a project in the fleet (its pin is a fleet commit, ``bay up`` passes no
+      code target): not T.
+
+    A push deployed that code, and the lock does not know it.
+    """
+    pinned = (pinned_commit or "")[:12]
+    steps: list[dict[str, Any]] = []
+    for name in sorted(targets):
+        target = str(targets[name])[:12]
+        pushed = [
+            r
+            for r in running.get(name, ())
+            if r != target and (in_fleet or r != pinned)
+        ]
+        if not pushed:
+            continue
+        steps.append(
+            _step(
+                "image",
+                "update",
+                "destructive",
+                f"the box runs {', '.join(pushed)}, which a push deployed after the last "
+                f"bay up; this rollback moves the code back to {target}; to undo only the "
+                f"last push run bay rollback {env} --project {project} --to <commit>",
+                container=name,
+                project=project,
+                source="box",
+            )
+        )
+    return steps
+
+
 def running_detail(entries: list[dict[str, Any]], names: set[str]) -> list[dict[str, Any]]:
     """For ``bay show``: per box the receipt result, time and this project's containers.
 
@@ -2630,6 +2704,11 @@ class PlanOptions:
     #: Branch mode: order running code against the pin. ``bay rollback`` turns
     #: it off: it moves code backwards on purpose.
     code_order: bool = True
+    #: Plain ``bay rollback`` only (2.28.0): ``{container: commit}``, the code the
+    #: lock's ``previous.containers`` names. The plan adds a destructive ``image``
+    #: step for a container whose running code no ``bay up`` deployed
+    #: (:func:`rollback_pushed_steps`). None for every other verb.
+    rollback_code: Mapping[str, str] | None = None
     #: ``--all-boxes``: a one-project run deploys every box of the box env, as
     #: before 2.13 (no scope, :mod:`bay_cli.scope`).
     all_boxes: bool = False
@@ -3433,6 +3512,21 @@ def project_code(
     diff.steps.extend(
         s for s in code.steps if s["risk"] == "destructive" or s["container"] not in explained
     )
+    if opts.rollback_code:
+        pushed = rollback_pushed_steps(
+            project=proj.name,
+            env=env,
+            in_fleet=proj.in_fleet,
+            pinned_commit=pinned,
+            targets={n: c for n, c in opts.rollback_code.items() if n in built},
+            running=running_rows(receipt_entries, built, pin=code_pin),
+        )
+        diff.steps.extend(pushed)
+        if pushed:
+            code.info.append(
+                "this is a bay rollback: after bay approve, run the same bay rollback "
+                "again (not bay up)"
+            )
     # A build container the box runs with no known commit: no step (there is
     # nothing to compare), but the plan names it. bay up sends a code target
     # for it exactly when it sends one for any build container of the project

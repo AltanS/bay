@@ -5562,6 +5562,14 @@ def test_rollback_code_target_from_lock(
     assert lock_of(world)["envs"]["production"]["previous"] == previous
     _stamp(box, "webapp", bad)  # the fake deploy rewrote the row; the box still runs bad
 
+    # Since 2.28.0 plain rollback asks the box for the target image first, and
+    # the receipt row names the image it runs (a real receipt always does).
+    box.container("webapp")["image"] = f"app/webapp:{bad[:12]}"
+    monkeypatch.setattr(
+        applymod,
+        "default_tag_lister",
+        lambda cx, box_env, repo: {"box-1": sorted([good[:12], bad[:12]])},
+    )
     result = cli(world, "rollback", "--json")
     assert result.exit_code == 0, result.output
     doc = json.loads(result.stdout)

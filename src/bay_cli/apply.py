@@ -2609,6 +2609,9 @@ def _rollback(
                 hint="A rollback needs one earlier bay up for this environment.",
             )
         at, code = str(previous["commit"]), _rollback_code(previous)
+        # Read the box once: guard 1 below and the plan of ``up`` share it.
+        kwargs["read_receipts"] = reader = _ReceiptsOnce(kwargs.get("read_receipts"))
+        _check_target_images(proj, env, code, list_tags=list_tags, reader=reader)
     restored = planmod.PlanOptions(
         env=env,
         at=at,
@@ -2619,6 +2622,8 @@ def _rollback(
         # A rollback moves code backwards on purpose: no forward-only check.
         code_order=False,
         all_boxes=opts.all_boxes,
+        # Plain rollback only: the plan names code that no bay up deployed.
+        rollback_code=None if to else _rollback_targets(code),
     )
     return up(proj, restored, action="rollback", code=code, **kwargs)
 
@@ -2641,6 +2646,137 @@ def _rollback_code(previous: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(row, Mapping) and row.get("commit")
     }
     return {"containers": targets}
+
+
+def _rollback_targets(code: Mapping[str, Any]) -> dict[str, str] | None:
+    """``{container: commit}`` of a plain rollback's code target; None for a lock with no map."""
+    per = code.get("containers")
+    if not isinstance(per, Mapping):
+        return None
+    return {str(n): str(t["commit"]) for n, t in per.items() if t.get("commit")}
+
+
+class _ReceiptsOnce:
+    """A receipt reader whose first read (:meth:`first`) is handed to the next ask.
+
+    A plain ``bay rollback`` reads the receipt for guard 1
+    (:func:`_check_target_images`), and ``up`` plans with the same read: one
+    ask of the box, not two. Every other read (the one after the deploy) goes
+    to the box.
+    """
+
+    def __init__(self, reader: planmod.ReceiptReader | None) -> None:
+        self._reader = reader
+        self._spare: dict[str, list[dict[str, Any]]] = {}
+
+    def _read(self, cx: Context, box_env: str, **kw: Any) -> list[dict[str, Any]]:
+        # Resolved per call: tests swap planmod.default_receipt_reader.
+        return (self._reader or planmod.default_receipt_reader)(cx, box_env, **kw)
+
+    def first(self, cx: Context, box_env: str) -> list[dict[str, Any]]:
+        self._spare[box_env] = self._read(cx, box_env)
+        return self._spare[box_env]
+
+    def __call__(self, cx: Context, box_env: str, **kw: Any) -> list[dict[str, Any]]:
+        if not kw and box_env in self._spare:
+            return self._spare.pop(box_env)
+        return self._read(cx, box_env, **kw)
+
+
+def _box_of(proj: planmod.ProjectRef, env: str) -> tuple[str, set[str], str | None]:
+    """``(box env, build containers, pin)`` of this project in ``env``, as the lock pins it."""
+    pin = lockfile.env_pin(proj.lock, env)
+    doc = planmod.doc_at(proj, pin) or {}
+    box, box_env = planmod.resolve_box(proj, env, doc)
+    if box_env is None:
+        raise BayError(f"box {box} is not in bay.fleet.toml [boxes]")
+    current, _ = planmod.current_services(proj.cx)
+    return box_env, set(_build_containers(current, proj, proj.lock, env, pin or "")), pin
+
+
+def _commit_tags_on_box(
+    proj: planmod.ProjectRef, box_env: str, repo: str, tag: str, lister: TagLister | None
+) -> tuple[bool, list[str]]:
+    """``(the box has <repo>:<tag>, the commit tags it has)``; every box of the env must have it."""
+    try:
+        found = (lister or default_tag_lister)(proj.cx, box_env, repo)
+    except OSError as exc:
+        raise BayError(f"cannot check the box for {repo}:{tag}: {exc}") from None
+    # Every box of the env must have it: the tags common to all of them.
+    common = set.intersection(*(set(tags) for tags in found.values())) if found else set()
+    have = sorted(common)
+    return tag in have, have
+
+
+def _check_target_images(
+    proj: planmod.ProjectRef,
+    env: str,
+    code: Mapping[str, Any],
+    *,
+    list_tags: TagLister | None,
+    reader: _ReceiptsOnce,
+) -> None:
+    """Guard 1 of a plain ``bay rollback`` (2.28.0): the target image must be on the box.
+
+    For each build container that the lock's ``previous.containers`` names with a
+    commit T, and whose receipt names another commit R: ask the box for
+    ``<image>:<T12>``. When it is not there, refuse before anything is written,
+    as ``--to`` does, and name the commit tags the box has. ``--force`` does not
+    skip it. A container with no commit in the receipt (R unknown), a lock with
+    no map (before 2.2.0) and a container with ``commit: null`` are not checked:
+    they keep the old path (``code_kept``).
+    """
+    from bay_reconcile.images import short, split_ref
+
+    targets = _rollback_targets(code)
+    if not targets:
+        return
+    box_env, built, pin = _box_of(proj, env)
+    # container -> {image repo or "" (no image in the receipt) -> running commits}
+    rows: dict[str, dict[str, set[str]]] = {}
+    for entry in reader.first(proj.cx, box_env):
+        receipt = entry.get("receipt")
+        if not isinstance(receipt, Mapping):
+            continue
+        for c in receipt.get("containers") or []:
+            name = c.get("name") if isinstance(c, Mapping) else None
+            if name not in built or name not in targets or c.get("action") == "remove":
+                continue
+            running = planmod.receipt_row_code(c, None if proj.in_fleet else pin)[0]
+            if running:
+                ref = str(c.get("image_ref") or c.get("image") or "")
+                repo = split_ref(ref)[0] if ref else ""
+                rows.setdefault(str(name), {}).setdefault(repo, set()).add(running)
+    asked: dict[tuple[str, str], tuple[bool, list[str]]] = {}
+    for name in sorted(rows):
+        tag = short(targets[name])
+        for repo, running in sorted(rows[name].items()):
+            now = sorted(r for r in running if r != tag)
+            if not now:
+                continue  # T equals R: the box needs no image
+            if not repo:
+                raise BayError(
+                    f"cannot check the box for the image of {name} at {tag}: the box receipt "
+                    "lists no image for it",
+                    hint="Run `bay status` to read the box, or `bay up` once first.",
+                )
+            key = (repo, tag)
+            if key not in asked:
+                asked[key] = _commit_tags_on_box(proj, box_env, repo, tag, list_tags)
+            has, have = asked[key]
+            if has:
+                continue
+            example = have[0] if have else "<commit>"
+            raise BayError(
+                f"{repo}:{tag} is not on the box, so bay rollback cannot move {name} back "
+                f"to it. The box runs {', '.join(now)} now. "
+                "Commit tags on the box: " + (", ".join(have) or "none"),
+                code=ErrorCode.NOT_FOUND,
+                hint=(
+                    "Nothing was changed. Roll back to a commit that the box has: "
+                    f"bay rollback {env} --project {proj.name} --to {example}"
+                ),
+            )
 
 
 def _rollback_to(
@@ -2674,13 +2810,7 @@ def _rollback_to(
         code_commit = at = full
     tag = short(code_commit)
 
-    pin = lockfile.env_pin(proj.lock, env)
-    doc = planmod.doc_at(proj, pin) or {}
-    box, box_env = planmod.resolve_box(proj, env, doc)
-    if box_env is None:
-        raise BayError(f"box {box} is not in bay.fleet.toml [boxes]")
-    current, _ = planmod.current_services(proj.cx)
-    built = set(_build_containers(current, proj, proj.lock, env, pin or ""))
+    box_env, built, _pin = _box_of(proj, env)
     entries = (reader or planmod.default_receipt_reader)(proj.cx, box_env)
     refs = {
         str(c.get("image_ref") or c.get("image") or "")
@@ -2701,16 +2831,9 @@ def _rollback_to(
             "for it",
             hint="Run `bay status` to read the box, or `bay up` once first.",
         )
-    lister = list_tags or default_tag_lister
     for repo in repos:
-        try:
-            found = lister(proj.cx, box_env, repo)
-        except OSError as exc:
-            raise BayError(f"cannot check the box for {repo}:{tag}: {exc}") from None
-        # Every box of the env must have it: the tags common to all of them.
-        common = set.intersection(*(set(tags) for tags in found.values())) if found else set()
-        have = sorted(common)
-        if tag not in have:
+        has, have = _commit_tags_on_box(proj, box_env, repo, tag, list_tags)
+        if not has:
             raise BayError(
                 f"{repo}:{tag} is not on the box, so bay rollback --to {to} cannot run it. "
                 "Commit tags on the box: " + (", ".join(have) or "none"),
