@@ -1813,7 +1813,7 @@ app again, run `bay init` in the app repo again (since 2.26.0 it keeps the `bay.
 The compiled file no longer lists the project, so the box's webhook receiver gets an image map
 without it, so a push has no service to build. Whether the old webhook script file on the box is deleted is
 not promised. `bay service prune-webhooks <owner>/<repo>` deletes the GitHub hooks that no service
-claims (it needs `github_admin_token` in the vault).
+claims (since 2.28.0 it uses your `gh` login first, else `github_admin_token` from the vault).
 
 ### Code and config
 

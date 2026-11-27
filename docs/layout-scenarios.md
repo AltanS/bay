@@ -1019,17 +1019,18 @@ bay rollback production --project shop --to <commit>       # older, or after a l
 bay up production --project shop                           # forward again, once the fix is pushed and its build is held
 ```
 
-A push already holds, so the freeze adds nothing you can see. Plain
-`bay rollback` moves the pin back and skips the code move (`code_kept`) when the previous image
-is not on the box. The env is then half rolled back: old config, newer code, frozen. Nothing moves by
-itself, but the code does not say that this mix is safe, so do not leave it if it is not.
+A push already holds, so the freeze adds nothing you can see. Since 2.28.0 plain
+`bay rollback` stops before anything moves when the previous image is not on the box and the code
+would move, so it no longer leaves the env half rolled back (old config, newer code, frozen). A
+container that the lock names with no commit, or a move that the box skips after the CLI asked,
+can still keep its code (`code_kept`): then do not leave that mix if it is not safe for your app.
 `bay plan` compares the running commit with the HEAD you stand on, not with the pin, and prints no
 check of the image. Since 2.27.0 `bay show` judges a pin that is older than HEAD by the settings.
 In this frozen env it says `behind` when the settings at HEAD are the same as the pinned ones, or
 differ and the box does not run HEAD. It says `ahead` when they differ and the box runs the code
 of HEAD. It never says `ok` or `building` here: only `bay up` deploys code in a frozen env (the
-status words are in the [bay show table](plan.md#bay-show)). `bay rollback --to`
-refuses when the image is missing:
+status words are in the [bay show table](plan.md#bay-show)). Both forms of `bay rollback`
+refuse when the image is missing:
 `<image>:<commit12> is not on the box ... Commit tags on the box: ...`. To go forward: push the fix,
 wait for its build, then `bay up` to that commit. In pin mode the image must be on the box, or
 the deploy stops before any container changes. Full rules: [plan.md](plan.md#bay-rollback).
