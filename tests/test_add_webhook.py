@@ -94,6 +94,9 @@ class FakeGitHub:
             }
             return FakeResp(201, self._view(self.hooks[new_id]))
         hook = self.hooks[int(parts[4])]
+        if method == "DELETE" and len(parts) == 5:
+            del self.hooks[hook["id"]]
+            return FakeResp(204)
         if method == "PATCH":
             body = kw["json"]
             hook["config"] = dict(body["config"])  # GitHub REPLACES the config
@@ -113,7 +116,7 @@ class FakeGitHub:
         raise AssertionError(f"unexpected call {method} {url}")
 
     def writes(self) -> list[dict[str, Any]]:
-        return [c for c in self.calls if c["method"] in ("POST", "PATCH")]
+        return [c for c in self.calls if c["method"] in ("POST", "PATCH", "DELETE")]
 
 
 def bay_hook(
@@ -400,9 +403,9 @@ def test_a_fleet_without_webhook_is_refused() -> None:
 @pytest.mark.parametrize(
     ("status", "words"),
     [
-        (401, "refused the github_admin_token (HTTP 401)"),
-        (403, "cannot write the webhooks of acme/shop (HTTP 403)"),
-        (404, "cannot write the webhooks of acme/shop (HTTP 404)"),
+        (401, "refused the token of the vault github_admin_token (HTTP 401)"),
+        (403, "the vault github_admin_token cannot write the webhooks of acme/shop (HTTP 403)"),
+        (404, "the vault github_admin_token cannot write the webhooks of acme/shop (HTTP 404)"),
         (422, "GitHub refused the hook for acme/shop (HTTP 422"),
     ],
 )
@@ -415,6 +418,7 @@ def test_write_errors_are_clear(status: int, words: str) -> None:
     assert words in str(info.value)
     if status in (401, 403, 404):
         assert "admin:repo_hook" in info.value.hint and "Webhooks: Read and write" in info.value.hint
+        assert "github_admin_token in the vault" in info.value.hint
     else:
         assert "Hook already exists" in str(info.value)
 
@@ -619,3 +623,167 @@ def test_no_error_output_holds_the_token_or_the_secret(
         if isinstance(result.exception, BaseException):
             assert FAKE_SECRET not in repr(result.exception.__context__ or "")
 
+
+
+# ── the token source (2.28.0) ───────────────────────────────────────────────
+
+GH_TOKEN = "fake-gh-login-token-for-tests"
+
+
+class FakeGh:
+    """Stands in for subprocess.run of the gh call. Records each call."""
+
+    def __init__(
+        self, *, out: str = GH_TOKEN + "\n", code: int = 0, raises: BaseException | None = None
+    ) -> None:
+        self.out, self.code, self.raises = out, code, raises
+        self.calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def __call__(self, args: Any, **kw: Any) -> Any:
+        self.calls.append((args, kw))
+        if self.raises is not None:
+            raise self.raises
+        return subprocess.CompletedProcess(args, self.code, stdout=self.out, stderr=None)
+
+
+def _no_vault() -> str | None:
+    raise AssertionError("the vault was read although gh gave a token")
+
+
+def test_the_gh_login_comes_first_and_the_vault_is_not_read() -> None:
+    fake = FakeGh()
+    token = gh.resolve_github_token(_no_vault, env="production", run=fake)
+    assert (token.value, token.source, token.label) == (GH_TOKEN, "gh", "gh login")
+    assert GH_TOKEN not in repr(token) and GH_TOKEN not in str(token)
+
+
+def test_the_gh_call_is_one_argument_list_with_no_shell() -> None:
+    fake = FakeGh()
+    gh.resolve_github_token(_no_vault, env="production", run=fake)
+    ((args, kw),) = fake.calls
+    assert args == ["gh", "auth", "token", "--hostname", "github.com"]
+    assert not kw.get("shell")
+    assert kw["stdout"] == subprocess.PIPE and kw["stderr"] == subprocess.DEVNULL
+    assert kw["stdin"] == subprocess.DEVNULL
+    assert 0 < kw["timeout"] <= 30
+    # Bay passes no token into the child: no env, no extra argument.
+    assert "env" not in kw and "input" not in kw
+
+
+@pytest.mark.parametrize(
+    "fake",
+    [
+        FakeGh(raises=FileNotFoundError("gh")),
+        FakeGh(code=1, out=""),
+        FakeGh(code=4, out=GH_TOKEN),
+        FakeGh(raises=subprocess.TimeoutExpired(["gh"], 10, output=GH_TOKEN)),
+        FakeGh(out=""),
+        FakeGh(out="  \n"),
+        FakeGh(out="two words\n"),
+    ],
+    ids=["missing", "exit-1", "exit-4", "timeout", "empty", "blank", "not-a-token"],
+)
+def test_the_vault_is_used_when_gh_gives_no_token(fake: FakeGh) -> None:
+    token = gh.resolve_github_token(lambda: FAKE_TOKEN, env="production", run=fake)
+    assert (token.value, token.source, token.label) == (
+        FAKE_TOKEN, "vault", "vault github_admin_token",
+    )
+    assert len(fake.calls) == 1
+
+
+def test_neither_source_names_both_ways() -> None:
+    with pytest.raises(BayError) as info:
+        gh.resolve_github_token(lambda: None, env="staging", run=FakeGh(code=1, out=""))
+    text = f"{info.value} {info.value.hint}"
+    assert "gh auth login" in text and "github_admin_token" in text
+    assert "bay vault edit staging" in text
+    assert "write access" in text and "admin:repo_hook" in text
+    assert "Webhooks: Read and write" in text
+    with pytest.raises(BayError) as info:
+        gh.resolve_github_token(lambda: None, env="production", need="read",
+                                run=FakeGh(code=1, out=""))
+    assert "read access" in info.value.hint
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_an_access_error_names_the_gh_login(status: int) -> None:
+    fake = FakeGitHub()
+    fake.fail[("GET", "/hooks")] = status
+    client = gh.GitHubHooks(gh.GitHubToken(GH_TOKEN, "gh"), http=fake)
+    with pytest.raises(BayError) as info:
+        client.list_hooks("acme", "shop")
+    text = f"{info.value} {info.value.hint}"
+    assert "gh login" in str(info.value)
+    assert "gh auth login" in info.value.hint and "log out of gh" in info.value.hint
+    assert GH_TOKEN not in text
+    # No silent second try with the other source.
+    assert len(fake.calls) == 1
+
+
+def test_cli_uses_the_gh_login_and_says_so(fleet: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_gh = FakeGh()
+    monkeypatch.setattr(gh, "gh_run", fake_gh)
+    fake = FakeGitHub()
+    result = cli(fleet, fake, monkeypatch, "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["token_source"] == "gh"
+    assert all(c["headers"]["Authorization"] == f"Bearer {GH_TOKEN}" for c in fake.calls)
+    result = cli(fleet, FakeGitHub([bay_hook()]), monkeypatch)
+    assert result.exit_code == 0, result.output
+    assert "token: gh login" in result.stdout and "vault" not in result.stdout
+
+
+def test_cli_does_not_read_the_vault_for_the_token_when_gh_answers(
+    fleet: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bay_cli.commands import service
+
+    monkeypatch.setattr(gh, "gh_run", FakeGh())
+    read: list[str] = []
+    monkeypatch.setattr(service, "_read_vault_token", lambda *a: read.append(a[-1]))
+    result = cli(fleet, FakeGitHub([bay_hook()]), monkeypatch, "--check", "--json")
+    assert result.exit_code == 0, result.output
+    assert read == []
+
+
+def test_cli_falls_back_to_the_vault_and_says_so(
+    fleet: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = cli(fleet, FakeGitHub([bay_hook()]), monkeypatch, "--json")
+    assert json.loads(result.stdout)["token_source"] == "vault"
+    result = cli(fleet, FakeGitHub([bay_hook()]), monkeypatch)
+    assert "token: vault github_admin_token" in result.stdout
+
+
+def test_cli_with_no_token_names_both_ways(fleet: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_secrets(fleet, token=None, secret=FAKE_SECRET)
+    fake = FakeGitHub()
+    result = cli(fleet, fake, monkeypatch, "--json")
+    assert result.exit_code == 4
+    doc = json.loads(result.stdout)
+    assert "gh auth login" in doc["hint"] and "github_admin_token" in doc["error"]
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("source", ["gh", "vault"])
+@pytest.mark.parametrize("mode", [[], ["--json"], ["--check"], ["--check", "--json"]])
+def test_no_output_holds_a_token_of_either_source(
+    fleet: Path, monkeypatch: pytest.MonkeyPatch, source: str, mode: list[str]
+) -> None:
+    if source == "gh":
+        monkeypatch.setattr(gh, "gh_run", FakeGh())
+    used = GH_TOKEN if source == "gh" else FAKE_TOKEN
+    for fail in (None, 403, 422, requests.ConnectionError(f"x {used}")):
+        fake = FakeGitHub([bay_hook(code=401)])
+        if fail is not None:
+            fake.fail[("GET", "/hooks")] = fail
+            # GitHub echoing the token it got: the scrub must catch it.
+            fake.fail_body = {"message": f"echo {used}"}
+        result = cli(fleet, fake, monkeypatch, *mode)
+        text = _all_text(result)
+        if isinstance(result.exception, BaseException):
+            text += repr(result.exception) + repr(result.exception.__context__ or "")
+        assert "shop" in text or "acme/shop" in text
+        assert GH_TOKEN not in text and FAKE_TOKEN not in text and FAKE_SECRET not in text
+        if fail == 403:
+            assert ("gh login" if source == "gh" else "vault github_admin_token") in text

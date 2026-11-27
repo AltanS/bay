@@ -2665,208 +2665,146 @@ def _probe_token_scope(
 
 # ── Webhook health probe (opt-in) ─────────────────────────────────────────
 
+def _webhook_vault_token(parsed_files: dict[str, Any], env: str) -> str | None:
+    """github_admin_token from the vault files that validate already read (no new decrypt).
+
+    ``group_vars/<env>/secrets.yml`` first, then ``group_vars/all/secrets.yml``.
+    """
+    for rel in (f"group_vars/{env}/secrets.yml", "group_vars/all/secrets.yml"):
+        data = parsed_files.get(rel)
+        if not isinstance(data, dict):
+            continue
+        secrets = data.get("secrets") if isinstance(data.get("secrets"), dict) else data
+        value = secrets.get("github_admin_token")
+        if value:
+            return str(value)
+    return None
+
+
 def _probe_webhook_health(
     root: Path,
     env: str,
-    services_data: dict[str, Any],
     parsed_files: dict[str, Any],
     result: ValidationResult,
+    *,
+    bay_dir: Path | None = None,
+    http: Any = None,
+    gh_run: Any = None,
 ) -> None:
-    """Probe GitHub API for webhook health for all build services.
+    """Check the GitHub push hook of every build container of the env (since 2.28.0).
 
     Opt-in via ``--check-webhook-health``. Never runs automatically.
 
-    For each service with ``build.repo`` pointing to github.com:
-    - Finds the matching hook whose URL starts with the expected bay pattern.
-    - Ignores non-bay hooks (Slack, CI, other tools) on the same repo.
-    - Checks last_response.code (200 = ok, null = informational note, other = fail).
-    - Flags orphan hooks that belong to this consumer's webhook_domain but have
-      no matching service (safe to remove with ``bay service prune-webhooks``).
-    - Checks the extra services of one bay.toml as one group
-      (``push_sibling_groups``): the receiver builds every member from a push
-      posted for any of them, so a hook on any member is enough. No hook
-      fails once for the group. Two or more hooks warn: the second hook is
-      redundant, and the receiver's repeat check by delivery id does not
-      always catch it.
+    The expected hooks are the hook targets that ``bay service add-webhook``
+    builds (``github_webhook.fleet_hook_targets``), for every pinned project
+    whose box is in ``env``: the domain of the box for a local build, the
+    domain of the build server for a remote build, one hook for the extra
+    services of one bay.toml, no hook for a ``registry`` build or a repo
+    outside github.com. Each target gets the judgement of ``add-webhook
+    --check``: missing, wrong settings and a last answer that is not 200
+    fail; a hook with no delivery yet is a note. Orphan hooks (a hook under
+    a webhook domain of the fleet that no target of the fleet claims) warn.
+    ``http`` and ``gh_run`` replace requests and the gh call (tests).
     """
-    import requests
-
+    from bay_cli.context import Context
+    from bay_cli.errors import BayError, ErrorCode
     from bay_cli.github_webhook import (
+        GitHubHooks,
+        claimed_urls,
         find_orphan_hooks,
-        list_repo_hooks,
-        parse_repo_owner_name,
-        probe_service_webhook,
-        push_sibling_groups,
-        resolve_webhook_domain,
+        fleet_hook_targets,
+        fleet_webhook_domains,
+        health_of,
+        resolve_github_token,
+        unjudged_names,
     )
 
+    label = "Webhook health     "
     console.header("Webhook Health (GitHub API)")
 
-    # 1. Resolve webhook_domain
-    webhook_domain = resolve_webhook_domain(root, env)
-    if webhook_domain is None:
+    # 1. The fleet's webhook: [webhook] in bay.fleet.toml
+    if not (root / "bay.fleet.toml").is_file():
+        result.warn(f"{label}no bay.fleet.toml, so no webhook receiver; skipping probe")
+        return
+    cx = Context.for_fleet_root(root, bay_dir)
+    try:
+        from bay_cli import plan as planmod
+
+        fleet_doc = planmod.load_fleet_doc(cx)
+    except BayError as exc:
+        result.warn(f"{label}cannot read bay.fleet.toml ({exc}); skipping probe")
+        return
+    domains = fleet_webhook_domains(fleet_doc)
+    if not domains:
         result.warn(
-            "Webhook health     webhook_domain not configured — skipping probe"
+            f"{label}bay.fleet.toml has no [webhook] table, so no box runs a webhook "
+            "receiver; skipping probe"
         )
         return
 
-    # 2. Resolve github_admin_token from vault
-    github_token: str | None = None
-    token_vault_path = ""
-    for rel_path, data in parsed_files.items():
-        if rel_path.endswith("secrets.yml") and isinstance(data, dict):
-            vault_secrets = (
-                data.get("secrets", data)
-                if isinstance(data.get("secrets"), dict)
-                else data
-            )
-            github_token = vault_secrets.get("github_admin_token")
-            token_vault_path = rel_path
-            break
+    # 2. The hook targets: the same code as bay service add-webhook
+    try:
+        all_hooks, problems = fleet_hook_targets(cx)
+    except BayError as exc:
+        result.fail(f"{label}cannot tell the hook targets: {exc}")
+        return
+    for problem in problems:
+        result.warn(f"{label}cannot tell the hooks of {problem}")
+    mine = [ph for ph in all_hooks if ph.box_env == env]
+    probes = [(ph, t) for ph in mine for t in ph.targets]
+    if not probes:
+        result.ok(f"{label}no build container in {env} needs a GitHub push hook")
+        return
 
-    if not github_token:
-        result.warn(
-            f"Webhook health     github_admin_token not in vault "
-            f"({token_vault_path or 'group_vars/<env>/secrets.yml'}) — "
-            f"skipping probe. Add a read-only GitHub PAT with 'repo' scope "
-            f"to enable webhook health checks."
+    # 3. The token: the gh login first, else the vault
+    try:
+        token = resolve_github_token(
+            lambda: _webhook_vault_token(parsed_files, env), env=env, need="read", run=gh_run
         )
+    except BayError as exc:
+        result.warn(f"{label}{exc}; skipping probe. {exc.hint}")
         return
+    result.ok(f"{label}token: {token.label}")
+    client = GitHubHooks(token, http=http, need="read")
 
-    # 3. Collect services with github.com build repos
-    services = services_data.get("services", {}) or {}
-    build_services: list[tuple[str, str, str]] = []  # (svc_name, owner, name)
-
-    for svc_name, svc in services.items():
-        if not isinstance(svc, dict):
+    # 4. Probe each target; one GET per repo
+    listed: dict[str, list[dict[str, Any]] | None] = {}
+    for ph, target in probes:
+        if target.repo not in listed:
+            try:
+                listed[target.repo] = client.list_hooks(target.owner, target.name)
+            except BayError as exc:
+                listed[target.repo] = None
+                line = f"{label}{exc}" + (f". {exc.hint}" if exc.hint else "")
+                if exc.code == ErrorCode.CONFIG_ERROR:
+                    result.fail(line)
+                else:
+                    result.warn(f"{line}; skipping {target.repo}")
+        hooks = listed[target.repo]
+        if hooks is None:
             continue
-        build = svc.get("build")
-        if not isinstance(build, dict):
-            continue
-        repo_url = build.get("repo", "")
-        parsed = parse_repo_owner_name(str(repo_url))
-        if parsed is None:
-            continue
-        owner, repo_name = parsed
-        build_services.append((svc_name, owner, repo_name))
-
-    if not build_services:
-        result.ok("Webhook health     no GitHub build services configured")
-        return
-
-    # 4. Probe each repo (cached per unique owner/repo)
-    cache: dict[str, list[dict[str, Any]]] = {}
-    orphan_reported: set[str] = set()
-    group_of = {
-        name: group for group in push_sibling_groups(services) for name in group
-    }
-    groups_done: set[str] = set()
-
-    for svc_name, owner, repo_name in build_services:
-        repo_key = f"{owner}/{repo_name}"
-        hook_url_pattern = f"https://{webhook_domain}/webhook/{svc_name}"
-        group = group_of.get(svc_name)
-        if group is not None and group[0] in groups_done:
-            continue
-
-        try:
-            hooks = list_repo_hooks(owner, repo_name, github_token, _cache=cache)
-        except requests.HTTPError as exc:
-            status_code = exc.response.status_code if exc.response is not None else 0
-            if status_code in (401, 403):
-                result.fail(
-                    f"Webhook health     github_admin_token lacks read access to "
-                    f"hooks on {repo_key} — token needs 'repo' scope (HTTP {status_code})"
-                )
-            else:
-                result.warn(
-                    f"Webhook health     GitHub API error for {repo_key}: "
-                    f"HTTP {status_code} — skipping"
-                )
-            continue
-        except requests.RequestException as exc:
-            result.warn(
-                f"Webhook health     GitHub API unreachable for {repo_key} "
-                f"({type(exc).__name__}) — skipping"
-            )
-            continue
-
-        def _report(probe: Any) -> None:
+        for probe in health_of(target, hooks, project=ph.project, env=ph.env):
             if probe.status == "ok":
-                result.ok(f"Webhook health     {probe.message}")
+                result.ok(f"{label}{probe.message}")
             elif probe.status == "note":
-                result.warn(f"Webhook health     note: {probe.message}")
-            elif probe.status == "fail":
-                result.fail(f"Webhook health     {probe.message}")
+                result.warn(f"{label}note: {probe.message}")
+            elif probe.status == "warn":
+                result.warn(f"{label}{probe.message}")
+            else:
+                result.fail(f"{label}{probe.message}")
 
-        if group is None:
-            # Per-service hook probe
-            _report(probe_service_webhook(svc_name, hook_url_pattern, hooks))
-        else:
-            groups_done.add(group[0])
-            _probe_sibling_group(group, webhook_domain, hooks, result, _report)
-
-        # Orphan scan — once per repo
-        if repo_key not in orphan_reported:
-            orphan_reported.add(repo_key)
-            service_names = set(services.keys())
-            orphans = find_orphan_hooks(hooks, webhook_domain, service_names)
-            for orphan in orphans:
-                orphan_url = orphan.get("config", {}).get("url", "(unknown)")
-                result.warn(
-                    f"Webhook health     orphan hook on {repo_key}: {orphan_url} "
-                    f"— run 'bay service prune-webhooks {repo_key}' to remove"
-                )
-
-
-def _probe_sibling_group(
-    group: list[str],
-    webhook_domain: str,
-    hooks: list[dict[str, Any]],
-    result: ValidationResult,
-    report: Any,
-) -> None:
-    """Probe the hooks of one group of extra services of one bay.toml.
-
-    The webhook receiver builds every member from a push posted for any of
-    them (its ``siblings``), so one hook on any member covers the group.
-    """
-    from bay_cli.github_webhook import hooks_for_service, probe_service_webhook
-
-    names = ", ".join(f"'{n}'" for n in group)
-    hooked = []
-    for name in group:
-        url = f"https://{webhook_domain}/webhook/{name}"
-        own = hooks_for_service(url, hooks)
-        if own:
-            hooked.append(name)
-            report(probe_service_webhook(name, url, own))
-    if not hooked:
-        result.fail(
-            f"Webhook health     no webhook found for the services {names} of one "
-            f"bay.toml: add one hook, for any of them, matching "
-            f"https://{webhook_domain}/webhook/<service>"
-        )
-        return
-    others = [n for n in group if n not in hooked]
-    if len(hooked) == 1:
-        if others:
-            result.ok(
-                f"Webhook health     the hook for '{hooked[0]}' also builds "
-                + ", ".join(f"'{n}'" for n in others)
-                + " (same bay.toml)"
+    # 5. Orphans: once per repo, against every target of the fleet
+    claimed = claimed_urls([t for ph in all_hooks for t in ph.targets])
+    keep = unjudged_names(all_hooks)
+    for repo_key, hooks in sorted(listed.items()):
+        if hooks is None or problems:
+            continue
+        for orphan in find_orphan_hooks(hooks, domains, claimed, keep):
+            orphan_url = (orphan.get("config") or {}).get("url", "(unknown)")
+            result.warn(
+                f"{label}orphan hook on {repo_key}: {orphan_url} "
+                f"— run 'bay service prune-webhooks {repo_key}' to remove"
             )
-        return
-    result.warn(
-        "Webhook health     "
-        + ", ".join(f"'{n}'" for n in hooked)
-        + f" of one bay.toml each have a hook. One hook builds the whole group "
-        f"({names}), so the others are redundant. The receiver drops a repeat by "
-        "its delivery id, but it keeps that record in memory per receiver: a "
-        "restart, another region or a missing delivery id can still build the "
-        "group twice. Keep one hook and delete the others."
-    )
-
 
 # ── Identifier safety ────────────────────────────────────────────────────
 
@@ -3469,7 +3407,7 @@ def run_validation(
 
     # 10. Webhook health probe (opt-in, never runs automatically)
     if check_webhook_health and services_data is not None:
-        _probe_webhook_health(root, env, services_data, parsed, result)
+        _probe_webhook_health(root, env, parsed, result, bay_dir=bay_dir)
 
     return result
 
@@ -3532,8 +3470,10 @@ def validate(
         False,
         "--check-webhook-health",
         help=(
-            "Probe GitHub API for webhook health — checks each build service has "
-            "a correctly-configured webhook and flags orphan hooks. "
+            "Check the GitHub push hook of every build container of the env, with "
+            "the same rules as `bay service add-webhook --check`, and flag orphan "
+            "hooks. The token comes from your gh login, else from github_admin_token "
+            "in the vault; it needs read access to webhooks. "
             "Opt-in only — makes outbound HTTPS calls to api.github.com."
         ),
     ),

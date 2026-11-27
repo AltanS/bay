@@ -1,18 +1,17 @@
-"""GitHub webhook interaction helpers for bay validate and service commands.
+"""GitHub webhook helpers for the three hook verbs.
 
-This module owns all GitHub webhook API calls, URL parsing, and probe logic
-used by both ``bay validate --check-webhook-health`` and
-``bay service prune-webhooks``.
+``bay service add-webhook``, ``bay validate --check-webhook-health`` and
+``bay service prune-webhooks`` share this module: the GitHub token source,
+the API calls, the hook targets of a project and the orphan rule.
 
-Token values are NEVER included in any log or error message — only vault key
-names are referenced.
+Token values are NEVER included in any log or error message: only the name
+of their source (the gh login, or the vault key github_admin_token).
 """
 
 from __future__ import annotations
 
 import dataclasses
 import re
-from pathlib import Path
 from typing import Any
 
 import requests
@@ -43,102 +42,12 @@ def parse_repo_owner_name(repo_url: str) -> tuple[str, str] | None:
     return m.group(1), m.group(2)
 
 
-# ── webhook_domain resolver ───────────────────────────────────────────────
-
-
-def resolve_webhook_domain(root: Path, env: str = "production") -> str | None:
-    """Read webhook_domain from the consumer's group_vars.
-
-    Strategy:
-    1. group_vars/all/main.yml
-    2. Walk group_vars/<region>/main.yml for multi-region consumers — first found.
-
-    Returns normalised value (trailing slash stripped, lowercase), or None.
-    """
-    try:
-        from ruamel.yaml import YAML  # type: ignore[import-untyped]
-    except ImportError:
-        return None
-
-    yaml = YAML()
-
-    def _load(path: Path) -> dict[str, Any] | None:
-        if not path.is_file():
-            return None
-        try:
-            with path.open() as fh:
-                data = yaml.load(fh)
-            return data if isinstance(data, dict) else None
-        except Exception:
-            return None
-
-    # 1. group_vars/all/main.yml
-    data = _load(root / "group_vars" / "all" / "main.yml")
-    if data and "webhook_domain" in data:
-        return str(data["webhook_domain"]).rstrip("/").lower()
-
-    # 2. Walk region subdirs
-    group_vars = root / "group_vars"
-    if group_vars.is_dir():
-        for subdir in sorted(group_vars.iterdir()):
-            if subdir.is_dir() and subdir.name != "all":
-                data = _load(subdir / "main.yml")
-                if data and "webhook_domain" in data:
-                    return str(data["webhook_domain"]).rstrip("/").lower()
-
-    return None
-
-
-# ── GitHub API helpers ────────────────────────────────────────────────────
-
-
-def list_repo_hooks(
-    owner: str,
-    name: str,
-    token: str,
-    *,
-    _cache: dict[str, list[dict[str, Any]]] | None = None,
-) -> list[dict[str, Any]]:
-    """GET /repos/{owner}/{name}/hooks and return the parsed JSON list.
-
-    Results are cached in ``_cache`` (keyed by ``owner/name``) so that
-    multi-service monorepos only make one API call per run.
-
-    Returns an empty list on 404 (repo has no hooks or token lacks access
-    at the hook level but repo exists).
-    Raises ``requests.HTTPError`` for other non-2xx responses.
-    """
-    cache_key = f"{owner}/{name}"
-    if _cache is not None and cache_key in _cache:
-        return _cache[cache_key]
-
-    resp = requests.get(
-        f"https://api.github.com/repos/{owner}/{name}/hooks",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-        },
-        timeout=10,
-    )
-
-    if resp.status_code == 404:
-        result: list[dict[str, Any]] = []
-    else:
-        resp.raise_for_status()
-        result = resp.json()
-
-    if _cache is not None:
-        _cache[cache_key] = result
-
-    return result
-
-
 # ── Probe result ──────────────────────────────────────────────────────────
 
 
 @dataclasses.dataclass
 class ProbeResult:
-    """Result of probing a single service's webhook."""
+    """One line of the health check of ``bay validate --check-webhook-health``."""
 
     service: str
     status: str   # "ok" | "fail" | "warn" | "note"
@@ -148,81 +57,6 @@ class ProbeResult:
 def _normalise_url(url: str) -> str:
     """Strip trailing slash and lowercase for comparison."""
     return url.rstrip("/").lower()
-
-
-def probe_service_webhook(
-    service_name: str,
-    hook_url_pattern: str,
-    hooks: list[dict[str, Any]],
-) -> ProbeResult:
-    """Probe a list of hooks to verify at least one matches the expected bay pattern.
-
-    ``hook_url_pattern`` is the expected URL prefix:
-    ``https://<webhook_domain>/webhook/<service_name>``.
-
-    Semantics (per Issue #17 council deltas):
-    - Repos can have multiple hooks (Slack, CI, other tools). We only care about
-      hooks whose URL starts with our pattern — ignore all others.
-    - If zero matching hooks → fail.
-    - If one or more matching hooks → check last_response on the first match:
-        * null / missing → informational note (non-blocking).
-        * code 200 → ok.
-        * any other integer → fail.
-    """
-    norm_pattern = _normalise_url(hook_url_pattern)
-
-    matching = [
-        h for h in hooks
-        if _normalise_url(str(h.get("config", {}).get("url", ""))).startswith(norm_pattern)
-    ]
-
-    if not matching:
-        return ProbeResult(
-            service=service_name,
-            status="fail",
-            message=f"no webhook found for '{service_name}' matching {hook_url_pattern}",
-        )
-
-    hook = matching[0]
-    last_response = hook.get("last_response")
-
-    if last_response is None:
-        return ProbeResult(
-            service=service_name,
-            status="note",
-            message=(
-                f"hook for '{service_name}' has never received a delivery "
-                f"(last_response = null) — first push will validate end-to-end"
-            ),
-        )
-
-    code = last_response.get("code") if isinstance(last_response, dict) else None
-
-    if code is None:
-        return ProbeResult(
-            service=service_name,
-            status="note",
-            message=(
-                f"hook for '{service_name}' has never received a delivery "
-                f"(last_response = null) — first push will validate end-to-end"
-            ),
-        )
-
-    if code == 200:
-        return ProbeResult(
-            service=service_name,
-            status="ok",
-            message=f"webhook for '{service_name}' is healthy (last HTTP {code})",
-        )
-
-    return ProbeResult(
-        service=service_name,
-        status="fail",
-        message=(
-            f"webhook for '{service_name}' returned HTTP {code} on last delivery "
-            f"— check receiver logs"
-        ),
-    )
 
 
 # ── Extra services of one bay.toml ────────────────────────────────────────
@@ -258,63 +92,227 @@ def push_sibling_groups(services: dict[str, Any]) -> list[list[str]]:
     return sorted(sorted(g) for g in groups.values() if len(g) > 1)
 
 
-def hooks_for_service(hook_url: str, hooks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The hooks whose URL is ``hook_url`` exactly, or that URL plus a path or query.
+# ── Orphan detection ──────────────────────────────────────────────────────
 
-    Stricter than the prefix match of ``probe_service_webhook``: the hook of
-    ``shop-app`` is not a hook of ``shop`` here. The group check needs to
-    know which member a hook belongs to.
+_HOOK_PATH_RE = re.compile(r"/webhook/([^/?#]+)/?$")
+
+
+def fleet_webhook_domains(fleet_doc: dict[str, Any]) -> list[str]:
+    """Every webhook domain of the fleet: ``[webhook] domain`` and each box ``webhook_domain``.
+
+    Empty when the fleet has no ``[webhook]`` table (no box runs a receiver).
+    A Jinja value is left out: Bay cannot tell its host name.
     """
-    want = _normalise_url(hook_url)
-    out = []
-    for hook in hooks:
-        url = _normalise_url(str(hook.get("config", {}).get("url", "")))
-        if url == want or url.startswith(want + "/") or url.startswith(want + "?"):
-            out.append(hook)
+    hook = fleet_doc.get("webhook")
+    if not isinstance(hook, dict) or not hook.get("domain"):
+        return []
+    found = [str(hook["domain"])]
+    for _name, box in sorted((fleet_doc.get("boxes") or {}).items()):
+        if isinstance(box, dict) and box.get("webhook_domain"):
+            found.append(str(box["webhook_domain"]))
+    out: list[str] = []
+    for domain in found:
+        norm = domain.rstrip("/").lower()
+        if "{{" not in norm and norm not in out:
+            out.append(norm)
     return out
 
 
-# ── Orphan detection ──────────────────────────────────────────────────────
+def bay_hook_name(url: str, domains: list[str]) -> str | None:
+    """The ``<name>`` of ``https://<domain>/webhook/<name>`` when the host is a fleet domain.
+
+    None for any other URL: another host (a foreign fleet, Slack, a CI), or
+    another path. The host must be the domain itself, not a name that only
+    holds it.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(str(url).strip())
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if parts.scheme.lower() not in ("https", "http") or host not in domains:
+        return None
+    match = _HOOK_PATH_RE.fullmatch(parts.path) if parts.path else None
+    if match is None or parts.query or parts.fragment:
+        return None
+    return match.group(1)
+
+
+def claimed_urls(targets: list[HookTarget]) -> set[str]:
+    """The payload URLs that the hook targets claim: one per member of each target."""
+    return {_normalise_url(t.url(m)) for t in targets for m in t.members}
 
 
 def find_orphan_hooks(
     hooks: list[dict[str, Any]],
-    webhook_domain: str,
-    service_names: set[str],
+    domains: list[str],
+    claimed: set[str],
+    keep_names: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return hooks that belong to this consumer but have no matching service.
+    """The hooks of a repo that are Bay hooks of this fleet and that no hook target claims.
 
-    An orphan hook satisfies ALL of:
-    1. ``hook["config"]["url"]`` contains ``webhook_domain`` (this consumer's
-       domain, case-insensitive). This scopes the search to this consumer —
-       an Example Co hook on the same repo is NOT an orphan from demo's
-       perspective.
-    2. The URL path does NOT match any known service in ``service_names``
-       (parse the segment after ``/webhook/``).
+    An orphan is a hook whose URL is ``https://<domain>/webhook/<name>`` with
+    ``<domain>`` one of ``domains`` (every webhook domain of the fleet), and
+    whose URL is not in ``claimed`` (:func:`claimed_urls` of every hook
+    target of the fleet). A hook under any other domain is never an orphan:
+    it may belong to another fleet. ``keep_names`` are containers whose
+    hook Bay cannot judge (a Jinja build strategy); their hooks are kept.
     """
-    norm_domain = webhook_domain.rstrip("/").lower()
-    orphans: list[dict[str, Any]] = []
-
+    keep = keep_names or set()
+    out: list[dict[str, Any]] = []
     for hook in hooks:
-        url = str(hook.get("config", {}).get("url", "")).rstrip("/").lower()
-
-        # Only consider hooks that belong to this consumer's domain.
-        if norm_domain not in url:
+        url = str((hook.get("config") or {}).get("url", ""))
+        name = bay_hook_name(url, domains)
+        if name is None or name in keep or _normalise_url(url) in claimed:
             continue
+        out.append(hook)
+    return out
 
-        # Extract the service name from /webhook/<name> path segment.
-        # URL shape: https://webhook_domain/webhook/<service_name>
-        # or:        https://webhook_domain/webhook/<service_name>/...
-        path_match = re.search(r"/webhook/([^/?#]+)", url)
-        if path_match:
-            path_service = path_match.group(1)
-            if path_service in service_names:
-                continue  # known service — not an orphan
 
-        # Belongs to our domain but no matching service found.
-        orphans.append(hook)
+# ── The GitHub token (2.28.0) ─────────────────────────────────────────────
+#
+# Bay reads the token from the local gh login first, so the token stays on
+# the operator machine. Else it reads github_admin_token from the vault.
+# Bay never stores it: the value goes only into the Authorization header of
+# a call to https://api.github.com. It is never written to a file, a log, an
+# error text, the JSON output, a command line or a child's environment.
 
-    return orphans
+#: The one gh call: the token of the gh login for github.com, on stdout.
+GH_TOKEN_ARGS = ("gh", "auth", "token", "--hostname", "github.com")
+GH_TIMEOUT = 10
+
+SOURCE_GH = "gh"
+SOURCE_VAULT = "vault"
+SOURCE_LABELS = {SOURCE_GH: "gh login", SOURCE_VAULT: "vault github_admin_token"}
+
+WRITE_ACCESS_HINT = (
+    "The token needs write access to the webhooks of the repo: a classic token needs the "
+    "scope repo or admin:repo_hook, a fine-grained token needs the repository permission "
+    "Webhooks: Read and write."
+)
+READ_ACCESS_HINT = (
+    "The token needs read access to the webhooks of the repo: a classic token needs the "
+    "scope repo or admin:repo_hook, a fine-grained token needs the repository permission "
+    "Webhooks: Read."
+)
+
+
+def access_hint(need: str) -> str:
+    return WRITE_ACCESS_HINT if need == "write" else READ_ACCESS_HINT
+
+
+@dataclasses.dataclass(frozen=True)
+class GitHubToken:
+    """A GitHub token and where it came from. Its repr never shows the value."""
+
+    value: str = dataclasses.field(repr=False)
+    #: ``gh`` or ``vault``.
+    source: str
+
+    @property
+    def label(self) -> str:
+        """``gh login`` or ``vault github_admin_token``: what the output names."""
+        return SOURCE_LABELS[self.source]
+
+    def __str__(self) -> str:
+        return self.label
+
+
+def _default_run(*args: Any, **kwargs: Any) -> Any:
+    import subprocess
+
+    return subprocess.run(*args, **kwargs)
+
+
+#: The runner for the gh call. Tests replace it; tests/conftest.py makes it
+#: report "no gh" for every test that does not set its own.
+gh_run: Any = _default_run
+
+
+def gh_login_token(run: Any = None) -> str | None:
+    """The token of the local gh login for github.com, or None when there is none.
+
+    An argument list, no shell, a short timeout, stdout captured, stderr
+    discarded. A missing gh, a non-zero exit, a timeout or empty output all
+    mean "no gh login". Output that is not one token (white space inside)
+    counts as none too, so nothing odd reaches a header.
+    """
+    import subprocess
+
+    runner = run if run is not None else gh_run
+    try:
+        proc = runner(
+            list(GH_TOKEN_ARGS),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=GH_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    value = str(getattr(proc, "stdout", "") or "").strip()
+    if not value or any(ch.isspace() for ch in value):
+        return None
+    return value
+
+
+def no_token_error(env: str, need: str) -> Any:
+    """The one error when neither the gh login nor the vault gives a token."""
+    from bay_cli.errors import BayError
+
+    why = (
+        "add-webhook and prune-webhooks need write access to webhooks"
+        if need == "write"
+        else "the health check needs read access to webhooks"
+    )
+    return BayError.config(
+        "no GitHub token: there is no gh login, and the vault has no github_admin_token",
+        hint=f"Log in with `gh auth login`, or add github_admin_token to the vault with "
+        f"`bay vault edit {env}`. {why[0].upper()}{why[1:]}: a classic token needs repo or "
+        "admin:repo_hook, a fine-grained token needs Webhooks: "
+        + ("Read and write." if need == "write" else "Read."),
+    )
+
+
+def resolve_github_token(
+    read_vault: Any, *, env: str, need: str = "write", run: Any = None
+) -> GitHubToken:
+    """The token for the hook calls: the gh login first, else the vault.
+
+    ``read_vault()`` returns the vault value of ``github_admin_token`` or
+    None; it is called only when gh gave no token, so a gh login means no
+    needless decrypt. Neither source: :func:`no_token_error`.
+    """
+    value = gh_login_token(run)
+    if value:
+        return GitHubToken(value, SOURCE_GH)
+    value = read_vault()
+    if value and str(value).strip():
+        return GitHubToken(str(value).strip(), SOURCE_VAULT)
+    raise no_token_error(env, need)
+
+
+def token_fix_hint(source: str, repo: str, verb: str, need: str) -> str:
+    """Which login to fix after a 401, 403 or 404, for the source that was used."""
+    if source == SOURCE_GH:
+        head = (
+            f"The token came from your gh login. Log in with an account that can {verb} the "
+            f"webhooks of {repo} (`gh auth login`), or add github_admin_token to the vault and "
+            "log out of gh (`gh auth logout`)."
+        )
+    else:
+        head = (
+            "The token came from github_admin_token in the vault (there is no gh login). "
+            f"Replace it with one that can {verb} the webhooks of {repo} (`bay vault edit "
+            "<env>`), or log in with `gh auth login`: Bay uses the gh login first."
+        )
+    return f"{head} {access_hint(need)}"
 
 
 # ── Creating and repairing the push hook (bay service add-webhook, 2.27.0) ─
@@ -330,12 +328,6 @@ API_TIMEOUT = 10
 #: The push and the ping the verb sends; the receiver ignores any event
 #: without a ``ref`` (a ping included) after the signature check.
 HOOK_EVENTS = ["push"]
-
-WRITE_ACCESS_HINT = (
-    "The github_admin_token in the vault needs write access to the webhooks of the repo: "
-    "a classic token needs the scope admin:repo_hook, a fine-grained token needs the "
-    "repository permission Webhooks: Read and write."
-)
 
 #: Verification words (the ``verification`` field of a hook row).
 VERIFIED = "verified"
@@ -487,24 +479,45 @@ def _scrub(text: str, values: tuple[str, ...]) -> str:
 
 
 class GitHubHooks:
-    """The few calls to the GitHub REST API that the verb makes.
+    """The few calls to the GitHub REST API that the hook verbs make.
 
-    ``http`` is the ``requests`` module (tests pass a fake with the same
-    ``request`` function). ``secrets`` are the values no error text may hold.
+    ``token`` is a :class:`GitHubToken` (or a bare value, read as a vault
+    token). ``http`` is the ``requests`` module (tests pass a fake with the
+    same ``request`` function). ``secrets`` are the values no error text may
+    hold. ``need`` (``write`` or ``read``) picks the access hint of an error.
     """
 
     def __init__(
         self,
-        token: str,
+        token: GitHubToken | str,
         *,
         http: Any = None,
         timeout: int = API_TIMEOUT,
         secrets: tuple[str, ...] = (),
+        need: str = "write",
     ) -> None:
-        self._token = token
+        if not isinstance(token, GitHubToken):
+            token = GitHubToken(str(token), SOURCE_VAULT)
+        self._token = token.value
+        self.source = token.source
         self._http = http if http is not None else requests
         self._timeout = timeout
-        self._secrets = (token, *secrets)
+        self._secrets = (token.value, *secrets)
+        self._need = need
+
+    def __repr__(self) -> str:
+        return f"GitHubHooks(source={self.source!r})"
+
+    def _access_error(self, message: str, *, status: int, repo: str, verb: str) -> Any:
+        from bay_cli.errors import BayError, ErrorCode
+
+        err = BayError(
+            message,
+            code=ErrorCode.CONFIG_ERROR,
+            hint=token_fix_hint(self.source, repo, verb, self._need),
+        )
+        err.http_status = status  # type: ignore[attr-defined]
+        return err
 
     def _call(
         self, method: str, path: str, *, repo: str, body: dict[str, Any] | None = None
@@ -555,20 +568,24 @@ class GitHubHooks:
                 code=ErrorCode.REMOTE_ERROR,
                 hint=f"Check that the repo {repo} was not moved or renamed, and use its new name.",
             )
+        label = SOURCE_LABELS[self.source]
+        verb = "write" if write else "read"
         if code == 401:
-            raise BayError(
-                f"GitHub refused the github_admin_token (HTTP 401) on {repo}",
-                code=ErrorCode.CONFIG_ERROR,
-                hint="The token is not valid or expired. " + WRITE_ACCESS_HINT,
+            raise self._access_error(
+                f"GitHub refused the token of the {label} (HTTP 401) on {repo}: it is not "
+                "valid or it expired",
+                status=code, repo=repo, verb=verb,
             )
         if code in (403, 404):
-            verb = "write" if write else "read"
-            raise BayError(
-                f"the github_admin_token cannot {verb} the webhooks of {repo} (HTTP {code})",
-                code=ErrorCode.CONFIG_ERROR,
-                hint="GitHub answers 404 also for a repo the token cannot see. "
-                + WRITE_ACCESS_HINT,
+            err = self._access_error(
+                f"the {label} cannot {verb} the webhooks of {repo} (HTTP {code})",
+                status=code, repo=repo, verb=verb,
             )
+            if code == 404:
+                err.hint = "GitHub answers 404 also for a repo the token cannot see. " + (
+                    err.hint or ""
+                )
+            raise err
         if code == 422:
             raise BayError(
                 f"GitHub refused the hook for {repo} (HTTP 422: {self._reasons(resp)})",
@@ -625,6 +642,10 @@ class GitHubHooks:
     def get(self, owner: str, name: str, hook_id: Any) -> dict[str, Any]:
         repo = f"{owner}/{name}"
         return self._call("GET", f"/repos/{repo}/hooks/{hook_id}", repo=repo) or {}
+
+    def delete(self, owner: str, name: str, hook_id: Any) -> None:
+        repo = f"{owner}/{name}"
+        self._call("DELETE", f"/repos/{repo}/hooks/{hook_id}", repo=repo)
 
 
 #: How often and how long the verb waits for the ping's answer: 10 x 1 s.
@@ -889,3 +910,243 @@ def hook_targets(
         targets.append(HookTarget(name, [name], owner, repo, domain, env))
     targets.sort(key=lambda t: t.container)
     return targets, skipped
+
+
+# ── The hook targets of a project and of the fleet (2.28.0) ──────────────
+#
+# One code path for all three verbs: add-webhook (one project), the health
+# check of bay validate (every project of a box env) and prune-webhooks
+# (every project of the fleet).
+
+
+def build_server_place(cx: Any, fleet_doc: dict[str, Any], box_env: str) -> tuple[list[str], str]:
+    """``(inventory groups of the build server host, its box env)``."""
+    from bay_cli import plan as planmod
+    from bay_cli import receipts
+    from bay_cli.errors import BayError
+
+    server = planmod._group_var(cx, box_env, "build_server")
+    if not server:
+        raise BayError.config(
+            f"a remote build needs build_server, and group_vars of {box_env} do not set it",
+            hint="Set build_server to the inventory host that builds.",
+        )
+    if "{{" in str(server):
+        raise BayError.config(
+            f"build_server is a Jinja value ({server}); Bay cannot tell where a push must land",
+            hint="Set build_server to the inventory host name itself.",
+        )
+    try:
+        names = receipts.inventory_names(cx.fleet_root, cx.framework_root)
+    except RuntimeError as exc:
+        raise BayError(f"cannot read the inventory to find the build server: {exc}") from None
+    host = str(server)
+    groups = sorted(g for g, hosts in names.items() if host in hosts and g != host)
+    if host not in names:
+        raise BayError.config(
+            f"build_server {host} is not a host of the inventory",
+            hint="Set build_server to a host in hosts/<env>.",
+        )
+    envs = sorted({str(b.get("env")) for b in (fleet_doc.get("boxes") or {}).values()
+                   if isinstance(b, dict) and b.get("env")})
+    env = box_env if box_env in groups else next((e for e in envs if e in groups), None)
+    if env is None:
+        raise BayError.config(
+            f"build_server {host} is in no box env of bay.fleet.toml, so Bay cannot tell "
+            "which vault holds the secret of its receiver",
+        )
+    return groups, env
+
+
+@dataclasses.dataclass
+class ProjectHooks:
+    """The hook targets of one project in one env."""
+
+    project: str
+    env: str
+    box: str
+    box_env: str
+    targets: list[HookTarget]
+    skipped: list[dict[str, str]]
+
+
+#: The reason words of a skipped container whose hook Bay cannot judge.
+JINJA_STRATEGY = "its build strategy is a Jinja value"
+
+
+def project_hook_targets(
+    cx: Any,
+    proj: Any,
+    env: str,
+    *,
+    services: dict[str, Any],
+    build_server: Any,
+    pinned: dict[str, Any] | None = None,
+) -> ProjectHooks:
+    """The hooks that the pinned build containers of ``proj`` in ``env`` need.
+
+    ``proj`` is a ``plan.ProjectRef``. ``services`` is the compiled
+    ``services`` map. ``build_server(box_env)`` returns the place of the
+    build server (:func:`build_server_place`); the caller may cache it.
+    ``pinned`` is the bay.toml at the env's pin, when the caller has read it.
+    """
+    from bay_cli import lockfile
+    from bay_cli import plan as planmod
+    from bay_cli.errors import BayError, ErrorCode
+
+    project = proj.name
+    if pinned is None:
+        pinned = planmod.doc_at(proj, lockfile.env_pin(proj.lock, env))
+    if pinned is None:
+        raise BayError(
+            f"{project} has no pinned bay.toml for {env}, so Bay does not know its containers yet",
+            hint=f"Run `bay up {env} --project {project}` first, then run this again.",
+        )
+    names = planmod.project_containers(project, pinned, proj.lock, proj.primary_env).get(env)
+    if not names:
+        raise BayError(
+            f"{project} has no [deploy.{env}] in its pinned bay.toml", code=ErrorCode.NOT_FOUND
+        )
+    box, box_env = planmod.resolve_box(proj, env, pinned)
+    if box is None or box_env is None:
+        raise BayError.config(f"{project} {env}: box {box} is not in bay.fleet.toml [boxes]")
+    default = planmod._group_var(cx, box_env, "git_deploy_build_strategy")
+    targets, skipped = hook_targets(
+        proj.fleet,
+        services,
+        sorted(set(names.values())),
+        main=names.get("web"),
+        box=box,
+        box_env=box_env,
+        strategy_of=lambda entry: planmod.build_strategy(entry, default),
+        build_server=lambda: build_server(box_env),
+    )
+    return ProjectHooks(project, env, box, box_env, targets, skipped)
+
+
+def cached_build_server(cx: Any, fleet_doc: dict[str, Any]) -> Any:
+    """:func:`build_server_place` per box env, read once each (it runs ansible-inventory)."""
+    memo: dict[str, tuple[list[str], str]] = {}
+
+    def place(box_env: str) -> tuple[list[str], str]:
+        if box_env not in memo:
+            memo[box_env] = build_server_place(cx, fleet_doc, box_env)
+        return memo[box_env]
+
+    return place
+
+
+def fleet_hook_targets(cx: Any) -> tuple[list[ProjectHooks], list[str]]:
+    """``(hooks, problems)``: the hook targets of every pinned project env of the fleet.
+
+    A project env counts when the lock pins it and its pinned bay.toml has
+    ``[deploy.<env>]``: only then does a receiver know its containers.
+    ``problems`` names each project or env whose targets Bay could not
+    tell (``<project>: <why>``); its hooks are then unknown.
+    """
+    from bay_cli import lockfile
+    from bay_cli import plan as planmod
+    from bay_cli.errors import BayError
+
+    fleet_doc = planmod.load_fleet_doc(cx)
+    current, _state = planmod.current_services(cx)
+    services = current.get("services") or {}
+    server = cached_build_server(cx, fleet_doc)
+    out: list[ProjectHooks] = []
+    problems: list[str] = []
+    for name in planmod.fleet_projects(cx):
+        try:
+            proj = planmod.load_project(cx, name, fetch=False)
+        except BayError as exc:
+            problems.append(f"{name}: {exc}")
+            continue
+        base = planmod.doc_at(proj, proj.lock.get("commit")) or {}
+        envs = set(proj.lock.get("envs") or {}) | set(base.get("deploy") or {})
+        for env in sorted(envs):
+            pinned = planmod.doc_at(proj, lockfile.env_pin(proj.lock, env))
+            if pinned is None or env not in (pinned.get("deploy") or {}):
+                continue
+            try:
+                out.append(
+                    project_hook_targets(
+                        cx, proj, env, services=services, build_server=server, pinned=pinned
+                    )
+                )
+            except BayError as exc:
+                problems.append(f"{name} {env}: {exc}")
+    return out, problems
+
+
+def unjudged_names(hooks: list[ProjectHooks]) -> set[str]:
+    """Containers whose push target Bay cannot tell (a Jinja strategy): never orphans."""
+    return {
+        s["container"]
+        for ph in hooks
+        for s in ph.skipped
+        if s.get("reason", "").startswith(JINJA_STRATEGY)
+    }
+
+
+def health_of(
+    target: HookTarget, hooks: list[dict[str, Any]], *, project: str, env: str
+) -> list[ProbeResult]:
+    """The health check of one target: the judgement of ``add-webhook --check``.
+
+    Missing, wrong settings and a last answer that is not 200 fail. A hook
+    that never had a delivery is a note. A second hook in a group and an
+    old hook of the same container warn.
+    """
+    row = ensure_hook(
+        None,  # type: ignore[arg-type]  # check mode makes no call
+        target, "", hooks, project=project, env=env, check=True, sleep=None,
+    )
+    name = row["container"]
+    url = row["url"]
+    nxt = f"; next: {row['next']}" if row["next"] else ""
+    out: list[ProbeResult] = []
+    if row["action"] == "missing":
+        builds = (
+            " (one hook, for any of " + ", ".join(f"'{m}'" for m in target.members) + ")"
+            if len(target.members) > 1 else ""
+        )
+        out.append(
+            ProbeResult(name, "fail", f"no webhook found for '{name}' at {url}{builds}{nxt}")
+        )
+        return out
+    found = next(h for h in hooks if h.get("id") == row["hook_id"])
+    settings = hook_problems(found)
+    code = last_code(found)
+    if settings:
+        out.append(ProbeResult(
+            name, "fail", f"webhook for '{name}' at {url} is broken: {'; '.join(settings)}{nxt}"
+        ))
+    elif code is None:
+        out.append(ProbeResult(
+            name, "note",
+            f"hook for '{name}' at {url} has never received a delivery; the first push "
+            "will validate it end to end",
+        ))
+    elif code != 200:
+        out.append(ProbeResult(
+            name, "fail",
+            f"webhook for '{name}' returned HTTP {code} on its last delivery "
+            f"({row['verification']}){nxt}",
+        ))
+    else:
+        out.append(ProbeResult(name, "ok", f"webhook for '{name}' is healthy (last HTTP 200)"))
+    others = [m for m in target.members if m != name]
+    if others and not row["redundant_hooks"] and out[0].status != "fail":
+        out.append(ProbeResult(
+            name, "ok",
+            f"the hook for '{name}' also builds " + ", ".join(f"'{m}'" for m in others)
+            + " (same bay.toml)",
+        ))
+    if row["redundant_hooks"]:
+        out.append(ProbeResult(
+            name, "warn",
+            "the services " + ", ".join(f"'{m}'" for m in target.members) + " of one bay.toml "
+            f"have more than one hook ({', '.join([url, *row['redundant_hooks']])}). Keep one "
+            "hook: a second one is redundant, and the receiver does not always drop the repeat",
+        ))
+    # A hook of the same container on another fleet domain shows up as an orphan.
+    return out

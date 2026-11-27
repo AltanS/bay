@@ -80,3 +80,19 @@ def _unbind_fleet():
     ansible.bind_fleet(None)
     yield
     ansible.bind_fleet(None)
+
+
+@pytest.fixture(autouse=True)
+def _no_gh_login(monkeypatch):
+    """No test runs the real `gh` binary (2.28.0 reads the token of the gh login).
+
+    The runner reports a missing `gh`, so the hook verbs fall back to the vault
+    as on a machine with no gh. A test of the gh path passes its own runner or
+    sets `github_webhook.gh_run` itself.
+    """
+    from bay_cli import github_webhook
+
+    def no_gh(*_args, **_kwargs):
+        raise FileNotFoundError("gh is not run in tests")
+
+    monkeypatch.setattr(github_webhook, "gh_run", no_gh)

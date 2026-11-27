@@ -419,83 +419,122 @@ def _read_vault_token(root: Path, env: str, key: str) -> str | None:
 @app.command("prune-webhooks")
 def prune_webhooks(
     ctx: typer.Context,
-    repo: str = typer.Argument(help="GitHub repo in owner/name format (e.g., MyOrg/myapp)"),
-    env: str = typer.Option("production", "--env", "-e", help="Target environment for vault and webhook_domain lookup."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="List orphan hooks without deleting them."),
+    repo: str = typer.Argument(help="GitHub repo in owner/name format (e.g., acme/shop)"),
+    env: str = typer.Option(
+        "production", "--env", "-e",
+        help="The env whose vault holds github_admin_token, when there is no gh login.",
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="List orphan hooks without deleting them."
+    ),
 ) -> None:
     """List and optionally delete orphan GitHub webhooks for a repository.
 
-    Orphans are hooks under this consumer's webhook domain that no current
-    service claims. Requires github_admin_token in the vault.
+    An orphan is a hook of the repo whose URL is
+    https://<domain>/webhook/<name>, where <domain> is any webhook domain of
+    the fleet ([webhook] domain or a box webhook_domain in bay.fleet.toml),
+    and that no hook target of the fleet claims. The hook targets are the
+    ones bay service add-webhook makes, for every pinned project. A hook
+    under any other domain is never touched.
+
+    Since 2.28.0 the token comes from your gh login first (gh auth login),
+    else from github_admin_token in the vault of --env. It needs write
+    access to the webhooks of the repo (classic token: repo or
+    admin:repo_hook; fine-grained token: Webhooks read and write). Bay
+    never stores the token.
 
     Examples:
 
-        bay service prune-webhooks MyOrg/myapp --dry-run
-        bay service prune-webhooks MyOrg/myapp
+        bay service prune-webhooks acme/shop --dry-run
+        bay service prune-webhooks acme/shop
     """
+    _prune_webhooks(context_or_cwd(ctx), repo, env, dry_run=dry_run)
+
+
+def _prune_webhooks(
+    cx: Any, repo: str, env: str, *, dry_run: bool, http: Any = None, gh_run: Any = None
+) -> None:
+    """The verb without the CLI. ``http`` and ``gh_run`` replace requests and gh (tests)."""
     from rich.prompt import Confirm
     from rich.table import Table as RichTable
 
-    import requests as _requests
-
+    from bay_cli import plan as planmod
+    from bay_cli.errors import ErrorCode
     from bay_cli.github_webhook import (
+        GitHubHooks,
+        claimed_urls,
         find_orphan_hooks,
-        list_repo_hooks,
-        resolve_webhook_domain,
+        fleet_hook_targets,
+        fleet_webhook_domains,
+        resolve_github_token,
+        unjudged_names,
     )
 
-    cfg = _get_config(ctx)
-
-    # 1. Resolve webhook_domain
-    webhook_domain = resolve_webhook_domain(cfg._root, env)
-    if webhook_domain is None:
-        raise BayError.config(
-            "webhook_domain not configured",
-            hint="Set webhook_domain in group_vars/all/main.yml",
-        )
-
-    # 2. Resolve github_admin_token from vault
-    token = _read_vault_token(cfg._root, env, "github_admin_token")
-    if not token:
-        raise BayError.config(
-            "github_admin_token not found in vault",
-            hint=f"Add a read-only GitHub PAT with 'repo' scope via 'bay vault edit {env}'",
-        )
-
-    # 3. Parse repo argument
+    # 1. Parse the repo argument
     parts = repo.split("/")
     if len(parts) != 2 or not parts[0] or not parts[1]:
         raise BayError.config(
             "repo must be in owner/name format",
-            hint="e.g., MyOrg/myapp",
+            hint="e.g., acme/shop",
         )
     owner, repo_name = parts[0], parts[1]
 
-    # 4. Fetch hooks
-    try:
-        hooks = list_repo_hooks(owner, repo_name, token)
-    except _requests.HTTPError as exc:
-        code = exc.response.status_code if exc.response is not None else 0
-        if code in (401, 403):
-            raise BayError.config(
-                f"github_admin_token lacks read access to hooks on {repo} (HTTP {code})",
-                hint="Token needs 'repo' scope",
-            )
-        if code == 404:
-            raise BayError.not_found("repo", repo)
-        raise BayError(f"GitHub API error: HTTP {code}")
+    # 2. The webhook domains of the fleet, from bay.fleet.toml
+    fleet_doc = planmod.load_fleet_doc(cx)
+    domains = fleet_webhook_domains(fleet_doc)
+    if not domains:
+        raise BayError.config(
+            "bay.fleet.toml has no [webhook] domain, so no box runs a webhook receiver "
+            "and no hook of this fleet can exist",
+            hint='Add [webhook] with domain = "deploy.acme.example" and secret = '
+            '"WEBHOOK_SECRET" to bay.fleet.toml, then run bay up.',
+        )
 
-    # 5. Find orphans scoped to this consumer
-    service_names = set(cfg.get_services().keys())
-    orphans = find_orphan_hooks(hooks, webhook_domain, service_names)
+    # 3. The hooks the fleet claims. A project Bay cannot read would make its
+    #    hooks look like orphans, so prune stops.
+    hooks_by_project, problems = fleet_hook_targets(cx)
+    if problems:
+        raise BayError.config(
+            "Bay cannot tell the hook targets of every project, so it cannot tell an orphan: "
+            + "; ".join(problems),
+            hint="Fix these projects first (bay show <project>), then run this again.",
+        )
+    claimed = claimed_urls([t for ph in hooks_by_project for t in ph.targets])
+    keep = unjudged_names(hooks_by_project)
+
+    # 4. The token: the gh login first, else the vault
+    token = resolve_github_token(
+        lambda: _read_vault_token(cx.fleet_root, env, "github_admin_token"),
+        env=env, need="write", run=gh_run,
+    )
+    console.info(f"token: {token.label}")
+
+    # 5. Fetch hooks and find the orphans
+    client = GitHubHooks(token, http=http, need="write")
+    try:
+        hooks = client.list_hooks(owner, repo_name)
+    except BayError as exc:
+        if getattr(exc, "http_status", None) == 404:
+            raise BayError(str(exc), code=ErrorCode.NOT_FOUND, hint=exc.hint) from None
+        raise
+    orphans = find_orphan_hooks(hooks, domains, claimed, keep)
+
+    def emit(orphan_rows: list[dict[str, Any]], deleted: list[Any]) -> None:
+        if console.is_json_mode():
+            console.emit_result(
+                {
+                    "repo": repo,
+                    "orphans": orphan_rows,
+                    "deleted": deleted,
+                    "dry_run": dry_run,
+                    "token_source": token.source,
+                },
+                command="service.prune-webhooks",
+            )
 
     if not orphans:
         console.success(f"No orphan webhooks found for {repo}")
-        if console.is_json_mode():
-            console.emit_result(
-                {"repo": repo, "orphans": [], "deleted": [], "dry_run": dry_run},
-                command="service.prune-webhooks",
-            )
+        emit([], [])
         return
 
     # 6. Display orphans table
@@ -507,24 +546,23 @@ def prune_webhooks(
 
     for h in orphans:
         hook_id = str(h.get("id", ""))
-        url = h.get("config", {}).get("url", "")
+        url = (h.get("config") or {}).get("url", "")
         last_resp = h.get("last_response") or {}
         last_code = str(last_resp.get("code", "—")) if isinstance(last_resp, dict) else "—"
         created_at = str(h.get("created_at", ""))
         table.add_row(hook_id, url, last_code, created_at)
 
-    console.console.print()
-    console.console.print(table)
-    console.console.print()
+    if not console.is_json_mode():
+        console.console.print()
+        console.console.print(table)
+        console.console.print()
 
-    orphan_summary = [{"id": h.get("id"), "url": h.get("config", {}).get("url", "")} for h in orphans]
+    orphan_summary = [
+        {"id": h.get("id"), "url": (h.get("config") or {}).get("url", "")} for h in orphans
+    ]
 
     if dry_run:
-        if console.is_json_mode():
-            console.emit_result(
-                {"repo": repo, "orphans": orphan_summary, "deleted": [], "dry_run": True},
-                command="service.prune-webhooks",
-            )
+        emit(orphan_summary, [])
         return
 
     # 7. Confirm deletion
@@ -534,32 +572,20 @@ def prune_webhooks(
             return
 
     # 8. Delete
-    import requests as _req2
-
     deleted_ids: list[int | str] = []
     for h in orphans:
         hook_id = h.get("id")
-        hook_url_val = h.get("config", {}).get("url", "")
+        hook_url_val = (h.get("config") or {}).get("url", "")
         try:
-            resp = _req2.delete(
-                f"https://api.github.com/repos/{owner}/{repo_name}/hooks/{hook_id}",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-            console.success(f"Deleted hook {hook_id}: {hook_url_val}")
-            deleted_ids.append(hook_id)
-        except _req2.RequestException as e:
-            console.warning(f"Failed to delete hook {hook_id}: {e}")
+            client.delete(owner, repo_name, hook_id)
+        except BayError as exc:
+            # The text of a BayError from GitHubHooks holds no credential.
+            console.warning(f"Failed to delete hook {hook_id}: {exc}")
+            continue
+        console.success(f"Deleted hook {hook_id}: {hook_url_val}")
+        deleted_ids.append(hook_id)
 
-    if console.is_json_mode():
-        console.emit_result(
-            {"repo": repo, "orphans": orphan_summary, "deleted": deleted_ids, "dry_run": False},
-            command="service.prune-webhooks",
-        )
+    emit(orphan_summary, deleted_ids)
 
 
 # ── add-webhook command (2.27.0) ───────────────────────────────────────────
@@ -611,44 +637,6 @@ def _vault_secret(cx: Any, box_env: str, name: str) -> str | None:
     secrets = data.get("secrets")
     value = secrets.get(name) if isinstance(secrets, dict) else None
     return str(value) if value else None
-
-
-def _build_server_place(cx: Any, fleet_doc: dict[str, Any], box_env: str) -> tuple[list[str], str]:
-    """``(inventory groups of the build server host, its box env)``."""
-    from bay_cli import plan as planmod
-    from bay_cli import receipts
-
-    server = planmod._group_var(cx, box_env, "build_server")
-    if not server:
-        raise BayError.config(
-            f"a remote build needs build_server, and group_vars of {box_env} do not set it",
-            hint="Set build_server to the inventory host that builds.",
-        )
-    if "{{" in str(server):
-        raise BayError.config(
-            f"build_server is a Jinja value ({server}); Bay cannot tell where a push must land",
-            hint="Set build_server to the inventory host name itself.",
-        )
-    try:
-        names = receipts.inventory_names(cx.fleet_root, cx.framework_root)
-    except RuntimeError as exc:
-        raise BayError(f"cannot read the inventory to find the build server: {exc}") from None
-    host = str(server)
-    groups = sorted(g for g, hosts in names.items() if host in hosts and g != host)
-    if host not in names:
-        raise BayError.config(
-            f"build_server {host} is not a host of the inventory",
-            hint="Set build_server to a host in hosts/<env>.",
-        )
-    envs = sorted({str(b.get("env")) for b in (fleet_doc.get("boxes") or {}).values()
-                   if isinstance(b, dict) and b.get("env")})
-    env = box_env if box_env in groups else next((e for e in envs if e in groups), None)
-    if env is None:
-        raise BayError.config(
-            f"build_server {host} is in no box env of bay.fleet.toml, so Bay cannot tell "
-            "which vault holds the secret of its receiver",
-        )
-    return groups, env
 
 
 def _render_rows(doc: dict[str, Any]) -> None:
@@ -711,10 +699,12 @@ def add_webhook(
     first bay up the receiver does not know the service. Run this verb once
     after the first bay up of a build project.
 
-    Needs github_admin_token in the vault, with write access to the webhooks
-    of the repo (classic token: admin:repo_hook; fine-grained token:
-    Webhooks read and write). Exit code: 0 when every hook is ok or was
-    made, 1 otherwise.
+    The GitHub token comes from your gh login first (gh auth login), so it
+    stays on your machine; else from github_admin_token in the vault. Bay
+    never stores it. It needs write access to the webhooks of the repo
+    (classic token: repo or admin:repo_hook; fine-grained token: Webhooks
+    read and write). Exit code: 0 when every hook is ok or was made, 1
+    otherwise.
 
     Examples:
 
@@ -728,6 +718,7 @@ def add_webhook(
         find_bay_toml,
         fleet_context,
     )
+    from bay_cli.github_webhook import SOURCE_LABELS
 
     try:
         here = find_bay_toml(Path.cwd())
@@ -741,6 +732,7 @@ def add_webhook(
     if as_json or console.is_json_mode():
         _echo_json(doc)
     else:
+        typer.echo(f"token: {SOURCE_LABELS[doc['token_source']]}")
         _render_rows(doc)
     raise typer.Exit(int(doc["exit_code"]))
 
@@ -753,49 +745,36 @@ def _add_webhook(
     check: bool,
     http: Any = None,
     sleep: Any = None,
+    gh_run: Any = None,
 ) -> dict[str, Any]:
     """The verb without the CLI: resolve everything, then make the GitHub calls.
 
-    ``http`` replaces the ``requests`` module and ``sleep`` the wait between
-    two polls (tests).
+    ``http`` replaces the ``requests`` module, ``sleep`` the wait between
+    two polls and ``gh_run`` the runner of the gh call (tests).
     """
     import time
 
-    from bay_cli import lockfile
     from bay_cli import plan as planmod
     from bay_cli.errors import ErrorCode
-    from bay_cli.github_webhook import GitHubHooks, ensure_hook, hook_targets
+    from bay_cli.github_webhook import (
+        GitHubHooks,
+        cached_build_server,
+        ensure_hook,
+        project_hook_targets,
+        resolve_github_token,
+    )
 
     proj = planmod.load_project(cx, project, cwd=Path.cwd(), fetch=False)
     env = env or proj.primary_env
-    pin = lockfile.env_pin(proj.lock, env)
-    pinned = planmod.doc_at(proj, pin)
-    if pinned is None:
-        raise BayError(
-            f"{project} has no pinned bay.toml for {env}, so Bay does not know its containers yet",
-            hint=f"Run `bay up {env} --project {project}` first, then run this again.",
-        )
-    names = planmod.project_containers(project, pinned, proj.lock, proj.primary_env).get(env)
-    if not names:
-        raise BayError(
-            f"{project} has no [deploy.{env}] in its pinned bay.toml", code=ErrorCode.NOT_FOUND
-        )
-    box, box_env = planmod.resolve_box(proj, env, pinned)
-    if box is None or box_env is None:
-        raise BayError.config(f"{project} {env}: box {box} is not in bay.fleet.toml [boxes]")
     services, _state = planmod.current_services(cx)
-    services = services.get("services") or {}
-    default = planmod._group_var(cx, box_env, "git_deploy_build_strategy")
-    targets, skipped = hook_targets(
-        proj.fleet,
-        services,
-        sorted(set(names.values())),
-        main=names.get("web"),
-        box=box,
-        box_env=box_env,
-        strategy_of=lambda entry: planmod.build_strategy(entry, default),
-        build_server=lambda: _build_server_place(cx, proj.fleet, box_env),
+    found = project_hook_targets(
+        cx,
+        proj,
+        env,
+        services=services.get("services") or {},
+        build_server=cached_build_server(cx, proj.fleet),
     )
+    targets, skipped, box_env = found.targets, found.skipped, found.box_env
     if not targets:
         why = "; ".join(f"{s['container']}: {s['reason']}" for s in skipped)
         raise BayError(
@@ -806,15 +785,13 @@ def _add_webhook(
         )
 
     # Every credential before any call: a missing one writes nothing.
-    token = _read_vault_token(cx.fleet_root, box_env, "github_admin_token")
-    if not token:
-        raise BayError.config(
-            f"github_admin_token not found in the vault of {box_env}",
-            hint=f"Add a GitHub token via `bay vault edit {box_env}`. It needs write access to "
-            "the webhooks of the repo: a classic token needs admin:repo_hook, a fine-grained "
-            "token needs Webhooks: Read and write. Without one, register the hook by hand "
-            "(docs/build-pipeline.md).",
-        )
+    # The gh login first; the vault is read only when gh gave no token.
+    token = resolve_github_token(
+        lambda: _read_vault_token(cx.fleet_root, box_env, "github_admin_token"),
+        env=box_env,
+        need="write",
+        run=gh_run,
+    )
     secret_name = str((proj.fleet.get("webhook") or {}).get("secret") or "")
     secrets: dict[str, str] = {}
     if not check:
@@ -829,7 +806,7 @@ def _add_webhook(
                 )
             secrets[target_env] = value
 
-    client = GitHubHooks(token, http=http, secrets=tuple(secrets.values()))
+    client = GitHubHooks(token, http=http, secrets=tuple(secrets.values()), need="write")
     listed: dict[str, list[dict[str, Any]]] = {}
     rows = []
     for target in targets:
@@ -853,6 +830,7 @@ def _add_webhook(
         "project": project,
         "env": env,
         "check": check,
+        "token_source": token.source,
         "hooks": rows,
         "skipped": skipped,
         "result": "failed" if failed else "ok",
