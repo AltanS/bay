@@ -432,8 +432,8 @@ def prune_webhooks(
 
     An orphan is a hook of the repo whose URL is
     https://<domain>/webhook/<name>, where <domain> is any webhook domain of
-    the fleet ([webhook] domain or a box webhook_domain in bay.fleet.toml),
-    and that no hook target of the fleet claims. The hook targets are the
+    the fleet (the domain of the webhook table, or a box webhook_domain, in
+    bay.fleet.toml), and that no hook target of the fleet claims. The hook targets are the
     ones bay service add-webhook makes, for every pinned project. A hook
     under any other domain is never touched.
 
@@ -690,7 +690,7 @@ def add_webhook(
     the domain of the box that runs the container; for a remote build, the
     domain of the build server. The extra services of one bay.toml need one
     hook. The hook is active, sends push events as JSON, checks TLS and
-    carries the secret that [webhook] secret of bay.fleet.toml names. Every
+    carries the secret that the webhook table of bay.fleet.toml names. Every
     write sends the full config. After a create or a repair the verb sends
     a ping and reports the receiver's answer.
 
