@@ -486,6 +486,7 @@ Risk is set by the data that a step touches.
 | Deploy webhook changed | shared |
 | `egress_fleet = "web"` added to an egress service, also on a new container (a second `container` step next to `changed: egress` or `new container`; the reason names the container and says that it may open tcp 80 and 443 on the public address of every fleet box). The box firewall changes; the container is not recreated. See [bay-toml.md](bay-toml.md#egress_fleet-the-fleets-own-websites) | shared |
 | `egress_fleet` removed (the same second step; the reason says that `bay up` closes the ports) | safe |
+| Plain `bay rollback` would move a container away from code that no `bay up` deployed (`kind: image`, action `update`, since 2.28.0). A push deployed that code after the last `bay up`. The reason names the running commit, the target commit and the `--to` form. Needs `bay approve` or `--force --reason`. `bay plan`, `bay up` and `bay rollback --to` never make it | destructive |
 | Scheduled job added, changed or removed (`kind: job`) | safe |
 | First image of a build container that has no image yet (`kind: image`, action `create`, since 2.27.0). `bay up` builds it before it creates the container, see [The first image](#the-first-image) | safe |
 | `owner` set on a new volume (`kind: volume`, action `update`, since 2.26.0). No container is recreated: the owner is not part of the container. `bay up` creates the volume with the owner | safe |
@@ -1250,11 +1251,12 @@ you name. Plain rollback takes the environment's `previous` commit and runs `bay
 it. The two pins swap, so a second rollback undoes the first. Bay refuses when there is no
 `previous`. The output names the old and the new commit and the steps.
 
-Rollback is unchanged since 2.27.0. Plain `bay rollback` goes to the state before the last
-`bay up`: the `previous` pin and the code in `previous.containers`. A push needs no `bay up`
-(`bay show` says `building`, then `ok`), so the last `bay up` is the last settings change. That
-state can be older code than the last good push. To undo only a bad push, run
-`bay rollback --to <last good commit>` or push a revert (see
+Plain `bay rollback` goes to the state before the last `bay up`: the `previous` pin and the
+code in `previous.containers`. A push needs no `bay up` (`bay show` says `building`, then `ok`),
+so the last `bay up` is the last settings change. That state can be older code than the last
+good push. Since 2.28.0, plain `bay rollback` has two guards for that case (see "The target image
+must be on the box" and "A stop when the box runs pushed code" below). To undo only a bad push,
+run `bay rollback --to <last good commit>` or push a revert (see
 [Undo a bad push in branch mode](#undo-a-bad-push-in-branch-mode)).
 
 - Config: the pin moves back to `previous` in the lock, and Bay compiles that commit's
@@ -1264,12 +1266,13 @@ state can be older code than the last good push. To undo only a bad push, run
   that `bay up`, from the receipt the plan read. Plain rollback asks the box to point `:latest`
   of each container at `<image>:<commit12>` of that commit, then the deploy runs. The record waits
   in the lock like `previous` itself, so a later deploy of the box env does not move it. The
-  result lists the targets in `code_targets`. When the box cannot do it, the container keeps its
-  image and the result says so: `code_kept` in the JSON, and `code: kept <container> (<reason>)`
-  in the output. The usual reasons are a container that the lock names with `commit: null` ("the
-  lock names no commit for this container", for example a receipt from before 2.1), and an image
-  that is no longer on the box; then only the config rolled back. Use
-  `bay rollback --to <commit>` to move the code: it refuses instead of skipping.
+  result lists the targets in `code_targets`. Since 2.28.0, a target image that is not on the box
+  stops plain rollback before anything moves (see "The target image must be on the box"). The
+  container that the lock names with `commit: null` ("the lock names no commit for this
+  container", for example a receipt from before 2.1) still keeps its image: the result says so
+  with `code_kept` in the JSON and `code: kept <container> (<reason>)` in the output, and only the
+  config rolls back. The box can still skip a move that the CLI could not see, and `code_kept`
+  says so too.
 - Freeze: Bay sets `frozen = true` and `frozen_commit` on the environment in
   the lock. `frozen_commit` is the commit that the rollback went **to**: the
   commit now pinned, or the `--to` commit. While the environment is frozen, a
@@ -1280,6 +1283,38 @@ state can be older code than the last good push. To undo only a bad push, run
 
 A lock written before 2.2.0 has no `previous.containers`. Then the code target is the box's
 `<env>.prev.json`, which every deploy of the box env rotates, and the result says so in a note.
+Neither guard below can check a rollback with that target: it has no commit to name.
+
+**The target image must be on the box (since 2.28.0).** For each build container that
+`previous.containers` names with a commit T, Bay compares T with the commit R that the box
+receipt says the container runs now. When T differs from R, the rollback would move code, so Bay
+asks the box (`docker image ls`) for `<image>:<T12>`, as `--to` does. When the image is not there,
+plain rollback stops before it writes the lock, commits, claims or deploys. The message names the
+container, the missing image, the commit that the box runs now and the commit tags that the box
+has. It ends with the next command: `bay rollback <env> --project <p> --to <commit>`, with a tag
+from that list. `--force` does not skip this stop, because there is no image to go to. A box that
+cannot be asked stops the rollback too, as it stops `--to`. When T equals R, the box needs no
+image and nothing stops. A container with `commit: null` keeps today's `code_kept`. When the
+receipt names no commit for the container (R is unknown), Bay does not ask. So plain rollback
+never freezes an environment on code that it failed to move.
+
+**A stop when the box runs pushed code (since 2.28.0).** A push deploys code and never moves the
+lock. So after a `bay up` at A and the pushes B, C and D, the box runs D, but the lock knows only
+A. A plain rollback would move the container to T, the code from before the `bay up` at A, and
+the work of B and C would leave the box without a word. Bay stops that. The rollback plan gets
+one more step, kind `image`, action `update`, risk `destructive`, with the container and the
+project. The reason names R and T, and the form `bay rollback <env> --project <p> --to <commit>`
+that undoes only the last push. The step shows in the JSON and in the human output of the refused
+rollback. The step appears when R is known and
+
+- the project's `bay.toml` lives in the app repo: R is neither the pinned commit nor T;
+- the project lives in the fleet (its pin is a fleet commit, so `bay up` passes no code target for
+  it): R is not T.
+
+The verdict is `approve` (exit 10) and the usual rules apply (see the next paragraph). A rollback
+right after a `bay up`, with no push since, has no such step: R is the pin. When R is unknown, the
+plan has no step and the rollback runs as before. The stop of the image check above comes first,
+so its message also names R.
 
 **The rollback plan and its verdict.** `bay rollback` plans, then applies, like `bay up`. It has
 no `--plan-id`. A verdict of `blocked` (exit 20) or `stale` (exit 30) stops it, and `--force`
@@ -1288,7 +1323,10 @@ never overrides those. A verdict of `approve` (exit 10) stops it unless you pass
 <plan-id> --reason "<why>"` works too: the refusal prints the plan id of the rollback plan, and the
 approval counts when the next `bay rollback` makes a plan with the same hash, so nothing may move in
 between. `--force --reason` is the sure form. A rollback across a box move needs `--data keep`
-(see [Box move](#box-move)).
+(see [Box move](#box-move)). Since 2.28.0 the verdict is `approve` too when the box runs pushed
+code (the `image` step above): the plan lists the step, the reason goes to
+`previous.force_reason`, and a plan that `bay approve` approved goes on. The plan then says to run
+the same `bay rollback` again, not `bay up`. `--to` makes no such step.
 
 **An image-only project.** A project with no build container has no code target. Plain rollback
 moves the config pin back and nothing else. `--to` refuses with "builds no image". The freeze is
@@ -1327,7 +1365,11 @@ In `branch` mode a push to the deploy branch can put bad code on the box after y
 touches the lock's `previous` or its `previous.containers`. Only `bay up` and `bay rollback`
 move them. So plain `bay rollback` goes to the state before your last `bay up`. Since a push needs no `bay up`
 (2.27.0), that is the state before the last settings change. It skips the last `bay up`'s code too,
-and it can restore older code than the last good push. To undo only the bad push:
+and it can restore older code than the last good push. Since 2.28.0 Bay does not do that without a
+yes. When the box runs code that a push deployed after the last `bay up`, the rollback plan has a
+destructive `image` step and the rollback stops with exit 10. It names the running commit, the
+target commit and the form below. Go on with `--force --reason "<why>"` or `bay approve` only when
+you want the older code. To undo only the bad push:
 
 ```bash
 bay rollback production --project shop --to <last good commit>
@@ -1359,22 +1401,25 @@ The happy path names one verb:
 
 With `track = "pin"` every push already holds, so the freeze adds nothing you can see.
 Plain `bay rollback` moves the pin back and points the code at the commit in
-`previous.containers`, and skips the code move (`code_kept`) when that image is not on the box. After that skip
-the env is half rolled back: the config is the old pin, and the box still runs the newer code.
-Pin mode means the code follows the pin, and here it does not.
-`bay rollback --to <commit>` refuses before anything moves when `<image>:<commit12>` is not
-on the box:
+`previous.containers`. Since 2.28.0 it refuses before anything moves when that image is not on the
+box, as `--to` does, so plain rollback no longer leaves the env half rolled back (old config on
+newer code). Both forms refuse like this:
 
 ```text
 <image>:<commit12> is not on the box, so bay rollback --to <commit> cannot run it.
 Commit tags on the box: ...
 ```
 
+(The message of plain rollback reads `... so bay rollback cannot move <container> back to it. The
+box runs <commit12> now.` and adds the next command.)
+
 To go forward again: push the fix, wait until its build has finished (the image is tagged
 with the commit), then `bay up` to that commit. In `pin` mode the image must be on the box,
 or the deploy stops before any container changes.
 
-What you see in the half rolled-back state:
+A half rolled-back state can still come from a move that the CLI could not see: the receipt names
+no commit for the container (R is unknown), or the box skips a move after the CLI asked
+(`code_kept`). Plain rollback does not ask the box in the first case. What you see in that state:
 
 - Nothing moves by itself. The env is frozen and every push in `pin` mode only builds and holds.
   The code does not say whether old config on newer code is safe for your app: if it is not, fix
@@ -1388,7 +1433,8 @@ What you see in the half rolled-back state:
   that does not change the settings leaves it `behind` (only `bay up` deploys code here) until the
   box runs HEAD, and then `ok`. A push that changes the settings says `behind` while the box does
   not run HEAD and `ahead` when it does. After a failed `bay up` it says `HALF`.
-- The stop for a missing image happens only in `bay up`, before any container changes.
+- The stop for a missing image happens in `bay up` and, since 2.28.0, in plain `bay rollback` and
+  `bay rollback --to`, before any container changes.
 
 Straight after `bay toml move --to repo` (the old `bay adopt`), `bay rollback` is refused with
 "bay toml move put the bay.toml in the app repo, so there is no earlier app repo pin to return

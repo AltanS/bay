@@ -946,9 +946,16 @@ bay show shop
 - It moves the pin back to `previous` (a record in the lock).
 - It asks the box to point `:latest` at the code the lock records in `previous.containers`: the
   commit each build container ran before the bad `bay up`. A later deploy does not move that
-  record. When the box cannot, the output says `code: kept <container> (<reason>)`: then only the
-  config rolls back. A lock from before 2.2.0 has no such record, so the box's `<env>.prev.json` is
-  the target, and a note says so.
+  record. Since 2.28.0 Bay asks the box first, and when `<image>:<commit12>` of that commit is not
+  on the box, plain rollback stops before anything moves. It lists the commit tags that the box
+  has and names `bay rollback --to <commit>`. `--force` does not skip that stop. A container that
+  the lock names with no commit says `code: kept <container> (<reason>)`: then only the config
+  rolls back. A lock from before 2.2.0 has no such record, so the box's `<env>.prev.json` is the
+  target, and a note says so.
+- Since 2.28.0 it also stops when the box runs code that a push deployed after the last `bay up`.
+  The plan has a destructive `image` step that names the running commit and the target commit, and
+  the verdict is `approve`. Use `bay rollback --to <last good commit>` to undo only the push, or
+  `--force --reason "<why>"` to go on to the older code.
 - It plans like `bay up`. A verdict `approve` stops it unless you pass `--force --reason "<why>"`
   (`--data keep` after a box move). `blocked` and `stale` stop it whatever you pass. There is no
   `--plan-id` ([plan.md](plan.md#bay-rollback)).

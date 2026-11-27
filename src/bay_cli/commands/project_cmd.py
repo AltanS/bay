@@ -976,6 +976,13 @@ def rollback(
     With --to <commit>, the code goes back to that commit's image, which must
     be on the box (the refusal lists the commit tags it has).
 
+    Since 2.28.0 plain rollback also asks the box for the image of the target
+    code first. When it is not there, it stops before anything moves and
+    lists the commit tags the box has (--force does not skip that). When the
+    box runs code that a push deployed after the last bay up, the plan has a
+    destructive image step and the rollback stops (exit 10): use --to to undo
+    only that push, or --force --reason to go back to the older code.
+
     Examples:
 
         bay rollback
