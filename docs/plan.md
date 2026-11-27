@@ -1665,6 +1665,11 @@ container of the project that the fleet compiled or the box runs becomes one
 step: `kind: container`, `action: remove`, risk `destructive`. The reason of
 each step names the volumes and the database that stay (`volume a stays`,
 `volumes a, b stay`, and the same for databases). So the verdict is `approve`.
+Since 2.28.0 the plan also lists what else leaves with the project, as steps of
+risk `safe`: the volume backups and database backups of the project (`kind:
+backup`) and its scheduled jobs (`kind: job`). The deploy of `bay remove` removes
+their timers and scripts. The restic repos and the volumes stay. A backup or a job
+step of another project does not count as part of the removal.
 The plan record has a `remove` block (see [The plan JSON](#the-plan-json)):
 the containers per environment, every named volume by its name on the box
 (`<stack_name>_<volume>`), and the database and its role (the adopted names
@@ -1712,7 +1717,10 @@ them: it does not limit the removal to staging.
 4. Deploy each distinct box environment that the removed environments ran on, one
    after the other (a project in staging and production on one box environment is
    deployed once). The reconciler removes every container that is no longer in the
-   compiled file. The loop stops at the first failure.
+   compiled file. The backup role removes the timer and the script of each backup
+   target that left the file, and the job tasks remove the timer, the start timeout
+   and the script of each job that left it. The restic repos stay. The loop stops at
+   the first failure.
 5. Read the receipt. It must be from this deploy and must not list a container
    of the project, other than as `action: remove`.
 6. Confirmed: the environment leaves the lock. With no environment left,
@@ -1738,7 +1746,18 @@ Bay refuses or blocks a remove when:
   need out and run `bay up` for that project first.
 - the compile without the project would change anything else: another
   project, a route, the webhook or the tailnet allowlist. Apply that with
-  `bay up` first, so the remove plan holds only the removal.
+  `bay up` first, so the remove plan holds only the removal. The text is `the
+  compile also changes what bay remove does not cover (<steps>); apply that with
+  bay up first, then run bay remove again`. The own volume backups, database
+  backups and jobs of the project are not such a change (since 2.28.0). Before
+  2.28.0 they blocked the remove, and `bay up` first could not clear them.
+- the project has `tailnet_hosts`. The DNS record of a tailnet host needs the
+  `headscale` and `traefik` deploy tags, and `bay remove` does not run them. The
+  blocker says: `<name> serves tailnet hosts (<hosts>), and bay remove cannot
+  remove their DNS record; remove tailnet_hosts from [deploy.<env>] in the
+  project's bay.toml, run bay up (it removes the DNS record), then run bay
+  remove again`. Do those steps in that order. When one blocker list holds both
+  kinds, each kind has its own sentence.
 - the fleet is behind its remote, or the fleet repo has uncommitted changes.
 
 **The app side.** `bay remove` changes the fleet and the boxes only. It never touches the app

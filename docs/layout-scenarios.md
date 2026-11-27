@@ -1356,7 +1356,11 @@ delete that env from the app: it is blocked while the `bay.toml` still has `[dep
 because the next `bay up` would start the env again. Delete the `[deploy.staging]` table, commit it
 and push it (for an app in a repo, Bay reads the commit and refuses one the remote lacks), then run
 `bay remove shop --env staging`. The plan has one
-`remove` step per container, risk `destructive`, so the verdict is `approve`:
+`remove` step per container, risk `destructive`, so the verdict is `approve`. The plan also
+lists the volume backups, database backups and scheduled jobs of the project as `safe` steps
+(since 2.28.0): the deploy removes their timers and scripts, and the restic repos stay. A project
+with `tailnet_hosts` is blocked: remove `tailnet_hosts` from `[deploy.<env>]` in its `bay.toml`,
+run `bay up` (it removes the DNS record), then run `bay remove` again.
 
 ```
 bay remove shop

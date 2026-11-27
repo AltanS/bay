@@ -224,6 +224,10 @@ volume whose container runs on the host:
   next deploy (since 2.24.0). The role removes only targets that its own manifest of the last
   run (`targets.json`) recorded, so a script it did not install is never touched. The restic
   repo stays: remove it by hand when you no longer need its snapshots.
+- A removed project takes its backups with it. `bay remove` lists the volume backups and
+  database backups of the project as `backup` steps (since 2.28.0), and its deploy removes
+  their timers and scripts the same way. The restic repos and the volumes stay. You need no
+  `backup = false` and no `bay up` before the remove.
 - `backup = false` on the mount leaves the volume out. A volume from `bay import` carries it,
   because the old YAML fleet backed up no volume. Drop it to start the backups.
 
