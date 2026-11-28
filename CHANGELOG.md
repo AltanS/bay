@@ -8,6 +8,31 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [2.28.0] - 2026-11-28
+
+Plain `bay rollback` no longer moves pushed code back without a word, `bay remove` works for a project with backups or jobs, and the webhook verbs use your `gh` login.
+
+### Changed
+- Plain `bay rollback` checks the target image before anything moves. When `<image>:<commit12>` is not on the box and the code would move, it stops and lists the commit tags on the box. Before, it kept the code, moved the config pin back and froze the environment.
+- Plain `bay rollback` stops when the box runs code that a push deployed after the last `bay up`. The plan shows a destructive `image` step with the running commit and the target commit. `--force --reason` or `bay approve` goes on. To undo only the last push, use `bay rollback --to <commit>`.
+- `bay service add-webhook`, `bay service prune-webhooks` and `bay validate --check-webhook-health` take the GitHub token from the local `gh` login first, then from `github_admin_token` in the vault. The output names the source. Bay never stores the token.
+- `bay validate --check-webhook-health` and `bay service prune-webhooks` use the same hook targets as `add-webhook`: the `[webhook]` table and each box's `webhook_domain` in `bay.fleet.toml`.
+
+### Fixed
+- `bay remove` no longer blocks on the removed project's own volume backup, database backup or scheduled jobs. Their steps are in the plan, and the deploy removes their timers. The restic repos stay.
+- `bay remove` of a project with `tailnet_hosts` still blocks, and now says what clears it: remove `tailnet_hosts`, run `bay up`, then run `bay remove` again.
+- `bay validate --check-webhook-health` skipped on every fleet that keeps its webhook settings in `bay.fleet.toml`. It now checks each hook.
+- `bay service prune-webhooks --json` printed a table into its JSON output.
+- `bay service prune-webhooks --json` deleted the orphan hooks without `--yes`. With `--json` it cannot ask, so it now deletes only with `--yes`, and else stops with exit 1 before any delete.
+
+### Upgrade notes
+- Move every machine that deploys to 2.28.0.
+- `bay validate --check-webhook-health` can now fail where it skipped before, for a hook that is really missing or broken.
+- Run `bay service prune-webhooks <owner>/<repo> --dry-run` first and read the list. A hook of a container on another domain of the fleet now counts as an orphan.
+- A script that runs `bay --json service prune-webhooks` to delete hooks must now add `--yes`.
+- The `gh` login needs admin rights on the repo to write hooks. If `GH_TOKEN` is set in the shell, `gh` returns that token.
+- A script that relied on plain `bay rollback` going on with a missing image must now use `bay rollback --to <commit>`.
+
 ## [2.27.0] - 2026-11-27
 
 The first `bay up` of a new build app now works in one run, and a push of code no longer asks for a `bay up`.
