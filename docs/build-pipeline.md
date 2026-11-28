@@ -521,6 +521,7 @@ from `bay.fleet.toml`: `[webhook] domain` and the `webhook_domain` of each box. 
   one of the webhook domains of the fleet, that no current hook target claims. A hook under any
   other domain is never touched. The health check warns about each orphan. `prune-webhooks
   <owner>/<repo>` lists them and deletes them after you confirm (`--dry-run` deletes nothing).
+  With `--json` it cannot ask, so it deletes only with `--yes`; without it, it stops with exit 1.
 - `prune-webhooks` stops when it cannot tell the hooks of a project (for example, a remote build
   with no `build_server`). Such a project's hooks would look like orphans.
 

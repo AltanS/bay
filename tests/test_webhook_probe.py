@@ -473,6 +473,19 @@ def test_prune_finds_an_orphan_under_a_box_domain(fleet: Path, monkeypatch: pyte
     assert delete["allow_redirects"] is False and delete["timeout"] == gh.API_TIMEOUT
 
 
+def test_prune_json_without_yes_deletes_nothing(fleet: Path, monkeypatch: pytest.MonkeyPatch):
+    """--json cannot ask, so without --yes it stops before any DELETE."""
+    fake = FakeGitHub(_prune_hooks())
+    monkeypatch.setattr(requests, "request", fake.request)
+    result = runner.invoke(app, ["--fleet", str(fleet), "--json", "service",
+                                 "prune-webhooks", "acme/shop"])
+    assert result.exit_code == 1, result.output
+    text = result.output + str(result.exception or "")
+    assert "only with --yes" in text
+    assert [c["method"] for c in fake.calls] == ["GET"]
+    assert len(fake.hooks) == 7
+
+
 def test_prune_dry_run_deletes_nothing(fleet: Path, monkeypatch: pytest.MonkeyPatch):
     fake = FakeGitHub(_prune_hooks())
     monkeypatch.setattr(requests, "request", fake.request)

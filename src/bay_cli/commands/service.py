@@ -447,6 +447,9 @@ def prune_webhooks(
 
         bay service prune-webhooks acme/shop --dry-run
         bay service prune-webhooks acme/shop
+        bay --json --yes service prune-webhooks acme/shop
+
+    With --json it cannot ask, so it deletes only with --yes.
     """
     _prune_webhooks(context_or_cwd(ctx), repo, env, dry_run=dry_run)
 
@@ -565,8 +568,16 @@ def _prune_webhooks(
         emit(orphan_summary, [])
         return
 
-    # 7. Confirm deletion
-    if not console.is_yes_mode() and not console.is_json_mode():
+    # 7. Confirm deletion. --json cannot ask, so it deletes only with --yes.
+    if console.is_json_mode() and not console.is_yes_mode():
+        raise BayError(
+            f"{len(orphans)} orphan webhook(s) found in {repo}; "
+            "--json deletes them only with --yes",
+            code=ErrorCode.VALIDATION_ERROR,
+            hint=f"Read the list with: bay service prune-webhooks {repo} --dry-run --json. "
+            "Then run it again with --yes to delete them.",
+        )
+    if not console.is_yes_mode():
         if not Confirm.ask(f"Delete {len(orphans)} orphan webhook(s) from {repo}?", default=False):
             console.info("Aborted")
             return
