@@ -403,7 +403,7 @@ def _load_project(
     except bay_toml.BayTomlError as exc:
         errors.append(f"{rel}: {exc}")
         return None
-    problems = bay_toml.validate(doc)
+    problems = bay_toml.validate(doc, fleet_defaults=fleet.get("defaults", {}))
     if problems:
         errors.extend(f"{rel}: {v}" for v in problems)
         return None

@@ -122,6 +122,7 @@ services:
       max_file: 2
     log_retention:
       days: 3
+      max_total_size: 500m
       compress: true
     volumes:
       - blog_prod_content:/var/lib/ghost/content

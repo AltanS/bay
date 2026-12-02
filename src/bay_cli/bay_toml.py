@@ -123,13 +123,19 @@ def track(doc: dict[str, Any], env: str) -> str:
     return str(value)
 
 
-def validate(doc: dict[str, Any]) -> list[Violation]:
+def validate(
+    doc: dict[str, Any], *, fleet_defaults: dict[str, Any] | None = None
+) -> list[Violation]:
     """Return every violation in ``doc``, sorted and without duplicates.
 
-    An empty list means the file is valid.
+    An empty list means the file is valid. ``fleet_defaults`` is the
+    ``[defaults]`` table of the fleet the project deploys into, for the rules
+    that depend on it (``logs_max_size`` accepts a ``logs`` that only the fleet
+    sets). ``None`` means the fleet is not known, as in ``bay toml validate``
+    on a single file: such a rule then gives the file the benefit of the doubt.
     """
     found = set(_schema_violations(doc))
-    found.update(_file_rules(doc))
+    found.update(_file_rules(doc, fleet_defaults))
     return sorted(found)
 
 
@@ -258,7 +264,9 @@ def _default_message(error: Any) -> str:
 
 # ── Layer 2: rules that span the file ────────────────────────────────────────
 
-def _file_rules(doc: dict[str, Any]) -> Iterator[Violation]:
+def _file_rules(
+    doc: dict[str, Any], fleet_defaults: dict[str, Any] | None = None
+) -> Iterator[Violation]:
     # These rules read the shapes the schema already promised; a wrong type
     # is reported by layer 1 and skipped here, never raised.
     yield from _no_templating(doc, "")
@@ -281,7 +289,7 @@ def _file_rules(doc: dict[str, Any]) -> Iterator[Violation]:
     yield from _path_rules(services)
     yield from _domain_rules(doc, envs, services)
     yield from _repo_rules(doc, "")
-    yield from _logs_max_size_rules(doc, envs, services)
+    yield from _logs_max_size_rules(doc, envs, services, fleet_defaults)
 
 
 def _logs_set(level: Any) -> bool:
@@ -290,12 +298,20 @@ def _logs_set(level: Any) -> bool:
 
 
 def _logs_max_size_rules(
-    doc: dict[str, Any], envs: dict[str, dict[str, Any]], services: dict[str, Any]
+    doc: dict[str, Any],
+    envs: dict[str, dict[str, Any]],
+    services: dict[str, Any],
+    fleet_defaults: dict[str, Any] | None,
 ) -> Iterator[Violation]:
-    """``logs_max_size`` caps an archive, so it needs a ``logs`` that makes one."""
-    if "logs_max_size" not in doc:
+    """``logs_max_size`` caps an archive, so it needs a ``logs`` that makes one.
+
+    ``logs`` may sit in the file (top level, an environment or a service) or in
+    the fleet defaults, which the compiler also honours. With no fleet at hand
+    the file is given the benefit of the doubt.
+    """
+    if "logs_max_size" not in doc or fleet_defaults is None:
         return
-    levels = [doc, *envs.values(), *services.values()]
+    levels = [doc, *envs.values(), *services.values(), fleet_defaults]
     if any(_logs_set(level) for level in levels):
         return
     yield Violation(

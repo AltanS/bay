@@ -411,8 +411,9 @@ itself rejects. The draft is kept as `tests/fixtures/bay_toml/draft-v2-example.t
 
 ### Image and runtime
 
-These keys sit at the top level. Every key in this table may also be set in a
-`[deploy.<env>]` table to override it for one environment.
+These keys sit at the top level. Every key in this table except `logs_max_size` may
+also be set in a `[deploy.<env>]` table to override it for one environment.
+`logs_max_size` is top level only, and it is one cap for the whole project.
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
@@ -429,7 +430,7 @@ These keys sit at the top level. Every key in this table may also be set in a
 | `update` | `notify`, `auto`, `off` | `notify` | What happens when a newer image appears. |
 | `zero_downtime` | bool | `false` | `true`: the previous container keeps running until the new one is healthy. `false`: there is a gap. `true` on an internal container is (validated, not deployed yet). |
 | `logs` | `"off"` or duration | fleet setting | How long the log archive on the box keeps logs. Rotation is always on. The archive survives a container recreate: Bay writes the last lines to it before a deploy or a push deploy removes the container. |
-| `logs_max_size` | size | `"1g"` | Size cap of the log archive of each container of the project (`"500m"`, `"2g"`). The oldest day goes first when the archive grows past it. Bay always compiles a cap into `log_retention.max_total_size`, so the deploy-time disk budget check counts every archive. Needs `logs` somewhere in the file; `bay toml validate` refuses `logs_max_size` without it. The box needs `log_retention_disk_bytes` in its group vars. |
+| `logs_max_size` | size | `"1g"` | Size cap of the log archive of each container of the project (`"500m"`, `"2g"`). The oldest day goes first when the archive grows past it. Bay always compiles a cap into `log_retention.max_total_size`, so the deploy-time disk budget check counts every archive. Needs a `logs` that makes an archive: in the file, or in the fleet defaults. A fleet-aware command (`bay validate`, `bay plan`, `bay up`) refuses `logs_max_size` when neither sets one; `bay toml validate` on a single file cannot see the fleet and accepts it. The box needs `log_retention_disk_bytes` in its group vars. |
 | `secrets` | list of names | `[]` | Secret names. The values are in the encrypted secrets file of the box env (`group_vars/<box env>/secrets.yml`), so two deploy envs on one box env share one value per name. |
 
 Two more top-level keys apply to the main container. An environment cannot override

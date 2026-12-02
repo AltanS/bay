@@ -811,6 +811,7 @@ class _Importer:
             "zero_downtime",
             "replicas",
             "logs",
+            "logs_max_size",
             "log_rotation",
             "secrets",
             "needs",
@@ -1030,11 +1031,29 @@ class _Importer:
         if retention:
             if "days" in retention:
                 doc["logs"] = f"{retention['days']}d"
-            extra = sorted(set(retention) - {"days"})
+            handled = {"days"}
+            if "max_total_size" in retention:
+                handled.add("max_total_size")
+                cap = str(retention["max_total_size"]).lower()
+                if not _SIZE_RE.match(cap):
+                    flags.append(
+                        f"{where}.log_retention.max_total_size: {retention['max_total_size']!r} "
+                        'is not a size such as "500m" or "2g"; the default cap of 1g applies'
+                    )
+                elif is_web:
+                    # logs_max_size is one top-level key: the cap of every archived
+                    # container of the project.
+                    doc["logs_max_size"] = cap
+                else:
+                    flags.append(
+                        f"{where}.log_retention.max_total_size: logs_max_size is one cap for the "
+                        "whole project (set from the main container); this service gets that one"
+                    )
+            extra = sorted(set(retention) - handled)
             if extra:
                 flags.append(
                     f"{where}.log_retention: {', '.join(extra)} have no bay.toml key; "
-                    "only days is carried over"
+                    "only days and max_total_size are carried over"
                 )
         rotation = svc.get("log_rotation")
         if rotation:

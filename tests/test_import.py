@@ -300,6 +300,19 @@ def test_report_never_prints_a_plain_value(imported: tuple[importer.ImportResult
     assert all("example-password" not in p.read_text() for p in out.rglob("*") if p.is_file())
 
 
+def test_a_custom_log_cap_is_kept_as_logs_max_size(
+    imported: tuple[importer.ImportResult, Path],
+) -> None:
+    _, out = imported
+    doc = toml(out, "projects/blog/bay.toml") if (out / "projects/blog/bay.toml").exists() else None
+    assert doc is not None, sorted(p.name for p in (out / "projects").iterdir())
+    assert doc["logs"] == "3d" and doc["logs_max_size"] == "500m"
+    compiled_services = yaml.safe_load(
+        compiler.compile_fleet(load_inputs(out)).body()
+    )["services"]
+    assert compiled_services["blog-prod"]["log_retention"]["max_total_size"] == "500m"
+
+
 def test_templates_resolve_per_box(imported: tuple[importer.ImportResult, Path]) -> None:
     _, out = imported
     assert (
@@ -316,6 +329,9 @@ def test_flags(imported: tuple[importer.ImportResult, Path]) -> None:
     assert "services.shop.memswap_limit" not in flags
     assert "services.shop.env.clear.REPORT_URL" in flags
     assert "services.blog-prod.log_retention: compress" in flags
+    # max_total_size is carried over as logs_max_size, no longer reported as lost
+    assert "max_total_size have no bay.toml key" not in flags
+    assert "compress have no bay.toml key; only days and max_total_size are carried over" in flags
     assert "webhook.domain: differs per box" not in flags
     assert "API_URL" not in flags
 
