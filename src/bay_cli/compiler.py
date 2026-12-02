@@ -652,7 +652,7 @@ class _Compiler:
             # [deploy.<env>] release replaces the top-level one (_RUNTIME_KEYS).
             entry["release"] = unit.eff["release"]
         logs = level.get("logs", unit.eff.get("logs", self.defaults.get("logs", "off")))
-        retention = _log_retention(logs)
+        retention = _log_retention(logs, unit.doc.get("logs_max_size"))
         if retention is not None:
             entry["log_retention"] = retention
         regions = self._regions([unit.box], unit.label)
@@ -1481,12 +1481,18 @@ def _needs(value: Any) -> dict[str, dict[str, Any]]:
     return {}
 
 
-def _log_retention(logs: str) -> dict[str, int] | None:
+#: Size cap of one container's log archive when bay.toml sets no `logs_max_size`.
+#: Always compiled: an archive without a cap fills the disk, and the deploy-time
+#: disk budget check counts only containers that carry a cap.
+DEFAULT_LOGS_MAX_SIZE = "1g"
+
+
+def _log_retention(logs: str, max_size: str | None = None) -> dict[str, Any] | None:
     if logs == "off":
         return None
     amount, unit = int(logs[:-1]), logs[-1]
     days = {"h": -(-amount // 24), "d": amount, "w": amount * 7}[unit]
-    return {"days": days}
+    return {"days": days, "max_total_size": max_size or DEFAULT_LOGS_MAX_SIZE}
 
 
 def default_output(fleet_root: Path) -> Path:

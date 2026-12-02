@@ -247,13 +247,18 @@ def _config(raw: Any) -> ReconcilerConfig:
         return ReconcilerConfig()
     if not isinstance(raw, Mapping):
         raise ValueError(f"config must be an object, got {type(raw).__name__}")
-    unknown = sorted(set(raw) - set(_CONFIG_KEYS))
+    unknown = sorted(set(raw) - set(_CONFIG_KEYS) - {"log_flush"})
     if unknown:
         raise ValueError(
             f"unknown config key {unknown[0]!r} (known: {', '.join(_CONFIG_KEYS)})"
         )
     values: dict[str, Any] = {}  # each value is checked against _CONFIG_KEYS below
     for key, value in raw.items():
+        if key == "log_flush":
+            if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
+                raise ValueError(f"config 'log_flush' must be a list of names, got {value!r}")
+            values[key] = frozenset(value)
+            continue
         kind = _CONFIG_KEYS[key]
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise ValueError(f"config {key!r} must be a positive number, got {value!r}")

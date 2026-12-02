@@ -13,6 +13,7 @@ falls back to a standard recreate (brief downtime), mirroring deploy_service.yml
 """
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -188,7 +189,29 @@ def _stop_then_remove(client: DockerClient, name: str, cfg: ReconcilerConfig) ->
     calls are no-ops for a container that is already stopped or gone.
     """
     client.stop(name, timeout=cfg.stop_timeout)
+    _flush_logs(client, name, cfg)
     client.remove(name)
+
+
+def _flush_logs(client: DockerClient, name: str, cfg: ReconcilerConfig) -> None:
+    """Archive the last log lines of ``name`` before it is removed (bay.toml ``logs``).
+
+    Runs after the stop, so the lines of the shutdown are in the archive too,
+    and before the remove, which deletes what Docker holds. Docker serves the
+    logs of a stopped container until it is removed. Only for the containers in
+    ``cfg.log_flush``. Best effort: a failure logs one line and the deploy goes
+    on, because the old container must go either way.
+    """
+    if name not in cfg.log_flush:
+        return
+    try:
+        client.flush_logs(name)
+    except Exception as exc:  # noqa: BLE001 - a flush must never fail a deploy
+        print(
+            f"bay_reconcile: log flush for {name} failed ({type(exc).__name__}: {exc}); "
+            "lines since the last archiver run may be lost",
+            file=sys.stderr,
+        )
 
 
 def _canary_swap(spec: ContainerSpec, client: DockerClient, cfg: ReconcilerConfig) -> str:

@@ -7,6 +7,7 @@ no-op never contacts the registry.
 """
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Sequence
 from typing import Any
 
@@ -29,6 +30,12 @@ from .observe import (
     STACK_LABEL,
     parse_state,
 )
+
+#: The unit that runs the host log archiver (roles/log_archive, `log_archive_unit_name`),
+#: the systemctl the sudoers file names, and how long a flush may take in seconds.
+LOG_ARCHIVE_UNIT = "bay-logarchive"
+LOG_FLUSH_SYSTEMCTL = "/usr/bin/systemctl"
+LOG_FLUSH_TIMEOUT = 30
 
 #: Container states in which nothing runs, so a leftover release container is safe to remove.
 #: ``removing`` is Docker already deleting it; the remove call below tolerates it being gone.
@@ -302,6 +309,26 @@ class SdkDockerClient:
             self._c.containers.get(name).remove(force=True)
         except docker.errors.NotFound:
             pass
+
+    def flush_logs(self, name: str) -> None:
+        # The reconciler runs as the app user. The archiver needs root (its lock
+        # file and the sensitive-mode archive belong to root), so it starts the
+        # root-owned unit; the log_archive role allows exactly this command for
+        # each archived service in /etc/sudoers.d/bay-logarchive. A oneshot
+        # `start` returns when the archiver has finished.
+        try:
+            done = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                ["sudo", "-n", LOG_FLUSH_SYSTEMCTL, "start", f"{LOG_ARCHIVE_UNIT}@{name}.service"],
+                capture_output=True,
+                text=True,
+                timeout=LOG_FLUSH_TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise RuntimeError(f"timed out after {LOG_FLUSH_TIMEOUT}s") from err
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or "").strip().splitlines()
+            raise RuntimeError(f"exit {done.returncode}: {detail[-1] if detail else 'no output'}")
 
     def rename(self, old: str, new: str) -> None:
         self._c.containers.get(old).rename(new)

@@ -33,7 +33,7 @@ SCHEMA_PATH = Path(__file__).parent / "schemas" / "bay_toml.schema.json"
 #: as unknown inside a table is almost always the scalar-after-table trap.
 TOP_LEVEL_KEYS = (
     "name", "fleet", "publish", "image", "port", "command", "release", "health",
-    "replicas", "memory", "shm_size", "cpus", "dns", "update", "zero_downtime", "logs", "secrets",
+    "replicas", "memory", "shm_size", "cpus", "dns", "update", "zero_downtime", "logs", "logs_max_size", "secrets",
 )
 
 #: Matches the start of a template expression in any string value.
@@ -281,6 +281,28 @@ def _file_rules(doc: dict[str, Any]) -> Iterator[Violation]:
     yield from _path_rules(services)
     yield from _domain_rules(doc, envs, services)
     yield from _repo_rules(doc, "")
+    yield from _logs_max_size_rules(doc, envs, services)
+
+
+def _logs_set(level: Any) -> bool:
+    """True when ``level`` has a ``logs`` value other than ``off``."""
+    return isinstance(level, dict) and level.get("logs", "off") != "off"
+
+
+def _logs_max_size_rules(
+    doc: dict[str, Any], envs: dict[str, dict[str, Any]], services: dict[str, Any]
+) -> Iterator[Violation]:
+    """``logs_max_size`` caps an archive, so it needs a ``logs`` that makes one."""
+    if "logs_max_size" not in doc:
+        return
+    levels = [doc, *envs.values(), *services.values()]
+    if any(_logs_set(level) for level in levels):
+        return
+    yield Violation(
+        "logs_max_size",
+        'logs_max_size needs logs: set logs = "<duration>" (for example "14d"), '
+        "or remove logs_max_size",
+    )
 
 
 # ── [build] repo: a usable git location ─────────────────────────────────────

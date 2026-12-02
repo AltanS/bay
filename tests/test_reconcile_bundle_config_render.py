@@ -71,6 +71,7 @@ def test_each_tunable_comes_from_its_role_variable() -> None:
         "healthcheck_timeout": 90.0,
         "healthcheck_poll": 0.5,
         "release_timeout": 120.0,
+        "log_flush": [],
     }
     assert load_bundle(rendered).config == ReconcilerConfig(
         stop_timeout=45, healthcheck_timeout=90.0, healthcheck_poll=0.5, release_timeout=120.0

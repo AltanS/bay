@@ -115,6 +115,59 @@ _log() {
   echo "[rebuild] [${CORR_ID:-no-corr}] $*"
 }
 
+# ── Log archive: flush before a container is removed (bay.toml `logs`) ──
+# The archiver (bay-logarchive@<svc>.timer) runs once a minute and copies the
+# Docker logs of a container into <stack>/logs/services/<svc>/. A recreate removes the
+# container and with it every line the archiver has not copied yet. So each
+# `docker rm` of a service container below is preceded by one archiver run.
+# This script runs as the app user and cannot run archive-logs.sh itself, so it
+# starts the root-owned unit: the log_archive role allows exactly this command
+# per archived service (/etc/sudoers.d/bay-logarchive). Best effort, 30 s at
+# most; a failure logs one line and the rebuild goes on.
+LOG_ARCHIVE_SERVICES=(
+{% for _la in git_deploy_rebuild_services if services[_la].log_retention is defined and services[_la].log_retention is mapping %}
+  {{ _la | quote }}
+{% endfor %}
+)
+LOG_ARCHIVE_UNIT="bay-logarchive"
+LOG_ARCHIVE_SYSTEMCTL={{ log_archive_systemctl_path | default('/usr/bin/systemctl') | quote }}
+# Id of the container the last flush saw, for the boundary marker.
+_LOG_OLD_ID=""
+
+_has_log_archive() {
+  local s
+  for s in ${LOG_ARCHIVE_SERVICES[@]+"${LOG_ARCHIVE_SERVICES[@]}"}; do
+    [[ "${s}" == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# Call after `docker stop` and before `docker rm`: the stopped container still
+# serves its logs, and the lines of the shutdown are in them.
+_flush_logs_before_rm() {
+  local svc="$1"
+  _has_log_archive "${svc}" || return 0
+  _LOG_OLD_ID=$(docker inspect --format '{% raw %}{{.Id}}{% endraw %}' "${svc}" 2>/dev/null || true)
+  if ! timeout 30 sudo -n "${LOG_ARCHIVE_SYSTEMCTL}" start "${LOG_ARCHIVE_UNIT}@${svc}.service" >/dev/null 2>&1; then
+    _log "log flush for ${svc} failed; lines since the last archiver run may be lost"
+  fi
+  return 0
+}
+
+# The marker the Ansible deploy writes (log_retention_boundary_post.yml), so the
+# archive shows where one container ends and the next begins. Call after the new
+# container started. Best effort: a sensitive-mode archive is not writable here.
+_log_boundary_marker() {
+  local svc="$1" new_id
+  _has_log_archive "${svc}" || return 0
+  new_id=$(docker inspect --format '{% raw %}{{.Id}}{% endraw %}' "${svc}" 2>/dev/null || true)
+  printf -- '--- bay: container %s recreated at %s, old-id %s, new-id %s ---\n' \
+    "${svc}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_LOG_OLD_ID:0:12}" "${new_id:0:12}" \
+    >>"${STACK_DIR}/logs/services/${svc}/live.log" 2>/dev/null || true
+  _LOG_OLD_ID=""
+  return 0
+}
+
 # ── Circuit breaker state file helpers (schema v1) ──
 # Schema v1:
 #   {
@@ -1149,6 +1202,7 @@ _handle_rollback() {
 
   _log "Health check failed for ${svc} — attempting rollback"
   docker stop "${svc}" 2>/dev/null || true
+  _flush_logs_before_rm "${svc}"
   docker rm "${svc}" 2>/dev/null || true
   _forget_failed_build "${svc}" "${failed_tag}"
 
@@ -1183,6 +1237,7 @@ _handle_rollback() {
   # Verify rollback health
   if ! _wait_healthy "${svc}" "${HEALTH_CHECK_TIMEOUT}"; then
     docker stop "${svc}" 2>/dev/null || true
+    _flush_logs_before_rm "${svc}"
     docker rm "${svc}" 2>/dev/null || true
     _record_failure "${SHA}" "Rollback" "Previous image also failed health check"
     notify_build build.rollback_failed "$(printf '\U0001f6d1 <b>ROLLBACK FAILED</b> — previous image also unhealthy\n\n\u25b8 Host:       <code>%s</code>\n\u25b8 Service:    <code>%s</code>\n\u25b8 Time:       %s\n\nBoth new and previous images failed.\nInvestigate: <code>docker logs %s --tail 50</code>' \
@@ -1690,6 +1745,7 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
 
   # Restart container with the new image
   docker stop "${SERVICE}" 2>/dev/null || true
+  _flush_logs_before_rm "${SERVICE}"
   docker rm "${SERVICE}"   2>/dev/null || true
 
 {% set _pull_ns = namespace(first=true) %}
@@ -1798,6 +1854,7 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
   _run_container
   _started_commit "${SERVICE}" "${_PULLED_ID}" "${EXPECTED_REVISION}" \
     "${EXPECTED_REVISION:+${IMAGE_REPO}:${EXPECTED_REVISION}}" "${IMAGE_REF}"
+  _log_boundary_marker "${SERVICE}"
 
   if ! _wait_healthy "${SERVICE}" "${HEALTH_CHECK_TIMEOUT}"; then
     _handle_rollback "${SERVICE}" "${IMAGE_REPO}:previous" "${IMAGE_REF}" "${STARTED_FAILED_TAG}"
@@ -2347,6 +2404,7 @@ EXTRA_LABELS=()
 _CARRIED_HASH=$(_config_hash_of "${SERVICE}")
 [[ -n "${_CARRIED_HASH}" ]] && EXTRA_LABELS+=(-l "com.bay.config-hash=${_CARRIED_HASH}")
 docker stop "${SERVICE}" 2>/dev/null || true
+_flush_logs_before_rm "${SERVICE}"
 docker rm "${SERVICE}"   2>/dev/null || true
 
 {% for svc_name in git_deploy_services %}
@@ -2443,6 +2501,7 @@ fi
 
 _run_container
 _started_commit "${SERVICE}" "${_PROMOTED_ID}" "${SHA}" "${IMAGE_NAME}:${SHA}" "${IMAGE_NAME}:latest"
+_log_boundary_marker "${SERVICE}"
 
 if ! _wait_healthy "${SERVICE}" "${HEALTH_CHECK_TIMEOUT}"; then
   _handle_rollback "${SERVICE}" "${IMAGE_NAME}:previous" "${IMAGE_NAME}:latest" "${STARTED_FAILED_TAG}"

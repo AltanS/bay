@@ -49,3 +49,38 @@
                     | map('regex_replace', '^/?[^ ]+ ([^ ]+)$', '\\1')
                     | list)) }}
   when: _log_retention_boundary_containers | length > 0
+
+# Flush the archive before the containers are touched. The archiver runs once a
+# minute, so up to a minute of lines sit in Docker only; a recreate removes them
+# with the container. The reconciler flushes again, after it stops each
+# container it recreates (the lines of the stop itself); this pass covers the
+# rest. Only containers that exist: a first deploy has nothing to read.
+# Best effort, at most `log_archive_flush_timeout` seconds each, and it never
+# fails the deploy (failed_when: false); a failure is reported in the next task.
+- name: Flush the log archive before containers are recreated
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "{{ log_archive_flush_timeout | default(30) | string }}"
+      - systemctl
+      - start
+      - "{{ log_archive_unit_name | default('bay-logarchive') }}@{{ item }}.service"
+  loop: "{{ (_log_retention_pre_ids | default({})) | list }}"
+  register: _log_retention_flush
+  changed_when: false
+  failed_when: false
+  become: true
+  become_user: root
+  when:
+    - _log_retention_boundary_containers | length > 0
+    - not (bay_reconciler_plan_only | default(false) | bool)
+
+- name: Report a failed log flush
+  ansible.builtin.debug:
+    msg: >-
+      log flush for {{ item.item }} failed (rc {{ item.rc }}); lines written since the
+      last archiver run may be lost when the container is recreated
+  loop: "{{ _log_retention_flush.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item | default('') }}"
+  when: item.rc is defined and item.rc != 0

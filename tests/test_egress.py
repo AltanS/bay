@@ -307,7 +307,10 @@ def test_compile_egress_fleet_only_adds_the_fleet_line(fleet):
 # The sha256 of the compiled body of fleet_min plus the steel service with
 # `egress` and no `egress_fleet`, taken from Bay 2.21.0 (before the key
 # existed). The key is absent when unset, so the body stays byte for byte.
-_GOLDEN_EGRESS_BODY = "75cbcfa61d9d800f9970b1cf"  # the first 24 hex digits
+# Re-taken after the log archive cap (the next release after 2.28.0): `logs` now
+# always compiles `max_total_size: 1g`, and the shop of fleet_min has `logs`.
+# The digest differs from the 2.21.0 one by those lines only.
+_GOLDEN_EGRESS_BODY = "f01ee25da354aec7ef30aad2"  # the first 24 hex digits
 
 
 def test_compile_without_egress_fleet_is_byte_identical_to_before(fleet):

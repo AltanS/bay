@@ -420,3 +420,6 @@ class ReconcilerConfig:
     stop_timeout: int = 30
     #: Seconds a ``release`` one-shot may run (``bay_release_timeout``).
     release_timeout: float = 600.0
+    #: Containers whose log archive is flushed before the executor removes them
+    #: (bay.toml ``logs``). Empty means no flush.
+    log_flush: frozenset[str] = frozenset()

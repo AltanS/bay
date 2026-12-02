@@ -97,6 +97,26 @@
         mode: "0644"
       notify: Reload systemd
 
+    # ── flush permission for the app user ───────────────────────────
+    # One exact line per archived service. A service key outside
+    # [A-Za-z0-9_.-] gets no line, so a hostile key can never widen the rule.
+    # `validate:` keeps a bad file from ever reaching /etc/sudoers.d.
+
+    - name: Let the app user start the archiver of each archived service
+      ansible.builtin.copy:
+        dest: "{{ log_archive_sudoers_path }}"
+        content: |
+          # Managed by Bay (log_archive role). Do not edit by hand.
+          # The reconciler and rebuild.sh flush the log archive before they remove a
+          # container: one start of the archiver unit per archived service.
+          {% for _c in _log_archive_containers if _c.key is match('^[A-Za-z0-9_.-]+$') %}
+          {{ app_user }} ALL=(root) NOPASSWD: {{ log_archive_systemctl_path }} start {{ log_archive_unit_name }}@{{ _c.key }}.service
+          {% endfor %}
+        owner: root
+        group: root
+        mode: "0440"
+        validate: visudo -cf %s
+
     - name: Install bay-logrotate@.service unit
       ansible.builtin.template:
         src: bay-logrotate@.service.j2
@@ -114,6 +134,13 @@
         group: root
         mode: "0644"
       notify: Reload systemd
+
+# No container opts in any more: the flush permission goes with the archive.
+- name: Remove the log flush sudoers file when no container opts in
+  ansible.builtin.file:
+    path: "{{ log_archive_sudoers_path }}"
+    state: absent
+  when: _log_archive_containers | length == 0
 
 # `meta:` does not honour a `when:`, so the handler flush lives outside the
 # gated block rather than pretending to be gated. It is a no-op when no unit

@@ -505,7 +505,7 @@ def test_ports_health_memory_logs(data: dict[str, Any]) -> None:
     assert all("healthcheck" not in svc for svc in s.values())
     # swap is never allowed: memory sets both limits to the same value
     assert s["shop"]["mem_limit"] == "512m" and s["shop"]["memswap_limit"] == "512m"
-    assert s["shop"]["log_retention"] == {"days": 7}
+    assert s["shop"]["log_retention"] == {"days": 7, "max_total_size": "1g"}
     assert "log_retention" not in s["gatus"], "fleet default logs = off"
 
 
@@ -513,7 +513,7 @@ def test_ports_health_memory_logs(data: dict[str, Any]) -> None:
 def test_log_units(fleet: Path, logs: str, days: int) -> None:
     edit(fleet, SHOP, 'logs = "7d"', f'logs = "{logs}"')
     out = yaml.safe_load(compiled(fleet).body())
-    assert out["services"]["shop"]["log_retention"] == {"days": days}
+    assert out["services"]["shop"]["log_retention"] == {"days": days, "max_total_size": "1g"}
 
 
 def test_update_zero_downtime_replicas_command(data: dict[str, Any]) -> None:

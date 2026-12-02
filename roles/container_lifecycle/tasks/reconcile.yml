@@ -27,6 +27,19 @@
     _reconcile_entries: []
     _reconcile_report_seq: "{{ (_reconcile_report_seq | default(0) | int) + 1 }}"
 
+# The containers whose log archive is flushed before the reconciler removes
+# them (see bay_reconcile.executor, `log_flush`). Same selection the
+# log_archive role uses for the archive itself.
+- name: List the containers with a log archive
+  ansible.builtin.set_fact:
+    _reconcile_log_flush: >-
+      {{ ((active_services | default({})) | combine(active_accessories | default({})))
+         | dict2items
+         | selectattr('value.log_retention', 'defined')
+         | selectattr('value.log_retention', 'mapping')
+         | map(attribute='key')
+         | list }}
+
 # One read for every env file, instead of one slurp per container. The digest
 # formula is unchanged (sha256 over the file's bytes), so an unchanged fleet
 # keeps its config_hash and nothing recreates on upgrade.
@@ -222,7 +235,8 @@
               'stop_timeout': container_lifecycle_stop_timeout | int,
               'healthcheck_timeout': container_lifecycle_healthcheck_timeout | float,
               'healthcheck_poll': container_lifecycle_healthcheck_poll | float,
-              'release_timeout': bay_release_timeout | float
+              'release_timeout': bay_release_timeout | float,
+              'log_flush': _reconcile_log_flush | default([])
             },
             'containers': _reconcile_entries | default([])
           } | to_nice_json }}

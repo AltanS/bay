@@ -23,6 +23,7 @@
     "update": { "$ref": "#/$defs/update" },
     "zero_downtime": { "type": "boolean" },
     "logs": { "$ref": "#/$defs/logs" },
+    "logs_max_size": { "$ref": "#/$defs/size" },
     "log_rotation": { "$ref": "#/$defs/log_rotation" },
     "expose": { "$ref": "#/$defs/expose" },
     "secrets": { "$ref": "#/$defs/secrets" },

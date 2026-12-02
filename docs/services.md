@@ -48,6 +48,8 @@
   - [CLI — debug trail](#cli--debug-trail)
   - [CLI — GDPR erasure (`--scrub`)](#cli--gdpr-erasure---scrub)
   - [Disk trade-off: `log_rotation` + `log_retention`](#disk-trade-off-log_rotation--log_retention)
+  - [Flush before a container is removed](#flush-before-a-container-is-removed)
+  - [Size cap](#size-cap)
   - [Timestamp semantics (not byte-identical)](#timestamp-semantics-not-byte-identical)
   - [Malformed lines](#malformed-lines)
   - [GDPR — Record of Processing Activities](#gdpr--record-of-processing-activities)
@@ -1200,7 +1202,7 @@ For each service with `log_retention`, the role provisions:
 
 ```
 /opt/<stack>/logs/services/<svc>/
-├── live.log                        # active write target, appended every 60s
+├── live.log                        # active write target, appended every minute and before a container is removed
 ├── today.log                       # symlink → live.log
 ├── 2026-04-21.log.gz               # date-named archive (UTC)
 ├── 2026-04-21.log.gz.sha256        # integrity sidecar
@@ -1324,6 +1326,33 @@ services:
 
 The archive has everything; Docker's copy just needs enough to bridge a
 60-second archiver lag.
+
+### Flush before a container is removed
+
+The timer runs once a minute (`log_archive_timer_oncalendar: "*:*:00"`).
+Lines written after the last run would be lost when a recreate removes the
+container, so every path that removes a container with `log_retention` runs the
+archiver once first, after it stops the container and before it removes it:
+
+- the reconciler (`bay up`, `bay deploy`): stop, flush, remove;
+- `rebuild.sh` (push deploy, local and pull path, and a rollback of a failed
+  build): stop, flush, remove. It also appends the same
+  `--- bay: container <name> recreated ... ---` marker the Ansible deploy writes;
+- the Ansible deploy: one flush of every archived container before the
+  containers are touched.
+
+A flush is `sudo -n systemctl start bay-logarchive@<svc>.service`: the same
+script under the same lock, run by root with the hardening of the unit. The
+app user may start exactly those units and nothing else (a sudoers file the
+`log_archive` role writes, `/etc/sudoers.d/bay-logarchive`). A flush is best
+effort: it waits at most 30 seconds, it never fails or blocks the deploy, and a
+failure logs one line (`log flush for <svc> failed`).
+
+### Size cap
+
+`logs` in `bay.toml` always compiles `max_total_size` into `log_retention`,
+`"1g"` unless `logs_max_size` says otherwise. Without a cap the archive has
+none, and the disk budget check above counts only containers that carry one.
 
 ### Timestamp semantics (not byte-identical)
 
