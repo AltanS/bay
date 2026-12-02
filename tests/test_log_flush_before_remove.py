@@ -411,7 +411,7 @@ def _render_sudoers(keys: list[str]) -> str:
     env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
     defaults = yaml.safe_load((LOG_ROLE / "defaults" / "main.yml").read_text())
     return env.from_string(task["ansible.builtin.copy"]["content"]).render(
-        app_user="argo",
+        app_user="appuser",
         _log_archive_containers=[{"key": k, "value": {}} for k in keys],
         **defaults,
     )
@@ -421,7 +421,7 @@ def test_flush_before_remove_ansible_sudoers_allows_exactly_one_unit_per_service
     body = _render_sudoers(["web", "api_v2", "x.y-z"])
     rules = [ln for ln in body.splitlines() if ln and not ln.startswith("#")]
     assert rules == [
-        f"argo ALL=(root) NOPASSWD: /usr/bin/systemctl start bay-logarchive@{k}.service"
+        f"appuser ALL=(root) NOPASSWD: /usr/bin/systemctl start bay-logarchive@{k}.service"
         for k in ("web", "api_v2", "x.y-z")
     ]
 
