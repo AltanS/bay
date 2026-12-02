@@ -40,14 +40,14 @@
 - name: Build pre-recreate ID map
   ansible.builtin.set_fact:
     _log_retention_pre_ids: >-
-      {{ dict(((_log_retention_pre_ids_raw.stdout_lines | default([]))
-               | select('match', '^/?[^ ]+ [^ ]+$')
-               | map('regex_replace', '^/?([^ ]+) [^ ]+$', '\\1')
-               | list)
-              | zip((_log_retention_pre_ids_raw.stdout_lines | default([]))
-                    | select('match', '^/?[^ ]+ [^ ]+$')
-                    | map('regex_replace', '^/?[^ ]+ ([^ ]+)$', '\\1')
-                    | list)) }}
+      {{ dict((((_log_retention_pre_ids_raw.stdout_lines | default([]))
+                | select('match', '^/?[^ ]+ [^ ]+$')
+                | map('regex_replace', '^/', '')
+                | map('split', ' ') | list) | map('first') | list)
+               | zip(((_log_retention_pre_ids_raw.stdout_lines | default([]))
+                | select('match', '^/?[^ ]+ [^ ]+$')
+                | map('regex_replace', '^/', '')
+                | map('split', ' ') | list) | map('last') | list)) }}
   when: _log_retention_boundary_containers | length > 0
 
 # Flush the archive before the containers are touched. The archiver runs once a

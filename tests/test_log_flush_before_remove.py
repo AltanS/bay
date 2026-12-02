@@ -14,6 +14,8 @@ therefore runs the archiver once first, after the stop and before the remove:
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -519,3 +521,60 @@ def test_logs_max_size_compiled_value_passes_the_deploy_validator_pattern() -> N
     assert re.fullmatch(r"^[0-9]+[kKmMgG]?$", "1g")
     text = (DEPLOY_STACK / "validate.yml").read_text()
     assert "^[0-9]+[kKmMgG]?$" in text
+
+
+# ── the id maps, built by the real ansible-core ─────────────────────────────
+# Until this release both maps were built with `regex_replace(..., '\\1')`. On
+# ansible-core 2.21 that returned the literal text `\1`, so every map was
+# `{"\1": "\1"}`: the boundary marker task skipped every container and the flush
+# below would have named a unit `bay-logarchive@\1`. Plain Jinja gives the right
+# answer, which is why only a real run showed it.
+
+
+def test_flush_before_remove_ansible_id_maps_are_built_by_real_ansible(tmp_path: Path) -> None:
+    maps: dict[str, Any] = {}
+    for side in ("pre", "post"):
+        for task in _tasks(DEPLOY_STACK / f"log_retention_boundary_{side}.yml"):
+            facts = task.get("ansible.builtin.set_fact", {})
+            if f"_log_retention_{side}_ids" in facts:
+                maps[f"_log_retention_{side}_ids"] = facts[f"_log_retention_{side}_ids"]
+    assert len(maps) == 2
+    (tmp_path / "maps.yml").write_text(yaml.safe_dump(maps))
+    (tmp_path / "play.yml").write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "hosts": "localhost",
+                    "gather_facts": False,
+                    "vars_files": ["maps.yml"],
+                    "vars": {
+                        "_log_retention_boundary_containers": ["a-b", "web"],
+                        "_log_retention_pre_ids_raw": {
+                            "stdout_lines": ["/a-b abc123", "/web def456", "warning", "", "/x"]
+                        },
+                        "_log_retention_post_ids_raw": {"stdout_lines": ["/a-b zzz", "/web def456"]},
+                    },
+                    "tasks": [
+                        {
+                            "ansible.builtin.copy": {
+                                "dest": str(tmp_path / "out.json"),
+                                "content": "{{ {'pre': _log_retention_pre_ids, "
+                                "'post': _log_retention_post_ids} | to_json }}",
+                            }
+                        }
+                    ],
+                }
+            ]
+        )
+    )
+    env = {**os.environ, "ANSIBLE_LOCALHOST_WARNING": "False", "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False"}
+    proc = subprocess.run(
+        [str(Path(sys.executable).parent / "ansible-playbook"), str(tmp_path / "play.yml")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    got = json.loads((tmp_path / "out.json").read_text())
+    assert got == {
+        "pre": {"a-b": "abc123", "web": "def456"},
+        "post": {"a-b": "zzz", "web": "def456"},
+    }

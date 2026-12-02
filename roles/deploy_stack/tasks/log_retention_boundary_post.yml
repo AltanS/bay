@@ -28,14 +28,14 @@
 - name: Build post-recreate ID map
   ansible.builtin.set_fact:
     _log_retention_post_ids: >-
-      {{ dict(((_log_retention_post_ids_raw.stdout_lines | default([]))
-               | select('match', '^/?[^ ]+ [^ ]+$')
-               | map('regex_replace', '^/?([^ ]+) [^ ]+$', '\\1')
-               | list)
-              | zip((_log_retention_post_ids_raw.stdout_lines | default([]))
-                    | select('match', '^/?[^ ]+ [^ ]+$')
-                    | map('regex_replace', '^/?[^ ]+ ([^ ]+)$', '\\1')
-                    | list)) }}
+      {{ dict((((_log_retention_post_ids_raw.stdout_lines | default([]))
+                | select('match', '^/?[^ ]+ [^ ]+$')
+                | map('regex_replace', '^/', '')
+                | map('split', ' ') | list) | map('first') | list)
+               | zip(((_log_retention_post_ids_raw.stdout_lines | default([]))
+                | select('match', '^/?[^ ]+ [^ ]+$')
+                | map('regex_replace', '^/', '')
+                | map('split', ' ') | list) | map('last') | list)) }}
   when: (_log_retention_boundary_containers | default([])) | length > 0
 
 # The sentinel-write below walks the post-ID map (key = service name,

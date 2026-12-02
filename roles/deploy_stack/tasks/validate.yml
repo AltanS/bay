@@ -356,7 +356,9 @@
   when:
     - item.value.log_retention is defined
     - item.value.log_retention is mapping
-    - item.value.log_rotation is not sameas false
+    # `| default(none)`: a container with `logs` and no log_rotation has no such key,
+    # and reading it undefined failed every deploy of such a project.
+    - (item.value.log_rotation | default(none)) is not sameas false
     - _resolved_driver not in ['json-file', 'local']
 
 # ── log_retention disk budget ──────────────────────────────────────────

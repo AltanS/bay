@@ -17,12 +17,16 @@ The log archive of a service with `logs = "<duration>"` now survives a container
 - Lines written after the last archiver run were lost when a deploy removed the container. Every path that removes a container with a log archive now runs the archiver once first, after it stops the container and before it removes it: the reconciler (`bay up`, `bay deploy`), `rebuild.sh` (push deploy, local and pull path, and the rollback of a failed build) and the Ansible deploy. A flush is best effort, takes at most 30 seconds, never fails the deploy, and logs one line when it fails.
 - A push deploy (`rebuild.sh`) now writes the `--- bay: container <name> recreated ... ---` marker into `live.log`, as the Ansible deploy already did.
 
+- The `--- bay: container <name> recreated ... ---` marker of the Ansible deploy never reached `live.log`. The two container id maps used `regex_replace(..., '\\1')`, which gives the text `\1` on ansible-core 2.21, so every map was `{"\1": "\1"}` and the marker task skipped every container. The maps are built without a back-reference now.
+- A container with `logs` and no `log_rotation` failed `bay deploy` and `bay plan --remote` in the "Validate log_retention driver compatibility" check (`object of type 'dict' has no attribute 'log_rotation'`). Only containers that set `log_rotation` passed it, so no fleet had met it.
+
 ### Added
 - `logs_max_size = "<size>"`, a top-level `bay.toml` key. It sets the size cap of the log archive of each container of the project. `bay toml validate` refuses it when the file has no `logs`.
 - `logs` now always compiles `max_total_size` into `log_retention`: `"1g"` unless `logs_max_size` says otherwise. Before, there was no cap, and the disk budget check counted only services that set one.
 - The `log_archive` role writes `/etc/sudoers.d/bay-logarchive`: one exact line per archived service that lets the app user run `systemctl start bay-logarchive@<svc>.service` and nothing else. The flush uses it, because the app user cannot run the archiver script itself. The file is checked with `visudo` before it is installed.
 
 ### Upgrade notes
+- The sum of the caps of every archived container on a box must stay under `log_retention_budget_fraction` (default 0.30) times `log_retention_disk_bytes`. With the new 1g default, a box with few archived services and a small `log_retention_disk_bytes` can now fail the check at deploy time: set `logs_max_size` on the project, or raise `log_retention_disk_bytes`. A cap change recreates no container.
 - Run `bay deploy <env>` (or `bay up`) on each box with archived services. The deploy re-renders the timer and the sudoers file; the `log_archive` role is in `deploy.yml`, so `bay provision` is not needed. A box that has not had this deploy still archives, but the flush logs `log flush for <svc> failed` and the old behaviour (lines since the last run are lost) applies.
 - `bay compile` now writes `max_total_size: 1g` for every container with `logs`. The sum of these caps must fit in `log_retention_budget_fraction` times `log_retention_disk_bytes`, and a box with any archived container must set `log_retention_disk_bytes` in its group vars (this was already required). Set `logs_max_size` to change one project's cap.
 
