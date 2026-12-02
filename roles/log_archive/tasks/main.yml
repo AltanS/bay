@@ -35,12 +35,18 @@
         name: "{{ log_archive_group }}"
         state: present
         system: true
+      register: _log_archive_group_result
 
+    # In check mode (`bay plan --remote`) the group task above only predicts
+    # the new group, so on a box with no archive yet the group does not exist
+    # and `user` would fail with "Group ... does not exist". Skip it then: the
+    # real deploy creates the group first and adds the user.
     - name: Add app_user to log_archive reader group
       ansible.builtin.user:
         name: "{{ app_user }}"
         groups: "{{ log_archive_group }}"
         append: true
+      when: not (ansible_check_mode and _log_archive_group_result is changed)
 
     # ── archiver script + systemd units ─────────────────────────────
     # Scripts live under the stack's bin/ so they inherit the stack_dir

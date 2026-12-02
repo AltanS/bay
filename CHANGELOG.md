@@ -8,6 +8,11 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [2.29.1] - 2026-12-02
+
+### Fixed
+- `bay plan --remote` was blocked on a box that gets its first log archive (`logs` in `bay.toml`): the plan runs the deploy in check mode, the `group` task there only predicts the `argo-logreaders` group, and the next task failed with `Group argo-logreaders does not exist`. In check mode that task is now skipped while the group is still new; the real deploy creates the group and adds the app user as before. Seen live on the first `logs = "14d"` rollout.
+
 ## [2.29.0] - 2026-12-02
 
 The log archive of a service with `logs = "<duration>"` now survives a container recreate, runs once a minute, and has a size cap.
