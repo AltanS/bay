@@ -20,6 +20,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +30,7 @@ import yaml
 from jinja2 import Environment
 
 from bay_cli import bay_toml
-from bay_reconcile import ContainerState, Plan, ReconcilerConfig, Recreate, Remove, execute
+from bay_reconcile import ContainerState, Plan, ReconcilerConfig, Recreate, Remove, execute, logflush
 from bay_reconcile.bundle import load_bundle
 from bay_reconcile.models import CanarySwap
 from bay_reconcile.sdk_client import SdkDockerClient
@@ -38,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_compile import FIXTURE, SHOP, compiled, edit  # noqa: E402
 from test_rebuild_config import _render_rebuild_sh  # noqa: E402
+from test_reconcile_bundle_config_render import _render  # noqa: E402
 from test_reconcile_execute import FakeDockerClient, _spec  # noqa: E402
 
 LOG_ROLE = ROOT / "roles" / "log_archive"
@@ -54,9 +57,11 @@ class FlushingClient(FakeDockerClient):
         super().__init__(*args, **kw)
         self.fail = fail
 
-    def flush_logs(self, name: str) -> None:
+    def flush_logs(self, unit: str, *, timeout: float) -> None:
+        name = unit.split("@", 1)[1].removesuffix(".service")
         with self._lock:
             self.calls.append(("flush", name))
+            self.units = [*getattr(self, "units", []), (unit, timeout)]
         if self.fail:
             raise RuntimeError("exit 1: sudo: a password is required")
 
@@ -129,42 +134,239 @@ def test_flush_before_remove_reconciler_bundle_carries_the_names() -> None:
         load_bundle({"containers": [], "config": {"log_flush": "web"}})
 
 
-def test_flush_before_remove_reconciler_sdk_starts_the_unit(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[tuple[list[str], dict[str, Any]]] = []
+# ── fake units: a systemctl and a sudo that act like the real two ───────────
+# State lives in $FAKE: `unit_state`, `unit_mark` (the InactiveEnterTimestamp
+# stand-in) and `unit_mode`, which says what `sudo ... start --no-block` does:
+#   ok      the unit runs for 0.6 s, then goes inactive with a newer mark
+#   queued  the job is accepted and never starts (waits behind docker.service)
+#   stuck   the unit starts and never ends
+#   hang    sudo never returns and ignores TERM (a root child the caller cannot kill)
+#   denied  sudo refuses (no sudoers rule)
 
-    def fake_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        seen.append((argv, kw))
-        return subprocess.CompletedProcess(argv, 0, "", "")
+_FAKE_SYSTEMCTL = r"""#!/usr/bin/env bash
+[[ "$1" == show ]] || { echo "fake systemctl: only show: $*" >&2; exit 2; }
+echo "ActiveState=$(cat "${FAKE}/unit_state")"
+echo "InactiveEnterTimestampMonotonic=$(cat "${FAKE}/unit_mark")"
+"""
 
-    monkeypatch.setattr("bay_reconcile.sdk_client.subprocess.run", fake_run)
-    client = SdkDockerClient.__new__(SdkDockerClient)
-    client.flush_logs("web")
-    ((argv, kw),) = seen
-    assert argv == ["sudo", "-n", "/usr/bin/systemctl", "start", "bay-logarchive@web.service"]
-    assert kw["timeout"] <= 30 and not kw.get("shell")
+_FAKE_SUDO = r"""#!/usr/bin/env bash
+echo "sudo $*" >>"${FAKE}/calls.log"
+[[ "$1" == "-n" ]] || { echo "sudo: a password is required" >&2; exit 1; }
+shift 2
+[[ "$1" == start && "$2" == --no-block ]] || { echo "unexpected: $*" >&2; exit 2; }
+case "$(cat "${FAKE}/unit_mode")" in
+  ok)
+    echo activating >"${FAKE}/unit_state"
+    ( sleep 0.6; echo $(( $(cat "${FAKE}/unit_mark") + 1 )) >"${FAKE}/unit_mark"
+      echo inactive >"${FAKE}/unit_state" ) >/dev/null 2>&1 &
+    exit 0 ;;
+  queued) exit 0 ;;
+  stuck) echo activating >"${FAKE}/unit_state"; exit 0 ;;
+  hang)
+    trap '' TERM INT HUP
+    echo $$ >"${FAKE}/hang.pid"
+    while true; do sleep 1; done ;;
+  denied) echo "sudo: a password is required" >&2; exit 1 ;;
+esac
+"""
 
 
-def test_flush_before_remove_reconciler_sdk_reports_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    def refused(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(argv, 1, "", "sudo: a password is required\n")
+class FakeUnits:
+    """The fake systemctl and sudo, and the state dir they share."""
 
-    def timed_out(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(argv, 30)
+    def __init__(self, root: Path, mode: str = "ok") -> None:
+        self.dir = root / "fake"
+        self.bin = root / "bin"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.bin.mkdir(parents=True, exist_ok=True)
+        self.systemctl = self.bin / "systemctl"
+        self.systemctl.write_text(_FAKE_SYSTEMCTL)
+        (self.bin / "sudo").write_text(_FAKE_SUDO)
+        for f in (self.systemctl, self.bin / "sudo"):
+            f.chmod(0o755)
+        (self.dir / "unit_state").write_text("inactive")
+        (self.dir / "unit_mark").write_text("0")
+        self.set_mode(mode)
 
-    client = SdkDockerClient.__new__(SdkDockerClient)
-    monkeypatch.setattr("bay_reconcile.sdk_client.subprocess.run", refused)
-    with pytest.raises(RuntimeError, match="password is required"):
-        client.flush_logs("web")
-    monkeypatch.setattr("bay_reconcile.sdk_client.subprocess.run", timed_out)
-    with pytest.raises(RuntimeError, match="timed out"):
-        client.flush_logs("web")
+    def set_mode(self, mode: str) -> None:
+        (self.dir / "unit_mode").write_text(mode)
+
+    @property
+    def env(self) -> dict[str, str]:
+        return {"FAKE": str(self.dir), "PATH": f"{self.bin}:/usr/bin:/bin"}
+
+    @property
+    def calls(self) -> list[str]:
+        log = self.dir / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def hung_pid(self) -> int | None:
+        pid = self.dir / "hang.pid"
+        return int(pid.read_text()) if pid.exists() else None
+
+    def cleanup(self) -> None:
+        pid = self.hung_pid()
+        if pid:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
 
 
-def test_flush_before_remove_reconciler_bundle_expression_lists_archived_containers() -> None:
-    """reconcile.yml names the archived containers in the bundle config."""
-    text = (ROOT / "roles" / "container_lifecycle" / "tasks" / "reconcile.yml").read_text()
-    assert "'log_flush': _reconcile_log_flush | default([])" in text
-    assert "selectattr('value.log_retention', 'mapping')" in text
+@pytest.fixture
+def units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    fake = FakeUnits(tmp_path)
+    monkeypatch.setenv("FAKE", str(fake.dir))
+    monkeypatch.setattr(logflush, "SUDO", str(fake.bin / "sudo"))
+    monkeypatch.setattr(logflush, "SYSTEMCTL", str(fake.systemctl))
+    monkeypatch.setattr(logflush, "POLL_SECONDS", 0.05)
+    yield fake
+    fake.cleanup()
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+# ── the limit is real: bay_reconcile.logflush ───────────────────────────────
+
+
+def test_flush_before_remove_reconciler_limit_ok_run_waits_for_the_unit(units: FakeUnits) -> None:
+    started = time.monotonic()
+    logflush.flush_unit("bay-logarchive@web.service", limit=10)
+    assert 0.5 < time.monotonic() - started < 5, "returns when the unit has run, not at the limit"
+    assert units.calls == [f"sudo -n {units.systemctl} start --no-block bay-logarchive@web.service"]
+
+
+def test_flush_before_remove_reconciler_limit_waits_out_a_run_in_progress(units: FakeUnits) -> None:
+    """A tick that began before the stop did not see the last lines: run again after it."""
+    (units.dir / "unit_state").write_text("activating")
+
+    def finish() -> None:
+        time.sleep(0.8)
+        (units.dir / "unit_mark").write_text("1")
+        (units.dir / "unit_state").write_text("inactive")
+
+    threading.Thread(target=finish, daemon=True).start()
+    logflush.flush_unit("bay-logarchive@web.service", limit=10)
+    assert len(units.calls) == 1, "one more run was requested after the running one ended"
+    assert (units.dir / "unit_mark").read_text().strip() == "2"
+
+
+@pytest.mark.parametrize("mode", ["queued", "stuck"])
+def test_flush_before_remove_reconciler_limit_ends_a_job_that_never_finishes(
+    units: FakeUnits, mode: str
+) -> None:
+    units.set_mode(mode)
+    started = time.monotonic()
+    with pytest.raises(logflush.FlushError, match="did not finish within 2s"):
+        logflush.flush_unit("bay-logarchive@web.service", limit=2)
+    assert 1.9 < time.monotonic() - started < 6
+
+
+def test_flush_before_remove_reconciler_limit_ends_a_run_that_is_still_going(
+    units: FakeUnits,
+) -> None:
+    (units.dir / "unit_state").write_text("activating")
+    started = time.monotonic()
+    with pytest.raises(logflush.FlushError, match="still going after 2s"):
+        logflush.flush_unit("bay-logarchive@web.service", limit=2)
+    assert time.monotonic() - started < 6
+    assert units.calls == [], "no second start while the first run is going"
+
+
+def test_flush_before_remove_reconciler_limit_abandons_a_child_that_does_not_die(
+    units: FakeUnits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sudo never returns and ignores TERM; the app user cannot SIGKILL a root child."""
+    units.set_mode("hang")
+    monkeypatch.setattr(logflush, "START_CALL_LIMIT", 1.0)
+
+    def eperm(self: subprocess.Popen[Any]) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(subprocess.Popen, "kill", eperm)
+    started = time.monotonic()
+    with pytest.raises(logflush.FlushError, match="did not return"):
+        logflush.flush_unit("bay-logarchive@web.service", limit=30)
+    assert time.monotonic() - started < 4, "it did not wait for the child"
+    pid = units.hung_pid()
+    assert pid is not None and _alive(pid), "the child is still there: it was abandoned, not waited for"
+
+
+def test_flush_before_remove_reconciler_limit_reports_a_refused_sudo(units: FakeUnits) -> None:
+    units.set_mode("denied")
+    with pytest.raises(logflush.FlushError, match="password is required"):
+        logflush.flush_unit("bay-logarchive@web.service", limit=5)
+
+
+def test_flush_before_remove_reconciler_sdk_passes_unit_and_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, float]] = []
+    monkeypatch.setattr(
+        "bay_reconcile.sdk_client.flush_unit", lambda unit, *, limit: seen.append((unit, limit))
+    )
+    SdkDockerClient.__new__(SdkDockerClient).flush_logs("bay-logarchive@web.service", timeout=7.5)
+    assert seen == [("bay-logarchive@web.service", 7.5)]
+
+
+def test_flush_before_remove_reconciler_executor_uses_the_configured_unit_and_limit() -> None:
+    client = FlushingClient(_state("web"))
+    cfg = ReconcilerConfig(
+        log_flush=frozenset({"web"}), log_flush_unit="other-archive", log_flush_timeout=12.0
+    )
+    execute(Plan((Recreate(_spec("web", config_hash="new"), "changed"),)), client, config=cfg)
+    assert client.units == [("other-archive@web.service", 12.0)]
+
+
+# ── the bundle: reconcile.yml renders the names, the unit and the limit ─────
+
+
+def test_flush_before_remove_reconciler_bundle_expression_renders_the_flush_config() -> None:
+    rendered = _render(
+        {
+            "_reconcile_log_flush": ["web", "db"],
+            "log_archive_unit_name": "x-archive",
+            "log_archive_flush_timeout": "12",
+        }
+    )
+    assert rendered["config"]["log_flush"] == ["web", "db"]
+    config = load_bundle(rendered).config
+    assert config.log_flush == frozenset({"web", "db"})
+    assert (config.log_flush_unit, config.log_flush_timeout) == ("x-archive", 12.0)
+    defaults = load_bundle(_render()).config
+    assert (defaults.log_flush_unit, defaults.log_flush_timeout) == ("bay-logarchive", 30.0)
+
+
+def test_flush_before_remove_reconciler_bundle_refuses_a_bad_unit_name() -> None:
+    with pytest.raises(ValueError, match="log_flush_unit"):
+        load_bundle({"containers": [], "config": {"log_flush_unit": "a b; rm"}})
+
+
+def test_flush_before_remove_reconciler_selects_archived_containers_with_real_ansible(
+    tmp_path: Path,
+) -> None:
+    tasks = _tasks(ROOT / "roles" / "container_lifecycle" / "tasks" / "reconcile.yml")
+    task = next(t for t in tasks if t.get("name") == "List the containers with a log archive")
+    got = _run_ansible_facts(
+        tmp_path,
+        {"_reconcile_log_flush": task["ansible.builtin.set_fact"]["_reconcile_log_flush"]},
+        {
+            "active_services": {
+                "web": {"log_retention": {"days": 3}},
+                "plain": {"image": "x"},
+                "odd": {"log_retention": "bad"},
+            },
+            "active_accessories": {"db": {"log_retention": {"days": 1}}},
+        },
+        ["_reconcile_log_flush"],
+    )
+    assert sorted(got["_reconcile_log_flush"]) == ["db", "web"]
 
 
 # ── rebuild.sh ───────────────────────────────────────────────────────────────
@@ -183,37 +385,54 @@ _PLAIN = {k: v for k, v in _APP.items() if k != "log_retention"}
 def _helpers(script: str) -> str:
     """The flush helpers and their array, cut out of a rendered rebuild.sh."""
     start = script.index("LOG_ARCHIVE_SERVICES=(")
-    end = script.index("# The marker the Ansible deploy writes")
-    marker_end = script.index("\n}\n", script.index("_log_boundary_marker() {")) + 3
-    del end
-    return script[start:marker_end]
+    marker = script.index("_log_boundary_marker() {")
+    return script[start : script.index("\n}\n", marker) + 3]
 
 
-def _run_bash(body: str, tmp_path: Path, *, sudo_rc: int = 0) -> tuple[str, str]:
-    """Run `body` with fake docker, sudo (and the real timeout); return (calls, output)."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    calls = tmp_path / "calls.log"
-    (bin_dir / "docker").write_text(f'#!/usr/bin/env bash\necho "docker $*" >>{calls}\nexit 0\n')
-    (bin_dir / "sudo").write_text(f'#!/usr/bin/env bash\necho "sudo $*" >>{calls}\nexit {sudo_rc}\n')
-    for f in bin_dir.iterdir():
-        f.chmod(0o755)
+# Fake docker for the bash tests: the first `inspect --format {{.Id}}` answers
+# with the id of the old container, the next with the new one. With
+# `no_container` an inspect finds nothing (a first deploy).
+_FAKE_DOCKER_IDS = r"""#!/usr/bin/env bash
+echo "docker $*" >>"${FAKE}/calls.log"
+if [[ "$1" == inspect ]]; then
+  [[ -f "${FAKE}/no_container" ]] && exit 1
+  n=$(cat "${FAKE}/inspects" 2>/dev/null || echo 0)
+  echo $((n + 1)) >"${FAKE}/inspects"
+  if [[ "$n" == 0 ]]; then echo "aaaaaaaaaaaa1111111111"; else echo "bbbbbbbbbbbb2222222222"; fi
+fi
+exit 0
+"""
+
+
+def _run_bash(
+    body: str, tmp_path: Path, *, mode: str = "ok", limit: int = 5, no_container: bool = False
+) -> tuple[list[str], str, float]:
+    """Run `body` against the fake units and docker; return (calls, output, seconds)."""
+    fake = FakeUnits(tmp_path, mode)
+    (fake.bin / "docker").write_text(_FAKE_DOCKER_IDS)
+    (fake.bin / "docker").chmod(0o755)
+    if no_container:
+        (fake.dir / "no_container").write_text("1")
     script = tmp_path / "t.sh"
     script.write_text(
         "set -euo pipefail\n"
         f'STACK_DIR={tmp_path}/stack\nmkdir -p "$STACK_DIR/logs/services/app"\n'
-        '_log() { echo "[rebuild] $*"; }\n' + body
+        '_log() { echo "[rebuild] $*"; }\n'
+        + body.replace("@@FAKE_SYSTEMCTL@@", str(fake.systemctl)).replace("@@LIMIT@@", str(limit))
     )
-    proc = subprocess.run(
-        ["bash", str(script)],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            ["bash", str(script)], env=fake.env, capture_output=True, text=True,
+            check=False, timeout=60,
+        )
+    finally:
+        fake.cleanup()
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    return (calls.read_text() if calls.exists() else ""), proc.stdout
+    return fake.calls, proc.stdout, time.monotonic() - started
+
+
+_OVERRIDES = 'LOG_ARCHIVE_SYSTEMCTL="@@FAKE_SYSTEMCTL@@"\nLOG_FLUSH_LIMIT=@@LIMIT@@\n'
 
 
 @pytest.fixture(scope="module")
@@ -252,51 +471,94 @@ def test_flush_before_remove_rebuild_pull_path_order(archived_script: str) -> No
     )
 
 
-def test_flush_before_remove_rebuild_flushes_between_stop_and_rm(
-    archived_script: str, tmp_path: Path
-) -> None:
-    body = _helpers(archived_script) + (
+def test_flush_before_remove_rebuild_uses_the_unit_name_and_limit_of_the_role() -> None:
+    script = _render_rebuild_sh(
+        {"app": _APP}, ["app"], git_deploy_services=["app"],
+        log_archive_unit_name="x-archive", log_archive_flush_timeout=12,
+    )
+    assert 'LOG_ARCHIVE_UNIT=x-archive\n' in script
+    assert "LOG_FLUSH_LIMIT=12\n" in script
+    default = _render_rebuild_sh({"app": _APP}, ["app"], git_deploy_services=["app"])
+    assert "LOG_ARCHIVE_UNIT=bay-logarchive\n" in default and "LOG_FLUSH_LIMIT=30\n" in default
+
+
+def test_flush_before_remove_rebuild_flushes_between_stop_and_rm(archived_script: str, tmp_path: Path) -> None:
+    body = _helpers(archived_script) + _OVERRIDES + (
         'docker stop "app"\n_flush_logs_before_rm "app"\ndocker rm "app"\n'
     )
-    calls, _ = _run_bash(body, tmp_path)
-    lines = calls.splitlines()
-    assert lines.index("docker stop app") < lines.index(
-        "sudo -n /usr/bin/systemctl start bay-logarchive@app.service"
-    ) < lines.index("docker rm app")
+    calls, out, _ = _run_bash(body, tmp_path)
+    sudo = next(i for i, c in enumerate(calls) if c.startswith("sudo -n "))
+    assert calls.index("docker stop app") < sudo < calls.index("docker rm app")
+    assert calls[sudo].endswith("start --no-block bay-logarchive@app.service")
+    assert "log flush" not in out
 
 
-def test_flush_before_remove_rebuild_failure_logs_one_line_and_goes_on(
+@pytest.mark.parametrize("mode", ["queued", "stuck"])
+def test_flush_before_remove_rebuild_limit_ends_a_job_that_never_finishes(
+    archived_script: str, tmp_path: Path, mode: str
+) -> None:
+    body = _helpers(archived_script) + _OVERRIDES + '_flush_logs_before_rm "app"\necho after-flush\n'
+    _, out, seconds = _run_bash(body, tmp_path, mode=mode, limit=2)
+    assert out.count("log flush for app failed") == 1
+    assert "did not finish within 2s" in out and "after-flush" in out
+    assert 1.5 < seconds < 8
+
+
+def test_flush_before_remove_rebuild_limit_abandons_a_child_that_does_not_die(
     archived_script: str, tmp_path: Path
 ) -> None:
-    body = _helpers(archived_script) + '_flush_logs_before_rm "app"\necho after-flush\n'
-    calls, out = _run_bash(body, tmp_path, sudo_rc=1)
+    """sudo never returns and ignores TERM: the flush gives up after the 5 s call limit."""
+    body = _helpers(archived_script) + _OVERRIDES + '_flush_logs_before_rm "app"\necho after-flush\n'
+    fake_dir = tmp_path / "fake"
+    _, out, seconds = _run_bash(body, tmp_path, mode="hang", limit=30)
+    assert "log flush for app failed (the start call failed or did not return)" in out
+    assert "after-flush" in out
+    assert seconds < 12, "bash did not wait for the child"
+    # _run_bash killed the abandoned child in its cleanup; it had written its pid.
+    assert (fake_dir / "hang.pid").exists()
+
+
+def test_flush_before_remove_rebuild_refused_sudo_logs_one_line_and_goes_on(
+    archived_script: str, tmp_path: Path
+) -> None:
+    body = _helpers(archived_script) + _OVERRIDES + '_flush_logs_before_rm "app"\necho after-flush\n'
+    _, out, _ = _run_bash(body, tmp_path, mode="denied")
     assert out.count("log flush for app failed") == 1
     assert "after-flush" in out
 
 
 def test_flush_before_remove_rebuild_skips_a_service_without_archive(tmp_path: Path) -> None:
     script = _render_rebuild_sh({"app": _PLAIN}, ["app"], git_deploy_services=["app"])
-    body = _helpers(script) + '_flush_logs_before_rm "app"\n_log_boundary_marker "app"\n'
-    calls, _ = _run_bash(body, tmp_path)
-    assert "sudo" not in calls
+    body = _helpers(script) + _OVERRIDES + '_flush_logs_before_rm "app"\n_log_boundary_marker "app"\n'
+    calls, _, _ = _run_bash(body, tmp_path)
+    assert not any(c.startswith("sudo") for c in calls)
     assert not (tmp_path / "stack" / "logs" / "services" / "app" / "live.log").exists()
 
 
 def test_flush_before_remove_rebuild_writes_the_boundary_marker(
     archived_script: str, tmp_path: Path
 ) -> None:
-    body = _helpers(archived_script) + '_flush_logs_before_rm "app"\n_log_boundary_marker "app"\n'
+    body = _helpers(archived_script) + _OVERRIDES + '_flush_logs_before_rm "app"\n_log_boundary_marker "app"\n'
     _run_bash(body, tmp_path)
     live = (tmp_path / "stack" / "logs" / "services" / "app" / "live.log").read_text()
     assert re.fullmatch(
         r"--- bay: container app recreated at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, "
-        r"old-id \S*, new-id \S* ---\n",
+        r"old-id aaaaaaaaaaaa, new-id bbbbbbbbbbbb ---\n",
         live,
     ), live
 
 
+def test_flush_before_remove_rebuild_first_deploy_writes_no_marker(
+    archived_script: str, tmp_path: Path
+) -> None:
+    """No container before: nothing to segment from, as in the Ansible deploy."""
+    body = _helpers(archived_script) + _OVERRIDES + '_flush_logs_before_rm "app"\n_log_boundary_marker "app"\n'
+    _run_bash(body, tmp_path, no_container=True)
+    assert not (tmp_path / "stack" / "logs" / "services" / "app" / "live.log").exists()
+
+
 # The pull path, run for real against fakes (same harness idea as
-# test_rebuild_pull_skip.py, with a `sudo` fake that logs into the docker log).
+# test_rebuild_pull_skip.py), with the fake sudo and systemctl above.
 
 _OLD = "sha256:" + "1" * 64
 _NEW = "sha256:" + "2" * 64
@@ -314,7 +576,7 @@ case "$1" in
       "{{.Image}}") cat "${FAKE}/container" ;;
       "{{.State.Running}} {{.State.Restarting}}") cat "${FAKE}/state" ;;
       "{{.State.Running}}") cut -d' ' -f1 "${FAKE}/state" ;;
-      "{{.Id}}") echo "abcdef0123456789" ;;
+      "{{.Id}}") cat "${FAKE}/container_id" ;;
       *"State.Health"*) echo none ;;
       *) echo "" ;;
     esac
@@ -323,17 +585,21 @@ case "$1" in
     case "${fmt}" in "{{.Id}}") cat "${FAKE}/pulled" ;; *) echo "[]" ;; esac
     exit 0 ;;
   run | create)
-    cp "${FAKE}/pulled" "${FAKE}/container"; echo "true false" >"${FAKE}/state"; exit 0 ;;
+    cp "${FAKE}/pulled" "${FAKE}/container"; echo "true false" >"${FAKE}/state"
+    echo "newnewnewnew9999999999" >"${FAKE}/container_id"; exit 0 ;;
   *) exit 0 ;;
 esac
 """
 
 
 def test_flush_before_remove_rebuild_pull_path_real_run(tmp_path: Path) -> None:
-    script = _render_rebuild_sh({"app": _APP}, ["app"])
-    stack, fake, bin_dir = tmp_path / "stack", tmp_path / "fake", tmp_path / "bin"
+    fake = FakeUnits(tmp_path)
+    script = _render_rebuild_sh(
+        {"app": _APP}, ["app"], log_archive_systemctl_path=str(fake.systemctl)
+    )
+    stack, bin_dir = tmp_path / "stack", fake.bin
     for d in (stack / "triggers", stack / "state", stack / "logs" / "services" / "app",
-              fake, bin_dir, tmp_path / "failed"):
+              tmp_path / "failed"):
         d.mkdir(parents=True, exist_ok=True)
     text = script.replace("/opt/teststack", str(stack))
     text = text.replace("/var/lib/bay/failed-commits", str(tmp_path / "failed"))
@@ -341,35 +607,36 @@ def test_flush_before_remove_rebuild_pull_path_real_run(tmp_path: Path) -> None:
     (tmp_path / "rebuild.sh").write_text(text)
     fakes = {
         "docker": _FAKE_DOCKER,
-        "sudo": '#!/usr/bin/env bash\necho "sudo $*" >>"${FAKE}/calls.log"\nexit 0\n',
         "curl": '#!/usr/bin/env bash\necho 200\n',
         "python3": "#!/usr/bin/env bash\nexit 0\n",
-        "sleep": "#!/usr/bin/env bash\nexit 0\n",
     }
     for name, body in fakes.items():
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
-    (fake / "pulled").write_text(_NEW)
-    (fake / "container").write_text(_OLD)
-    (fake / "state").write_text("true false")
+    (fake.dir / "pulled").write_text(_NEW)
+    (fake.dir / "container").write_text(_OLD)
+    (fake.dir / "container_id").write_text("oldoldoldold1111111111")
+    (fake.dir / "state").write_text("true false")
     (stack / "state" / "app.json").write_text(
         '{"version":1,"consecutive_failures":0,"opened_at":null,'
         '"last_failure":null,"alerts":{"opened_sent":false,"last_blocked_alert_at":null}}\n')
     (stack / "triggers" / "app.trigger").write_text("corr-1\npull\nabc123def456\n")
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "FAKE": str(fake), "HOME": str(tmp_path),
+    env = {**fake.env, "HOME": str(tmp_path),
            "TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "chat"}
     proc = subprocess.run(["bash", str(tmp_path / "rebuild.sh"), "app"], env=env,
-                          capture_output=True, text=True, check=False, timeout=60)
+                          capture_output=True, text=True, check=False, timeout=90)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    calls = (fake / "calls.log").read_text().splitlines()
+    calls = fake.calls
     stop = calls.index("docker stop app")
-    flush = calls.index("sudo -n /usr/bin/systemctl start bay-logarchive@app.service")
+    flush = next(i for i, c in enumerate(calls) if c.startswith("sudo -n "))
     rm = calls.index("docker rm app")
     assert stop < flush < rm
+    assert calls[flush].endswith("start --no-block bay-logarchive@app.service")
     assert any(c.startswith("docker run") or c.startswith("docker create") for c in calls[rm:])
     live = (stack / "logs" / "services" / "app" / "live.log").read_text()
-    assert "--- bay: container app recreated at " in live
-    assert "old-id abcdef012345, new-id abcdef012345 ---" in live
+    assert re.search(
+        r"--- bay: container app recreated at \S+, old-id oldoldoldold, new-id newnewnewnew ---", live
+    ), live
 
 
 # ── Ansible deploy ───────────────────────────────────────────────────────────
@@ -386,8 +653,8 @@ def test_flush_before_remove_ansible_boundary_task_runs_the_unit() -> None:
     capture = names.index("Capture pre-recreate container IDs")
     assert names.index(flush["name"]) > capture, "flush after the ids are read"
     argv = flush["ansible.builtin.command"]["argv"]
-    assert argv[0] == "timeout" and argv[2:4] == ["systemctl", "start"]
-    assert "bay-logarchive" in argv[4] and argv[4].endswith("@{{ item }}.service")
+    assert argv[0] == "timeout" and argv[3:5] == ["systemctl", "start"]
+    assert "bay-logarchive" in argv[5] and argv[5].endswith("@{{ item }}.service")
     assert flush["failed_when"] is False, "a failed flush never fails the deploy"
     assert flush["become"] is True and flush["become_user"] == "root"
     assert "Report a failed log flush" in names
@@ -421,7 +688,7 @@ def test_flush_before_remove_ansible_sudoers_allows_exactly_one_unit_per_service
     body = _render_sudoers(["web", "api_v2", "x.y-z"])
     rules = [ln for ln in body.splitlines() if ln and not ln.startswith("#")]
     assert rules == [
-        f"appuser ALL=(root) NOPASSWD: /usr/bin/systemctl start bay-logarchive@{k}.service"
+        f"appuser ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block bay-logarchive@{k}.service"
         for k in ("web", "api_v2", "x.y-z")
     ]
 
@@ -505,9 +772,30 @@ def test_logs_max_size_accepted_when_logs_is_set_elsewhere(where: str) -> None:
 
 @pytest.mark.parametrize("extra", [{}, {"logs": "off"}])
 def test_logs_max_size_refused_without_logs(extra: dict[str, Any]) -> None:
-    violations = bay_toml.validate({**_BASE, **extra, "logs_max_size": "1g"})
+    violations = bay_toml.validate({**_BASE, **extra, "logs_max_size": "1g"}, fleet_defaults={})
     assert [v.path for v in violations] == ["logs_max_size"]
     assert "needs logs" in violations[0].message
+
+
+def test_logs_max_size_accepted_when_only_the_fleet_default_sets_logs() -> None:
+    """The compiler takes `logs` from the fleet defaults, so the validator must too."""
+    doc = {**_BASE, "logs_max_size": "1g"}
+    assert bay_toml.validate(doc, fleet_defaults={"logs": "7d"}) == []
+    assert [v.path for v in bay_toml.validate(doc, fleet_defaults={"logs": "off"})] == ["logs_max_size"]
+
+
+def test_logs_max_size_accepted_when_the_fleet_is_not_known() -> None:
+    """`bay toml validate` on one file cannot see the fleet: no guess, no refusal."""
+    assert bay_toml.validate({**_BASE, "logs_max_size": "1g"}) == []
+
+
+def test_logs_max_size_fleet_default_logs_compiles_the_cap(tmp_path: Path) -> None:
+    fleet = tmp_path / "fleet"
+    shutil.copytree(FIXTURE, fleet)
+    edit(fleet, SHOP, 'logs = "7d"\n', 'logs_max_size = "200m"\n')
+    edit(fleet, Path("bay.fleet.toml"), 'logs = "off"', 'logs = "5d"')
+    out = yaml.safe_load(compiled(fleet).body())
+    assert out["services"]["shop"]["log_retention"] == {"days": 5, "max_total_size": "200m"}
 
 
 @pytest.mark.parametrize("value", ["1G", "0m", "big", "1.5g", 5, "", "1g "])
@@ -531,35 +819,27 @@ def test_logs_max_size_compiled_value_passes_the_deploy_validator_pattern() -> N
 # answer, which is why only a real run showed it.
 
 
-def test_flush_before_remove_ansible_id_maps_are_built_by_real_ansible(tmp_path: Path) -> None:
-    maps: dict[str, Any] = {}
-    for side in ("pre", "post"):
-        for task in _tasks(DEPLOY_STACK / f"log_retention_boundary_{side}.yml"):
-            facts = task.get("ansible.builtin.set_fact", {})
-            if f"_log_retention_{side}_ids" in facts:
-                maps[f"_log_retention_{side}_ids"] = facts[f"_log_retention_{side}_ids"]
-    assert len(maps) == 2
-    (tmp_path / "maps.yml").write_text(yaml.safe_dump(maps))
+def _run_ansible_facts(
+    tmp_path: Path, facts: dict[str, Any], variables: dict[str, Any], names: list[str]
+) -> dict[str, Any]:
+    """Resolve `facts` (name -> template) with the real ansible-core and return `names`."""
+    (tmp_path / "facts.yml").write_text(yaml.safe_dump(facts))
+    out = tmp_path / "out.json"
     (tmp_path / "play.yml").write_text(
         yaml.safe_dump(
             [
                 {
                     "hosts": "localhost",
                     "gather_facts": False,
-                    "vars_files": ["maps.yml"],
-                    "vars": {
-                        "_log_retention_boundary_containers": ["a-b", "web"],
-                        "_log_retention_pre_ids_raw": {
-                            "stdout_lines": ["/a-b abc123", "/web def456", "warning", "", "/x"]
-                        },
-                        "_log_retention_post_ids_raw": {"stdout_lines": ["/a-b zzz", "/web def456"]},
-                    },
+                    "vars_files": ["facts.yml"],
+                    "vars": variables,
                     "tasks": [
                         {
                             "ansible.builtin.copy": {
-                                "dest": str(tmp_path / "out.json"),
-                                "content": "{{ {'pre': _log_retention_pre_ids, "
-                                "'post': _log_retention_post_ids} | to_json }}",
+                                "dest": str(out),
+                                "content": "{{ {"
+                                + ", ".join(f"'{n}': {n}" for n in names)
+                                + "} | to_json }}",
                             }
                         }
                     ],
@@ -573,8 +853,40 @@ def test_flush_before_remove_ansible_id_maps_are_built_by_real_ansible(tmp_path:
         cwd=tmp_path, env=env, capture_output=True, text=True, check=False, timeout=120,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    got = json.loads((tmp_path / "out.json").read_text())
+    return json.loads(out.read_text())
+
+
+def test_flush_before_remove_ansible_id_maps_are_built_by_real_ansible(tmp_path: Path) -> None:
+    maps: dict[str, Any] = {}
+    for side in ("pre", "post"):
+        for task in _tasks(DEPLOY_STACK / f"log_retention_boundary_{side}.yml"):
+            facts = task.get("ansible.builtin.set_fact", {})
+            if f"_log_retention_{side}_ids" in facts:
+                maps[f"_log_retention_{side}_ids"] = facts[f"_log_retention_{side}_ids"]
+    assert len(maps) == 2
+    got = _run_ansible_facts(
+        tmp_path,
+        maps,
+        {
+            "_log_retention_boundary_containers": ["a-b", "web"],
+            "_log_retention_pre_ids_raw": {
+                "stdout_lines": ["/a-b abc123", "/web def456", "warning", "", "/x"]
+            },
+            "_log_retention_post_ids_raw": {"stdout_lines": ["/a-b zzz", "/web def456"]},
+        },
+        ["_log_retention_pre_ids", "_log_retention_post_ids"],
+    )
     assert got == {
-        "pre": {"a-b": "abc123", "web": "def456"},
-        "post": {"a-b": "zzz", "web": "def456"},
+        "_log_retention_pre_ids": {"a-b": "abc123", "web": "def456"},
+        "_log_retention_post_ids": {"a-b": "zzz", "web": "def456"},
     }
+
+
+def test_logs_max_size_fleet_load_refuses_a_cap_without_logs_anywhere(tmp_path: Path) -> None:
+    from bay_cli.fleet import FleetError, load_inputs
+
+    fleet = tmp_path / "fleet"
+    shutil.copytree(FIXTURE, fleet)
+    edit(fleet, SHOP, 'logs = "7d"\n', 'logs_max_size = "200m"\n')  # defaults.logs is "off"
+    with pytest.raises(FleetError, match="logs_max_size needs logs"):
+        load_inputs(fleet, checkouts={"shop": fleet / "checkouts" / "shop"})

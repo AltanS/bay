@@ -55,12 +55,15 @@
 # with the container. The reconciler flushes again, after it stops each
 # container it recreates (the lines of the stop itself); this pass covers the
 # rest. Only containers that exist: a first deploy has nothing to read.
+# This task runs as root, so `timeout` can really kill a systemctl that hangs
+# (the app user cannot kill a root child; see bay_reconcile/logflush.py).
 # Best effort, at most `log_archive_flush_timeout` seconds each, and it never
 # fails the deploy (failed_when: false); a failure is reported in the next task.
 - name: Flush the log archive before containers are recreated
   ansible.builtin.command:
     argv:
       - timeout
+      - --kill-after=5
       - "{{ log_archive_flush_timeout | default(30) | string }}"
       - systemctl
       - start

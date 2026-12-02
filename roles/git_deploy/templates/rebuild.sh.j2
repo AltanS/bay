@@ -116,23 +116,31 @@ _log() {
 }
 
 # ── Log archive: flush before a container is removed (bay.toml `logs`) ──
-# The archiver (bay-logarchive@<svc>.timer) runs once a minute and copies the
+# The archiver (<unit>@<svc>.timer) runs once a minute and copies the
 # Docker logs of a container into <stack>/logs/services/<svc>/. A recreate removes the
 # container and with it every line the archiver has not copied yet. So each
 # `docker rm` of a service container below is preceded by one archiver run.
 # This script runs as the app user and cannot run archive-logs.sh itself, so it
 # starts the root-owned unit: the log_archive role allows exactly this command
-# per archived service (/etc/sudoers.d/bay-logarchive). Best effort, 30 s at
-# most; a failure logs one line and the rebuild goes on.
+# per archived service (/etc/sudoers.d/bay-logarchive):
+#   sudo -n systemctl start --no-block <unit>@<svc>.service
+# The limit (LOG_FLUSH_LIMIT seconds in all) is polled here, not left to a
+# blocking call: `timeout N sudo ...` cannot kill a root child, and the unit's
+# TimeoutStartSec does not count while the start job waits behind docker.service.
+# Same method as bay_reconcile/logflush.py. Best effort: a failure logs one line
+# and the rebuild goes on.
 LOG_ARCHIVE_SERVICES=(
 {% for _la in git_deploy_rebuild_services if services[_la].log_retention is defined and services[_la].log_retention is mapping %}
   {{ _la | quote }}
 {% endfor %}
 )
-LOG_ARCHIVE_UNIT="bay-logarchive"
+LOG_ARCHIVE_UNIT={{ log_archive_unit_name | default('bay-logarchive') | quote }}
 LOG_ARCHIVE_SYSTEMCTL={{ log_archive_systemctl_path | default('/usr/bin/systemctl') | quote }}
+LOG_FLUSH_LIMIT={{ log_archive_flush_timeout | default(30) | int }}
 # Id of the container the last flush saw, for the boundary marker.
 _LOG_OLD_ID=""
+# Why the last flush failed, for the one log line.
+_FLUSH_WHY=""
 
 _has_log_archive() {
   local s
@@ -142,14 +150,89 @@ _has_log_archive() {
   return 1
 }
 
+# Milliseconds since the epoch (bash 5). SECONDS counts whole seconds, which makes
+# a limit of N seconds end after N-1 seconds and a bit.
+_now_ms() {
+  local t="${EPOCHREALTIME/[.,]/}"
+  echo $(( t / 1000 ))
+}
+
+# Sets _US_STATE and _US_MARK from `systemctl show` (readable by any user).
+_unit_state() {
+  local out k v
+  _US_STATE="" _US_MARK=""
+  out=$(timeout --kill-after=1 5 "${LOG_ARCHIVE_SYSTEMCTL}" show "$1" -p ActiveState -p InactiveEnterTimestampMonotonic 2>/dev/null || true)
+  while IFS='=' read -r k v; do
+    case "${k}" in
+      ActiveState) _US_STATE="${v}" ;;
+      InactiveEnterTimestampMonotonic) _US_MARK="${v}" ;;
+    esac
+  done <<<"${out}"
+}
+
+# Queue one run. The call is abandoned, never waited for, when it hangs: a root
+# child of sudo cannot be killed by this user.
+_flush_request() {
+  local pid i
+  sudo -n "${LOG_ARCHIVE_SYSTEMCTL}" start --no-block "$1" </dev/null >/dev/null 2>&1 &
+  pid=$!
+  for ((i = 0; i < 20; i++)); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      wait "${pid}"
+      return $?
+    fi
+    sleep 0.25
+  done
+  kill "${pid}" 2>/dev/null || true
+  disown "${pid}" 2>/dev/null || true
+  return 124
+}
+
+# Run the archiver unit once and wait for it to end, for LOG_FLUSH_LIMIT seconds
+# at most. Returns 1 and sets _FLUSH_WHY on a failure or a timeout.
+_flush_unit() {
+  local unit="$1" deadline before
+  deadline=$(( $(_now_ms) + LOG_FLUSH_LIMIT * 1000 ))
+  _unit_state "${unit}"
+  # A run that is going started before our lines: wait it out, then run again.
+  while [[ "${_US_STATE}" == "activating" ]]; do
+    if (( $(_now_ms) >= deadline )); then
+      _FLUSH_WHY="a run was still going after ${LOG_FLUSH_LIMIT}s"
+      return 1
+    fi
+    sleep 0.25
+    _unit_state "${unit}"
+  done
+  before="${_US_MARK}"
+  if ! _flush_request "${unit}"; then
+    _FLUSH_WHY="the start call failed or did not return"
+    return 1
+  fi
+  while true; do
+    _unit_state "${unit}"
+    if [[ "${_US_STATE}" == "inactive" || "${_US_STATE}" == "failed" ]] && [[ "${_US_MARK}" != "${before}" ]]; then
+      if [[ "${_US_STATE}" == "failed" ]]; then
+        _FLUSH_WHY="the archiver unit failed"
+        return 1
+      fi
+      return 0
+    fi
+    if (( $(_now_ms) >= deadline )); then
+      _FLUSH_WHY="the archiver did not finish within ${LOG_FLUSH_LIMIT}s (state ${_US_STATE:-?})"
+      return 1
+    fi
+    sleep 0.25
+  done
+}
+
 # Call after `docker stop` and before `docker rm`: the stopped container still
 # serves its logs, and the lines of the shutdown are in them.
 _flush_logs_before_rm() {
   local svc="$1"
   _has_log_archive "${svc}" || return 0
   _LOG_OLD_ID=$(docker inspect --format '{% raw %}{{.Id}}{% endraw %}' "${svc}" 2>/dev/null || true)
-  if ! timeout 30 sudo -n "${LOG_ARCHIVE_SYSTEMCTL}" start "${LOG_ARCHIVE_UNIT}@${svc}.service" >/dev/null 2>&1; then
-    _log "log flush for ${svc} failed; lines since the last archiver run may be lost"
+  if ! _flush_unit "${LOG_ARCHIVE_UNIT}@${svc}.service"; then
+    _log "log flush for ${svc} failed (${_FLUSH_WHY}); lines since the last archiver run may be lost"
   fi
   return 0
 }
@@ -160,6 +243,11 @@ _flush_logs_before_rm() {
 _log_boundary_marker() {
   local svc="$1" new_id
   _has_log_archive "${svc}" || return 0
+  # No old container (a first deploy): nothing earlier in live.log to segment from.
+  # The Ansible deploy skips that case too.
+  if [[ -z "${_LOG_OLD_ID}" ]]; then
+    return 0
+  fi
   new_id=$(docker inspect --format '{% raw %}{{.Id}}{% endraw %}' "${svc}" 2>/dev/null || true)
   printf -- '--- bay: container %s recreated at %s, old-id %s, new-id %s ---\n' \
     "${svc}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_LOG_OLD_ID:0:12}" "${new_id:0:12}" \

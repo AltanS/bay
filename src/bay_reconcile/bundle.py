@@ -231,6 +231,7 @@ _CONFIG_KEYS: Mapping[str, type] = {
     "healthcheck_timeout": float,
     "healthcheck_poll": float,
     "release_timeout": float,
+    "log_flush_timeout": float,
 }
 
 
@@ -247,7 +248,7 @@ def _config(raw: Any) -> ReconcilerConfig:
         return ReconcilerConfig()
     if not isinstance(raw, Mapping):
         raise ValueError(f"config must be an object, got {type(raw).__name__}")
-    unknown = sorted(set(raw) - set(_CONFIG_KEYS) - {"log_flush"})
+    unknown = sorted(set(raw) - set(_CONFIG_KEYS) - {"log_flush", "log_flush_unit"})
     if unknown:
         raise ValueError(
             f"unknown config key {unknown[0]!r} (known: {', '.join(_CONFIG_KEYS)})"
@@ -258,6 +259,11 @@ def _config(raw: Any) -> ReconcilerConfig:
             if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
                 raise ValueError(f"config 'log_flush' must be a list of names, got {value!r}")
             values[key] = frozenset(value)
+            continue
+        if key == "log_flush_unit":
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+                raise ValueError(f"config 'log_flush_unit' must be a unit name, got {value!r}")
+            values[key] = value
             continue
         kind = _CONFIG_KEYS[key]
         if isinstance(value, bool) or not isinstance(value, int | float):

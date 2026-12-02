@@ -423,3 +423,7 @@ class ReconcilerConfig:
     #: Containers whose log archive is flushed before the executor removes them
     #: (bay.toml ``logs``). Empty means no flush.
     log_flush: frozenset[str] = frozenset()
+    #: The archiver unit (``log_archive_unit_name``) and the seconds a flush may
+    #: take (``log_archive_flush_timeout``).
+    log_flush_unit: str = "bay-logarchive"
+    log_flush_timeout: float = 30.0

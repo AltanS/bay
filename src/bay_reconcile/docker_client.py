@@ -33,13 +33,13 @@ class DockerClient(Protocol):
 
     def remove(self, name: str) -> None: ...
 
-    def flush_logs(self, name: str) -> None:
-        """Run the host log archiver once for ``name`` (bay.toml ``logs``).
+    def flush_logs(self, unit: str, *, timeout: float) -> None:
+        """Run the host log archiver unit ``unit`` once, for at most ``timeout`` seconds.
 
         Called after ``stop`` and before ``remove`` of a container that has a
         log archive, so the lines Docker still holds reach the archive before
-        ``remove`` deletes them. Raises on a failure; the executor logs it and
-        goes on.
+        ``remove`` deletes them. Raises on a failure or a timeout; the executor
+        logs it and goes on.
         """
         ...
 

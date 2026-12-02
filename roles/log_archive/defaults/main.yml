@@ -40,11 +40,15 @@ log_retention_chattr: false
 # Flush before a container is removed. The reconciler and rebuild.sh run as the
 # app user, which cannot run archive-logs.sh itself (its lock file belongs to
 # root). They start the archiver unit instead:
-#   sudo -n <systemctl> start bay-logarchive@<svc>.service
-# The sudoers file below allows exactly one such line per archived service, and
+#   sudo -n <systemctl> start --no-block bay-logarchive@<svc>.service
+# `--no-block` returns at once; the caller then polls the unit state (a plain
+# user may read it), so the time limit below is real. A blocking `start` waits
+# on a root child that a non-root caller cannot kill, and the unit's own
+# TimeoutStartSec does not count while the start job queues behind docker.
+# The sudoers file allows exactly one such line per archived service, and
 # nothing else. The unit file is root-owned, so the app user cannot change what
 # the unit runs.
 log_archive_systemctl_path: /usr/bin/systemctl
 log_archive_sudoers_path: /etc/sudoers.d/bay-logarchive
-# Seconds a flush may take. The unit has TimeoutStartSec=30 as well.
+# Seconds a flush may take in all, waiting for the unit included.
 log_archive_flush_timeout: 30

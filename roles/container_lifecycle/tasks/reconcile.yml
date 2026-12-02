@@ -236,7 +236,9 @@
               'healthcheck_timeout': container_lifecycle_healthcheck_timeout | float,
               'healthcheck_poll': container_lifecycle_healthcheck_poll | float,
               'release_timeout': bay_release_timeout | float,
-              'log_flush': _reconcile_log_flush | default([])
+              'log_flush': _reconcile_log_flush | default([]),
+              'log_flush_unit': log_archive_unit_name | default('bay-logarchive'),
+              'log_flush_timeout': log_archive_flush_timeout | default(30) | float
             },
             'containers': _reconcile_entries | default([])
           } | to_nice_json }}

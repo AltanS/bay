@@ -110,7 +110,7 @@
           # The reconciler and rebuild.sh flush the log archive before they remove a
           # container: one start of the archiver unit per archived service.
           {% for _c in _log_archive_containers if _c.key is match('^[A-Za-z0-9_.-]+$') %}
-          {{ app_user }} ALL=(root) NOPASSWD: {{ log_archive_systemctl_path }} start {{ log_archive_unit_name }}@{{ _c.key }}.service
+          {{ app_user }} ALL=(root) NOPASSWD: {{ log_archive_systemctl_path }} start --no-block {{ log_archive_unit_name }}@{{ _c.key }}.service
           {% endfor %}
         owner: root
         group: root

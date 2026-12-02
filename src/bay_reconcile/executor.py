@@ -205,7 +205,7 @@ def _flush_logs(client: DockerClient, name: str, cfg: ReconcilerConfig) -> None:
     if name not in cfg.log_flush:
         return
     try:
-        client.flush_logs(name)
+        client.flush_logs(f"{cfg.log_flush_unit}@{name}.service", timeout=cfg.log_flush_timeout)
     except Exception as exc:  # noqa: BLE001 - a flush must never fail a deploy
         print(
             f"bay_reconcile: log flush for {name} failed ({type(exc).__name__}: {exc}); "

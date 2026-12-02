@@ -1341,12 +1341,23 @@ archiver once first, after it stops the container and before it removes it:
 - the Ansible deploy: one flush of every archived container before the
   containers are touched.
 
-A flush is `sudo -n systemctl start bay-logarchive@<svc>.service`: the same
+A flush is `sudo -n systemctl start --no-block <unit>@<svc>.service`: the same
 script under the same lock, run by root with the hardening of the unit. The
 app user may start exactly those units and nothing else (a sudoers file the
-`log_archive` role writes, `/etc/sudoers.d/bay-logarchive`). A flush is best
-effort: it waits at most 30 seconds, it never fails or blocks the deploy, and a
-failure logs one line (`log flush for <svc> failed`).
+`log_archive` role writes, `/etc/sudoers.d/bay-logarchive`).
+
+The time limit (`log_archive_flush_timeout`, 30 seconds in all) is real. The
+reconciler and `rebuild.sh` do not wait on a blocking `systemctl start`: a root
+child cannot be killed by the app user when the time is up, and the unit's own
+`TimeoutStartSec` does not count while the start job waits behind
+`docker.service`. They queue the job (`--no-block`) and poll the unit state,
+which any user may read, until the unit has run again or the time is gone. A
+run that is already going when the flush begins is waited out first, then one
+more run is requested. A call that does not return is abandoned. The Ansible
+pre-flush runs as root and uses `timeout --kill-after=5`.
+
+A flush is best effort. It never fails or blocks the deploy for longer than the
+limit, and a failure logs one line (`log flush for <svc> failed (<why>)`).
 
 ### Size cap
 
