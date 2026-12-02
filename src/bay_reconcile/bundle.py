@@ -248,7 +248,8 @@ def _config(raw: Any) -> ReconcilerConfig:
         return ReconcilerConfig()
     if not isinstance(raw, Mapping):
         raise ValueError(f"config must be an object, got {type(raw).__name__}")
-    unknown = sorted(set(raw) - set(_CONFIG_KEYS) - {"log_flush", "log_flush_unit"})
+    extra = {"log_flush", "log_flush_unit", "log_flush_systemctl"}
+    unknown = sorted(set(raw) - set(_CONFIG_KEYS) - extra)
     if unknown:
         raise ValueError(
             f"unknown config key {unknown[0]!r} (known: {', '.join(_CONFIG_KEYS)})"
@@ -263,6 +264,13 @@ def _config(raw: Any) -> ReconcilerConfig:
         if key == "log_flush_unit":
             if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
                 raise ValueError(f"config 'log_flush_unit' must be a unit name, got {value!r}")
+            values[key] = value
+            continue
+        if key == "log_flush_systemctl":
+            if not isinstance(value, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", value):
+                raise ValueError(
+                    f"config 'log_flush_systemctl' must be an absolute path, got {value!r}"
+                )
             values[key] = value
             continue
         kind = _CONFIG_KEYS[key]

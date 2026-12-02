@@ -304,10 +304,12 @@ class SdkDockerClient:
         except docker.errors.NotFound:
             pass
 
-    def flush_logs(self, unit: str, *, timeout: float) -> None:
+    def flush_logs(
+        self, unit: str, *, timeout: float, systemctl: str = "/usr/bin/systemctl"
+    ) -> None:
         # The reconciler runs as the app user; the archiver needs root. See
         # logflush for how the start is requested and why the limit is polled.
-        flush_unit(unit, limit=timeout)
+        flush_unit(unit, limit=timeout, systemctl=systemctl)
 
     def rename(self, old: str, new: str) -> None:
         self._c.containers.get(old).rename(new)

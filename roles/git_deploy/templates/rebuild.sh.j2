@@ -150,10 +150,18 @@ _has_log_archive() {
   return 1
 }
 
-# Milliseconds since the epoch (bash 5). SECONDS counts whole seconds, which makes
-# a limit of N seconds end after N-1 seconds and a bit.
+# Milliseconds since the epoch. EPOCHREALTIME is bash 5; SECONDS counts whole
+# seconds, which makes a limit of N seconds end after N-1 seconds and a bit. An
+# older bash has no EPOCHREALTIME: use date, so the loops below always see time pass.
 _now_ms() {
-  local t="${EPOCHREALTIME/[.,]/}"
+  local t="${EPOCHREALTIME-}"
+  if [[ -z "${t}" ]]; then
+    t=$(date +%s%3N 2>/dev/null || true)
+    [[ "${t}" =~ ^[0-9]+$ ]] || t=$(( $(date +%s) * 1000 ))
+    echo "${t}"
+    return 0
+  fi
+  t="${t/[.,]/}"
   echo $(( t / 1000 ))
 }
 
@@ -170,21 +178,29 @@ _unit_state() {
   done <<<"${out}"
 }
 
-# Queue one run. The call is abandoned, never waited for, when it hangs: a root
-# child of sudo cannot be killed by this user.
+# Queue one run. The call is abandoned, never waited for, when it hangs: sudo is
+# setuid root, so this user can neither kill it nor see it with `kill -0` (EPERM),
+# and a `wait` on it would block without a limit. The child writes its exit code
+# to a file; this function polls the file for 5 s.
 _flush_request() {
-  local pid i
-  sudo -n "${LOG_ARCHIVE_SYSTEMCTL}" start --no-block "$1" </dev/null >/dev/null 2>&1 &
-  pid=$!
+  local rcfile rc i
+  rcfile=$(mktemp "${TMPDIR:-/tmp}/bay-flush.XXXXXX") || return 1
+  (
+    sudo -n "${LOG_ARCHIVE_SYSTEMCTL}" start --no-block "$1" </dev/null >/dev/null 2>&1
+    rc=$?
+    # The file is gone when the caller gave up: write nothing then.
+    if [[ -e "${rcfile}" ]]; then echo "${rc}" >"${rcfile}"; fi
+  ) </dev/null >/dev/null 2>&1 &
+  disown $! 2>/dev/null || true
   for ((i = 0; i < 20; i++)); do
-    if ! kill -0 "${pid}" 2>/dev/null; then
-      wait "${pid}"
-      return $?
+    if [[ -s "${rcfile}" ]]; then
+      rc=$(<"${rcfile}")
+      rm -f "${rcfile}"
+      return $(( rc != 0 ))
     fi
     sleep 0.25
   done
-  kill "${pid}" 2>/dev/null || true
-  disown "${pid}" 2>/dev/null || true
+  rm -f "${rcfile}"
   return 124
 }
 
@@ -195,7 +211,7 @@ _flush_unit() {
   deadline=$(( $(_now_ms) + LOG_FLUSH_LIMIT * 1000 ))
   _unit_state "${unit}"
   # A run that is going started before our lines: wait it out, then run again.
-  while [[ "${_US_STATE}" == "activating" ]]; do
+  while [[ "${_US_STATE}" == "activating" || "${_US_STATE}" == "deactivating" ]]; do
     if (( $(_now_ms) >= deadline )); then
       _FLUSH_WHY="a run was still going after ${LOG_FLUSH_LIMIT}s"
       return 1

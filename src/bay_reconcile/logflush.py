@@ -39,16 +39,18 @@ START_CALL_LIMIT = 5.0
 #: Seconds one ``systemctl show`` may take.
 SHOW_LIMIT = 5.0
 POLL_SECONDS = 0.25
+#: States of a run that is going (it started, or is stopping, before our lines).
+_BUSY = ("activating", "deactivating")
 
 
 class FlushError(RuntimeError):
     """The archiver did not finish within the limit, or could not be started."""
 
 
-def _show(unit: str, left: float) -> tuple[str, str]:
+def _show(unit: str, left: float, systemctl: str) -> tuple[str, str]:
     try:
         done = subprocess.run(
-            [SYSTEMCTL, "show", unit, "-p", "ActiveState", "-p", "InactiveEnterTimestampMonotonic"],
+            [systemctl, "show", unit, "-p", "ActiveState", "-p", "InactiveEnterTimestampMonotonic"],
             capture_output=True,
             text=True,
             timeout=max(0.5, min(SHOW_LIMIT, left)),
@@ -66,11 +68,11 @@ def _show(unit: str, left: float) -> tuple[str, str]:
     return state, mark
 
 
-def _request_start(unit: str, left: float) -> None:
+def _request_start(unit: str, left: float, systemctl: str) -> None:
     """Queue one run of ``unit``. Abandons the call when it does not return."""
     with tempfile.TemporaryFile() as err_file:
         proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            [SUDO, "-n", SYSTEMCTL, "start", "--no-block", unit],
+            [SUDO, "-n", systemctl, "start", "--no-block", unit],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=err_file,
@@ -94,29 +96,32 @@ def flush_unit(
     unit: str,
     *,
     limit: float = 30.0,
+    systemctl: str | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Run ``unit`` once and wait for it to end, for at most ``limit`` seconds.
 
     Raises :class:`FlushError` on a failure or when the limit passes; the caller
-    treats both as non-fatal.
+    treats both as non-fatal. ``systemctl`` is the path the sudoers rule names
+    (``log_archive_systemctl_path``); it defaults to ``SYSTEMCTL``.
     """
+    ctl = systemctl or SYSTEMCTL
     deadline = clock() + limit
 
     def left() -> float:
         return deadline - clock()
 
-    state, _ = _show(unit, left())
-    while state == "activating":
+    state, _ = _show(unit, left(), ctl)
+    while state in _BUSY:
         if left() <= 0:
             raise FlushError(f"a run was still going after {limit:g}s")
         sleep(POLL_SECONDS)
-        state, _ = _show(unit, left())
-    _, before = _show(unit, left())
-    _request_start(unit, left())
+        state, _ = _show(unit, left(), ctl)
+    _, before = _show(unit, left(), ctl)
+    _request_start(unit, left(), ctl)
     while True:
-        state, mark = _show(unit, left())
+        state, mark = _show(unit, left(), ctl)
         if state in ("inactive", "failed") and mark != before:
             if state == "failed":
                 raise FlushError("the archiver unit failed")

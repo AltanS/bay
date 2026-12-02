@@ -427,3 +427,5 @@ class ReconcilerConfig:
     #: take (``log_archive_flush_timeout``).
     log_flush_unit: str = "bay-logarchive"
     log_flush_timeout: float = 30.0
+    #: The systemctl path the sudoers rule names (``log_archive_systemctl_path``).
+    log_flush_systemctl: str = "/usr/bin/systemctl"

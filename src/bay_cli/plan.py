@@ -2818,12 +2818,20 @@ def _env_names(proj: ProjectRef, docs: list[dict[str, Any] | None]) -> dict[str,
     return names_by_env
 
 
-def _check_wanted_doc(proj: ProjectRef, wanted: Wanted, env: str, blockers: list[str]) -> None:
+def _check_wanted_doc(
+    proj: ProjectRef,
+    wanted: Wanted,
+    env: str,
+    blockers: list[str],
+    fleet_doc: Mapping[str, Any],
+) -> None:
     if wanted.doc is None:
         return
     from bay_cli import bay_toml
 
-    for v in bay_toml.validate(wanted.doc):
+    # The fleet [defaults] count: a logs_max_size is fine when only the fleet sets logs.
+    defaults = dict(fleet_doc.get("defaults") or {})
+    for v in bay_toml.validate(wanted.doc, fleet_defaults=defaults):
         blockers.append(f"{proj.toml_path}: {v}")
     if wanted.doc.get("name") != proj.name:
         blockers.append(
@@ -3298,7 +3306,7 @@ def make_plan(
         notes.append(
             f"this command ran in {opts.cwd_repo}, but the fleet reads the project from {where}"
         )
-    _check_wanted_doc(proj, wanted, env, blockers)
+    _check_wanted_doc(proj, wanted, env, blockers, proj.fleet)
     place = _placement(proj, env, wanted.doc, blockers)
 
     # PINNED
@@ -3768,7 +3776,7 @@ def make_env_plan(
         if env not in (wanted.doc.get("deploy") or {}):
             continue
         blockers.extend(f"{name}: {p}" for p in wanted.problems)
-        _check_wanted_doc(proj, wanted, env, blockers)
+        _check_wanted_doc(proj, wanted, env, blockers, fleet_doc)
         if wanted.commit and commit_on_remote(proj, wanted.commit) is not True:
             adopt_commit = adopt_pending(proj, env, wanted.commit)
             notes.append(f"{name}: {_unpushed_note(proj, wanted.commit, adopt_commit)}")

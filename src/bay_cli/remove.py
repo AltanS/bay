@@ -376,7 +376,11 @@ def make_remove_plan(
         if wanted.doc is not None:
             from bay_cli import bay_toml
 
-            blockers.extend(f"{proj.toml_path}: {v}" for v in bay_toml.validate(wanted.doc))
+            defaults = dict(fleet_doc.get("defaults") or {})
+            blockers.extend(
+                f"{proj.toml_path}: {v}"
+                for v in bay_toml.validate(wanted.doc, fleet_defaults=defaults)
+            )
             if env in (wanted.doc.get("deploy") or {}):
                 blockers.append(
                     f"{proj.toml_path} still has [deploy.{env}], so the next bay up would "

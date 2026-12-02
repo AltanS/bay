@@ -74,6 +74,7 @@ def test_each_tunable_comes_from_its_role_variable() -> None:
         "log_flush": [],
         "log_flush_unit": "bay-logarchive",
         "log_flush_timeout": 30.0,
+        "log_flush_systemctl": "/usr/bin/systemctl",
     }
     assert load_bundle(rendered).config == ReconcilerConfig(
         stop_timeout=45, healthcheck_timeout=90.0, healthcheck_poll=0.5, release_timeout=120.0

@@ -57,11 +57,14 @@ class FlushingClient(FakeDockerClient):
         super().__init__(*args, **kw)
         self.fail = fail
 
-    def flush_logs(self, unit: str, *, timeout: float) -> None:
+    def flush_logs(
+        self, unit: str, *, timeout: float, systemctl: str = "/usr/bin/systemctl"
+    ) -> None:
         name = unit.split("@", 1)[1].removesuffix(".service")
         with self._lock:
             self.calls.append(("flush", name))
             self.units = [*getattr(self, "units", []), (unit, timeout)]
+            self.systemctls = [*getattr(self, "systemctls", []), systemctl]
         if self.fail:
             raise RuntimeError("exit 1: sudo: a password is required")
 
@@ -242,6 +245,33 @@ def test_flush_before_remove_reconciler_limit_ok_run_waits_for_the_unit(units: F
     assert units.calls == [f"sudo -n {units.systemctl} start --no-block bay-logarchive@web.service"]
 
 
+def test_flush_before_remove_reconciler_limit_waits_out_a_run_that_is_stopping(
+    units: FakeUnits,
+) -> None:
+    """`deactivating` is a run in progress too: it started before our lines."""
+    (units.dir / "unit_state").write_text("deactivating")
+
+    def finish() -> None:
+        time.sleep(0.8)
+        (units.dir / "unit_mark").write_text("1")
+        (units.dir / "unit_state").write_text("inactive")
+
+    threading.Thread(target=finish, daemon=True).start()
+    logflush.flush_unit("bay-logarchive@web.service", limit=10)
+    assert len(units.calls) == 1 and (units.dir / "unit_mark").read_text().strip() == "2"
+
+
+def test_flush_before_remove_reconciler_limit_uses_the_systemctl_path_it_is_given(
+    units: FakeUnits, tmp_path: Path
+) -> None:
+    other = tmp_path / "other-systemctl"
+    other.write_text(units.systemctl.read_text())
+    other.chmod(0o755)
+    assert logflush.SYSTEMCTL != str(other)
+    logflush.flush_unit("bay-logarchive@web.service", limit=5, systemctl=str(other))
+    assert units.calls == [f"sudo -n {other} start --no-block bay-logarchive@web.service"]
+
+
 def test_flush_before_remove_reconciler_limit_waits_out_a_run_in_progress(units: FakeUnits) -> None:
     """A tick that began before the stop did not see the last lines: run again after it."""
     (units.dir / "unit_state").write_text("activating")
@@ -307,21 +337,28 @@ def test_flush_before_remove_reconciler_limit_reports_a_refused_sudo(units: Fake
 def test_flush_before_remove_reconciler_sdk_passes_unit_and_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[tuple[str, float]] = []
+    seen: list[tuple[str, float, str]] = []
     monkeypatch.setattr(
-        "bay_reconcile.sdk_client.flush_unit", lambda unit, *, limit: seen.append((unit, limit))
+        "bay_reconcile.sdk_client.flush_unit",
+        lambda unit, *, limit, systemctl: seen.append((unit, limit, systemctl)),
     )
-    SdkDockerClient.__new__(SdkDockerClient).flush_logs("bay-logarchive@web.service", timeout=7.5)
-    assert seen == [("bay-logarchive@web.service", 7.5)]
+    SdkDockerClient.__new__(SdkDockerClient).flush_logs(
+        "bay-logarchive@web.service", timeout=7.5, systemctl="/bin/systemctl"
+    )
+    assert seen == [("bay-logarchive@web.service", 7.5, "/bin/systemctl")]
 
 
 def test_flush_before_remove_reconciler_executor_uses_the_configured_unit_and_limit() -> None:
     client = FlushingClient(_state("web"))
     cfg = ReconcilerConfig(
-        log_flush=frozenset({"web"}), log_flush_unit="other-archive", log_flush_timeout=12.0
+        log_flush=frozenset({"web"}),
+        log_flush_unit="other-archive",
+        log_flush_timeout=12.0,
+        log_flush_systemctl="/bin/systemctl",
     )
     execute(Plan((Recreate(_spec("web", config_hash="new"), "changed"),)), client, config=cfg)
     assert client.units == [("other-archive@web.service", 12.0)]
+    assert client.systemctls == ["/bin/systemctl"]
 
 
 # ── the bundle: reconcile.yml renders the names, the unit and the limit ─────
@@ -333,14 +370,22 @@ def test_flush_before_remove_reconciler_bundle_expression_renders_the_flush_conf
             "_reconcile_log_flush": ["web", "db"],
             "log_archive_unit_name": "x-archive",
             "log_archive_flush_timeout": "12",
+            "log_archive_systemctl_path": "/bin/systemctl",
         }
     )
     assert rendered["config"]["log_flush"] == ["web", "db"]
     config = load_bundle(rendered).config
     assert config.log_flush == frozenset({"web", "db"})
     assert (config.log_flush_unit, config.log_flush_timeout) == ("x-archive", 12.0)
+    assert config.log_flush_systemctl == "/bin/systemctl"
     defaults = load_bundle(_render()).config
     assert (defaults.log_flush_unit, defaults.log_flush_timeout) == ("bay-logarchive", 30.0)
+    assert defaults.log_flush_systemctl == "/usr/bin/systemctl"
+
+
+def test_flush_before_remove_reconciler_bundle_refuses_a_bad_systemctl_path() -> None:
+    with pytest.raises(ValueError, match="log_flush_systemctl"):
+        load_bundle({"containers": [], "config": {"log_flush_systemctl": "systemctl; id"}})
 
 
 def test_flush_before_remove_reconciler_bundle_refuses_a_bad_unit_name() -> None:
@@ -405,7 +450,13 @@ exit 0
 
 
 def _run_bash(
-    body: str, tmp_path: Path, *, mode: str = "ok", limit: int = 5, no_container: bool = False
+    body: str,
+    tmp_path: Path,
+    *,
+    mode: str = "ok",
+    limit: int = 5,
+    no_container: bool = False,
+    timeout: int = 60,
 ) -> tuple[list[str], str, float]:
     """Run `body` against the fake units and docker; return (calls, output, seconds)."""
     fake = FakeUnits(tmp_path, mode)
@@ -424,7 +475,7 @@ def _run_bash(
     try:
         proc = subprocess.run(
             ["bash", str(script)], env=fake.env, capture_output=True, text=True,
-            check=False, timeout=60,
+            check=False, timeout=timeout,
         )
     finally:
         fake.cleanup()
@@ -516,6 +567,76 @@ def test_flush_before_remove_rebuild_limit_abandons_a_child_that_does_not_die(
     assert seconds < 12, "bash did not wait for the child"
     # _run_bash killed the abandoned child in its cleanup; it had written its pid.
     assert (fake_dir / "hang.pid").exists()
+
+
+# sudo is setuid root: from the app user, `kill -0 <pid of sudo>` fails with EPERM
+# while sudo is alive. The fake sudo here runs as the test user, where kill -0
+# works, so this shadows `kill -0` to answer 1 as it does against a root child.
+_KILL_EPERM = 'kill() { if [[ "${1:-}" == "-0" ]]; then return 1; fi; builtin kill "$@"; }\n'
+
+
+def test_flush_before_remove_rebuild_limit_holds_when_kill_0_cannot_see_the_child(
+    archived_script: str, tmp_path: Path
+) -> None:
+    """kill -0 reads as "exited" for a live root child: the flush must not `wait` on it."""
+    body = (
+        _KILL_EPERM
+        + _helpers(archived_script)
+        + _OVERRIDES
+        + '_flush_logs_before_rm "app"\necho after-flush\n'
+    )
+    _, out, seconds = _run_bash(body, tmp_path, mode="hang", limit=30, timeout=25)
+    assert "log flush for app failed (the start call failed or did not return)" in out
+    assert "after-flush" in out
+    assert seconds < 12, "the flush waited on a child that never returns"
+
+
+def test_flush_before_remove_rebuild_a_late_child_leaves_no_file_behind(
+    archived_script: str, tmp_path: Path
+) -> None:
+    tmp = tmp_path / "tmpdir"
+    tmp.mkdir()
+    body = (
+        f"export TMPDIR={tmp}\n"
+        + _helpers(archived_script)
+        + _OVERRIDES
+        + '_flush_logs_before_rm "app"\necho after-flush\n'
+    )
+    _run_bash(body, tmp_path, mode="ok")
+    assert list(tmp.iterdir()) == []
+    _run_bash(body, tmp_path / "again", mode="hang", limit=30, timeout=25)
+    assert list(tmp.iterdir()) == []
+
+
+def test_flush_before_remove_rebuild_waits_out_a_run_that_is_stopping(
+    archived_script: str, tmp_path: Path
+) -> None:
+    body = (
+        _helpers(archived_script)
+        + _OVERRIDES
+        + 'echo deactivating >"${FAKE}/unit_state"\n'
+        + '( sleep 1; echo 5 >"${FAKE}/unit_mark"; echo inactive >"${FAKE}/unit_state" ) &\n'
+        + '_flush_logs_before_rm "app"\necho after-flush\n'
+    )
+    calls, out, _ = _run_bash(body, tmp_path, mode="ok")
+    assert "log flush for app failed" not in out
+    # the request was made only after the stopping run ended
+    assert len([c for c in calls if c.startswith("sudo")]) == 1
+
+
+def test_flush_before_remove_rebuild_now_ms_falls_back_to_date_without_epochrealtime(
+    archived_script: str, tmp_path: Path
+) -> None:
+    body = (
+        _helpers(archived_script)
+        + _OVERRIDES
+        + "unset EPOCHREALTIME\n"
+        + "a=$(_now_ms); sleep 1.1; b=$(_now_ms)\n"
+        + '(( b - a >= 1000 )) && echo clock-moves || echo clock-stuck\n'
+        + '[[ "${a}" =~ ^[0-9]{13}$ ]] && echo ms-13 || echo "bad-ms ${a}"\n'
+    )
+    _, out, _ = _run_bash(body, tmp_path)
+    assert "clock-moves" in out and "ms-13" in out
 
 
 def test_flush_before_remove_rebuild_refused_sudo_logs_one_line_and_goes_on(
@@ -890,3 +1011,43 @@ def test_logs_max_size_fleet_load_refuses_a_cap_without_logs_anywhere(tmp_path: 
     edit(fleet, SHOP, 'logs = "7d"\n', 'logs_max_size = "200m"\n')  # defaults.logs is "off"
     with pytest.raises(FleetError, match="logs_max_size needs logs"):
         load_inputs(fleet, checkouts={"shop": fleet / "checkouts" / "shop"})
+
+
+# ── plan and remove read the fleet [defaults] when they validate a bay.toml ─
+
+
+def _wanted_doc(**top: Any) -> dict[str, Any]:
+    doc = {
+        "version": 3,
+        "name": "app",
+        "kind": "app",
+        "deploy": {"production": {"box": "eu1"}},
+        "services": {"web": {"image": "x:1"}},
+    }
+    doc.update(top)
+    return doc
+
+
+def _check(doc: dict[str, Any], fleet: dict[str, Any]) -> list[str]:
+    import types
+
+    from bay_cli import plan as planmod
+
+    proj = types.SimpleNamespace(name="app", toml_path="projects/app/bay.toml")
+    wanted = types.SimpleNamespace(doc=doc)
+    blockers: list[str] = []
+    planmod._check_wanted_doc(proj, wanted, "production", blockers, fleet)
+    return [b for b in blockers if "logs_max_size" in b]
+
+
+def test_logs_max_size_plan_refuses_a_cap_without_logs_anywhere() -> None:
+    assert _check(_wanted_doc(logs_max_size="1g"), {"defaults": {}})
+
+
+def test_logs_max_size_plan_accepts_a_cap_when_only_the_fleet_sets_logs() -> None:
+    assert not _check(_wanted_doc(logs_max_size="1g"), {"defaults": {"logs": "14d"}})
+
+
+def test_logs_max_size_remove_reads_the_fleet_defaults() -> None:
+    text = (ROOT / "src" / "bay_cli" / "remove.py").read_text()
+    assert "fleet_defaults=defaults" in text

@@ -33,7 +33,9 @@ class DockerClient(Protocol):
 
     def remove(self, name: str) -> None: ...
 
-    def flush_logs(self, unit: str, *, timeout: float) -> None:
+    def flush_logs(
+        self, unit: str, *, timeout: float, systemctl: str = "/usr/bin/systemctl"
+    ) -> None:
         """Run the host log archiver unit ``unit`` once, for at most ``timeout`` seconds.
 
         Called after ``stop`` and before ``remove`` of a container that has a
