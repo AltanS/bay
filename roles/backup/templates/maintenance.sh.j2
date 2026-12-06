@@ -3,11 +3,19 @@
 # Maintenance script for {{ accessory_name | to_json }}
 set -euo pipefail
 
-# Restic environment (baked at template time)
+# Restic credentials live in restic.env (mode 0600, owned by app_user) rather
+# than embedded in this script.
+RESTIC_ENV_FILE={{ (backup_scripts_dir ~ '/restic.env') | quote }}
+if [ -r "$RESTIC_ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$RESTIC_ENV_FILE"
+  set +a
+elif [ -z "${RESTIC_PASSWORD:-}" ]; then
+  echo "ERROR: restic credentials file not readable: ${RESTIC_ENV_FILE}" >&2
+  exit 1
+fi
 export RESTIC_REPOSITORY={{ repo | quote }}
-export RESTIC_PASSWORD={{ backup_restic_password | quote }}
-export AWS_ACCESS_KEY_ID={{ backup_s3_access_key_id | quote }}
-export AWS_SECRET_ACCESS_KEY={{ backup_s3_secret_access_key | quote }}
 ACCESSORY={{ accessory_name | quote }}
 export RESTIC_CACHE_DIR={{ backup_scripts_dir | quote }}/cache/"${ACCESSORY}"
 

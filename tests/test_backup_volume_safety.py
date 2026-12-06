@@ -190,7 +190,8 @@ METHODS: dict[str, dict[str, Any]] = {
                                      "MYSQL_DATABASE": "shop"}}},
         "file": "mysql.sql",
         "producer": ["exec", "-e", "MYSQL_PWD=pw-placeholder", "mysql",
-                     "mysqldump", "-u", "root", "shop"],
+                     "mysqldump", "--single-transaction", "--quick", "--routines", "--triggers",
+                     "-u", "root", "shop"],
         "fail_on": "mysqldump",
     },
     "redis": {
@@ -267,9 +268,26 @@ class Box:
             subprocess.run([real, "init", "-q"], env=self._restic_env(), check=True,
                            capture_output=True)
         self.restic = restic
+        backup_dir = tmp_path / "backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        env = make_ansible_env(ROOT / "roles" / "backup" / "templates")
+        restic_env = env.get_template("restic.env.j2").render(
+            ansible_managed="managed",
+            backup_restic_password=overrides.get("backup_restic_password", "pw-placeholder"),
+            backup_s3_access_key_id=overrides.get("backup_s3_access_key_id", "id-placeholder"),
+            backup_s3_secret_access_key=overrides.get("backup_s3_secret_access_key", "key-placeholder"),
+            backup_s3_endpoint="s3.example.com",
+            backup_s3_bucket="bucket",
+            backup_s3_prefix="backups",
+            inventory_hostname="eu-1",
+            backup_scripts_dir=str(backup_dir),
+        )
+        restic_env_path = backup_dir / "restic.env"
+        restic_env_path.write_text(restic_env)
+        restic_env_path.chmod(0o600)
         script = _render(
-            method, repo=str(self.repo), backup_scripts_dir=str(tmp_path / "backup"),
-            backup_lock_dir=str(tmp_path / "backup" / "locks"), backup_restic_bin=str(restic),
+            method, repo=str(self.repo), backup_scripts_dir=str(backup_dir),
+            backup_lock_dir=str(backup_dir / "locks"), backup_restic_bin=str(restic),
             alert_env_path=str(tmp_path / "no-alert.env"), **overrides,
         )
         self.script = _exe(tmp_path / "backup.sh", script)

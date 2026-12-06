@@ -118,6 +118,7 @@
     bound_databases: "{{ (_bound_databases | default({}))[item.name] | default([]) }}"
     pg_format: "{{ item.format | default('plain') }}"
   when: backup_enabled
+  no_log: true
 
 # A target that left the config (a mount set to backup = false, a removed
 # [services.<x>.backup]) keeps its timer, and so its nightly run, until
@@ -189,8 +190,9 @@
     dest: "{{ backup_scripts_dir }}/restic.env"
     owner: "{{ app_user }}"
     group: docker
-    mode: "0640"
+    mode: "0600"
   when: backup_enabled
+  no_log: true
 
 # ── Systemd Units ──────────────────────────────────────────────────────
 
@@ -276,6 +278,7 @@
     accessory_name: "{{ item.name }}"
     repo: "{{ item.repo }}"
   when: backup_enabled
+  no_log: true
 
 - name: Deploy maintenance service unit
   ansible.builtin.template:
