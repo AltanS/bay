@@ -1,0 +1,1868 @@
+"""Bay v3 direct-to-box control plane orchestrator.
+
+Compiles ``bay.fleet.toml`` + ``bay.toml`` + secrets directly into Ed25519-signed,
+per-box X25519+AES-256-GCM encrypted :class:`bay_spec.models.HostManifest` objects
+and fans out ``/v1/plan``, ``/v1/apply``, ``/v1/status``, ``/v1/rollback``,
+``/v1/forensics``, ``/v1/logs``, and ``/metrics`` concurrently across boxes via
+:class:`concurrent.futures.ThreadPoolExecutor`.
+
+Also provides declarative Headscale ACL compilation/bidirectional auditing and
+v3 fleet/box key initialization and dual-window secret rotation.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import os
+import secrets as py_secrets
+import subprocess
+import threading
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+from bay_cli.errors import BayError, ErrorCode
+from bay_cli.v3_client import (
+    DEFAULT_BAYD_PORT,
+    AutoFallbackClient,
+    BaydClient,
+    BaydClientError,
+    SshBridgeClient,
+    StreamCallback,
+    parse_prometheus_metrics,
+)
+from bay_reconcile.models import healthcheck_to_sdk
+from bay_spec.acl import audit_acl_bidirectional, compile_headscale_acl
+from bay_spec.compiler import compile_box_manifest
+from bay_spec.models import HostManifest, PolicySpec
+from bay_spec.secrets import (
+    DualWindowRotation,
+    encrypt_secrets_for_box,
+    generate_box_keypair,
+)
+from bay_spec.signing import generate_signing_keypair
+
+KEYS_PUBLIC_FILE = "bay.v3.keys.json"
+KEYS_PRIVATE_DIR = ".bay-keys"
+SIGNING_KEY_FILE = "signing.key"
+
+ClientFactory = Callable[[str, Mapping[str, Any]], Any]
+
+
+def _now_rfc3339() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _ensure_gitignore_entry(fleet_dir: Path, entry: str) -> bool:
+    gitignore = fleet_dir / ".gitignore"
+    existing_lines: list[str] = []
+    if gitignore.is_file():
+        existing_lines = gitignore.read_text(encoding="utf-8").splitlines()
+    normalized = {line.strip().rstrip("/") for line in existing_lines if line.strip()}
+    if entry.strip().rstrip("/") in normalized:
+        return False
+    suffix = "\n" if existing_lines and not existing_lines[-1].endswith("\n") else ""
+    new_text = "\n".join(existing_lines) + (suffix if existing_lines else "") + f"{entry}\n"
+    _atomic_write_text(gitignore, new_text, mode=0o644)
+    return True
+
+
+def _git_short_commit(repo_dir: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def load_fleet_doc(fleet_dir: Path) -> dict[str, Any]:
+    """Read ``bay.fleet.toml`` from ``fleet_dir``."""
+    fleet_file = fleet_dir / "bay.fleet.toml"
+    if not fleet_file.is_file():
+        raise BayError(
+            f"bay.fleet.toml not found in {fleet_dir}",
+            code=ErrorCode.NOT_FOUND,
+            hint="Pass --fleet <dir> pointing to a Bay fleet directory.",
+        )
+    try:
+        parsed = tomllib.loads(fleet_file.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise BayError(f"failed to parse {fleet_file}: {exc}", code=ErrorCode.CONFIG_ERROR) from exc
+    if not isinstance(parsed, dict):
+        raise BayError(f"{fleet_file} must decode to a table", code=ErrorCode.CONFIG_ERROR)
+    return parsed
+
+
+def load_v3_keys(fleet_dir: Path) -> dict[str, Any]:
+    """Load public key metadata from ``bay.v3.keys.json`` if present."""
+    path = fleet_dir / KEYS_PUBLIC_FILE
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BayError(f"invalid {KEYS_PUBLIC_FILE}: {exc}", code=ErrorCode.CONFIG_ERROR) from exc
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def load_signing_private_key(fleet_dir: Path) -> str | None:
+    """Read the Ed25519 fleet signing private key from ``.bay-keys/signing.key`` if present."""
+    key_path = fleet_dir / KEYS_PRIVATE_DIR / SIGNING_KEY_FILE
+    if not key_path.is_file():
+        return None
+    val = key_path.read_text(encoding="utf-8").strip()
+    return val or None
+
+
+def init_v3_keys(
+    fleet_dir: Path | str,
+    boxes: Sequence[str] | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Generate Ed25519 fleet signing keys & per-box X25519 keypairs.
+
+    Private keys are stored in gitignored ``<fleet_dir>/.bay-keys/`` with mode
+    ``0600`` (directory mode ``0700``). Public keys are written to
+    ``<fleet_dir>/bay.v3.keys.json``.
+    """
+    root = Path(fleet_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    private_dir = root / KEYS_PRIVATE_DIR
+    private_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(private_dir, 0o700)
+    gitignore_updated = _ensure_gitignore_entry(root, f"{KEYS_PRIVATE_DIR}/")
+
+    box_list: list[str]
+    if boxes is not None:
+        box_list = sorted({str(b).strip() for b in boxes if str(b).strip()})
+    else:
+        fleet_file = root / "bay.fleet.toml"
+        if fleet_file.is_file():
+            doc = load_fleet_doc(root)
+            raw_boxes = doc.get("boxes")
+            box_list = sorted(raw_boxes.keys()) if isinstance(raw_boxes, Mapping) else []
+        else:
+            box_list = []
+
+    existing_pub = load_v3_keys(root)
+    now = _now_rfc3339()
+
+    signing_key_path = private_dir / SIGNING_KEY_FILE
+    if force or not signing_key_path.is_file() or not existing_pub.get("signing_public_key_b64"):
+        sign_pub, sign_priv = generate_signing_keypair()
+        _atomic_write_text(signing_key_path, sign_priv + "\n", mode=0o600)
+        key_id = f"fleet-{hashlib.sha256(sign_pub.encode('ascii')).hexdigest()[:12]}"
+        created_signing = True
+    else:
+        sign_pub = str(existing_pub["signing_public_key_b64"])
+        key_id = str(
+            existing_pub.get("signing_key_id")
+            or f"fleet-{hashlib.sha256(sign_pub.encode('ascii')).hexdigest()[:12]}"
+        )
+        created_signing = False
+
+    existing_box_pubs = existing_pub.get("boxes")
+    box_pub_map: dict[str, dict[str, Any]] = (
+        {str(k): dict(v) for k, v in existing_box_pubs.items() if isinstance(v, Mapping)}
+        if isinstance(existing_box_pubs, Mapping)
+        else {}
+    )
+    created_boxes: list[str] = []
+    for box_name in box_list:
+        box_priv_path = private_dir / f"box-{box_name}.key"
+        if force or not box_priv_path.is_file() or box_name not in box_pub_map:
+            bpub, bpriv = generate_box_keypair()
+            _atomic_write_text(box_priv_path, bpriv + "\n", mode=0o600)
+            box_pub_map[box_name] = {
+                "public_key_b64": bpub,
+                "key_id": f"box-{box_name}-{hashlib.sha256(bpub.encode('ascii')).hexdigest()[:10]}",
+                "created_at": now,
+            }
+            created_boxes.append(box_name)
+
+    public_doc: dict[str, Any] = {
+        "schema_version": 3,
+        "updated_at": now,
+        "signing_key_id": key_id,
+        "signing_public_key_b64": sign_pub,
+        "boxes": dict(sorted(box_pub_map.items())),
+    }
+    pub_path = root / KEYS_PUBLIC_FILE
+    _atomic_write_text(
+        pub_path,
+        json.dumps(public_doc, indent=2, sort_keys=True) + "\n",
+        mode=0o644,
+    )
+
+    return {
+        "ok": True,
+        "fleet_dir": str(root),
+        "public_keys_path": str(pub_path),
+        "private_keys_dir": str(private_dir),
+        "gitignore_updated": gitignore_updated,
+        "signing_key_id": key_id,
+        "signing_public_key_b64": sign_pub,
+        "signing_key_created": created_signing,
+        "boxes": sorted(box_pub_map.keys()),
+        "boxes_created": created_boxes,
+    }
+
+
+def rotate_box_secret(
+    fleet_dir: Path | str,
+    box_name: str,
+    *,
+    secret_name: str | None = None,
+    new_value: str | None = None,
+    current_value: str | None = None,
+    window_seconds: int = 3600,
+    secrets_to_reseal: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Rotate a box's X25519 keypair or a named secret with a dual-window grace period."""
+    if not box_name.strip():
+        raise BayError("box_name must be non-empty", code=ErrorCode.VALIDATION_ERROR)
+    root = Path(fleet_dir)
+    private_dir = root / KEYS_PRIVATE_DIR
+    private_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(private_dir, 0o700)
+    _ensure_gitignore_entry(root, f"{KEYS_PRIVATE_DIR}/")
+
+    pub_doc = load_v3_keys(root)
+    now = _now_rfc3339()
+
+    # Mode 1: Named application/daemon secret dual-window rotation
+    if secret_name:
+        rotated_val = new_value or py_secrets.token_urlsafe(32)
+        if current_value:
+            rotation = DualWindowRotation(active=current_value).rotate(
+                rotated_val, window_seconds=window_seconds
+            )
+        else:
+            rotation = DualWindowRotation(active=rotated_val)
+        rotation_meta: dict[str, Any] = {
+            "ok": True,
+            "mode": "dual_window_secret",
+            "box": box_name,
+            "secret_name": secret_name,
+            "rotated_at": now,
+            "expires_at": rotation.expires_at,
+            "has_previous": rotation.previous is not None,
+        }
+        box_entry = (pub_doc.get("boxes") or {}).get(box_name)
+        if isinstance(box_entry, Mapping) and box_entry.get("public_key_b64"):
+            payload_to_seal = {secret_name: rotation.active}
+            if rotation.previous:
+                payload_to_seal[f"{secret_name}_PREVIOUS"] = rotation.previous
+            if rotation.expires_at:
+                payload_to_seal[f"{secret_name}_PREVIOUS_EXPIRES_AT"] = rotation.expires_at
+            rotation_meta["sealed_envelope"] = encrypt_secrets_for_box(
+                payload_to_seal,
+                str(box_entry["public_key_b64"]),
+                box_name,
+            )
+        return rotation_meta
+
+    # Mode 2: Box X25519 keypair rotation (keeps previous key metadata during transition)
+    boxes_map = pub_doc.get("boxes")
+    if not isinstance(boxes_map, dict):
+        boxes_map = {}
+    prev_entry = boxes_map.get(box_name) if isinstance(boxes_map.get(box_name), Mapping) else None
+
+    new_pub, new_priv = generate_box_keypair()
+    new_key_id = f"box-{box_name}-{hashlib.sha256(new_pub.encode('ascii')).hexdigest()[:10]}"
+    priv_path = private_dir / f"box-{box_name}.key"
+    if priv_path.is_file():
+        prev_priv_path = private_dir / f"box-{box_name}.previous.key"
+        _atomic_write_text(prev_priv_path, priv_path.read_text(encoding="utf-8"), mode=0o600)
+    _atomic_write_text(priv_path, new_priv + "\n", mode=0o600)
+
+    new_box_entry: dict[str, Any] = {
+        "public_key_b64": new_pub,
+        "key_id": new_key_id,
+        "rotated_at": now,
+    }
+    if prev_entry and prev_entry.get("public_key_b64"):
+        new_box_entry["previous_public_key_b64"] = str(prev_entry["public_key_b64"])
+        new_box_entry["previous_key_id"] = str(prev_entry.get("key_id") or "")
+    boxes_map[box_name] = new_box_entry
+
+    pub_doc["schema_version"] = 3
+    pub_doc["updated_at"] = now
+    pub_doc["boxes"] = dict(sorted(boxes_map.items()))
+    pub_path = root / KEYS_PUBLIC_FILE
+    _atomic_write_text(pub_path, json.dumps(pub_doc, indent=2, sort_keys=True) + "\n", mode=0o644)
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "mode": "box_keypair",
+        "box": box_name,
+        "key_id": new_key_id,
+        "public_key_b64": new_pub,
+        "private_key_path": str(priv_path),
+        "rotated_at": now,
+    }
+    if secrets_to_reseal:
+        result["resealed_envelope"] = encrypt_secrets_for_box(
+            secrets_to_reseal, new_pub, box_name
+        )
+    return result
+
+
+# ── Project & fleet compilation ─────────────────────────────────────────────
+
+
+def _load_local_secrets(fleet_dir: Path, env: str) -> dict[str, dict[str, str]]:
+    """Optionally load local unversioned secrets from ``.bay-secrets.<env>.json``."""
+    candidate = fleet_dir / f".bay-secrets.{env}.json"
+    if not candidate.is_file():
+        return {}
+    try:
+        raw = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for svc, vals in raw.items():
+        if isinstance(vals, Mapping):
+            out[str(svc)] = {str(k): str(v) for k, v in vals.items()}
+    return out
+
+
+def _normalize_health(raw_health: Any, port: int) -> tuple[str, dict[str, Any] | None]:
+    if isinstance(raw_health, Mapping):
+        return "", healthcheck_to_sdk(raw_health)
+    if isinstance(raw_health, str):
+        path = raw_health.strip()
+        if not path or path.lower() == "none":
+            return "", None
+        return path, healthcheck_to_sdk(
+            {
+                "test": [
+                    "CMD-SHELL",
+                    f"curl -fsS http://127.0.0.1:{port}{path} >/dev/null || exit 1",
+                ],
+                "interval": "30s",
+                "timeout": "5s",
+                "retries": 3,
+            }
+        )
+    return "", None
+
+
+def _discover_project_tomls(fleet_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
+    projects_root = fleet_dir / "projects"
+    if not projects_root.is_dir():
+        return []
+    found: list[tuple[Path, dict[str, Any]]] = []
+    for child in sorted(projects_root.iterdir()):
+        toml_file = child / "bay.toml"
+        if child.is_dir() and toml_file.is_file():
+            try:
+                parsed = tomllib.loads(toml_file.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                raise BayError(
+                    f"failed to parse {toml_file}: {exc}", code=ErrorCode.CONFIG_ERROR
+                ) from exc
+            if isinstance(parsed, dict):
+                found.append((toml_file, parsed))
+    return found
+
+
+def _parse_policy(fleet_doc: Mapping[str, Any]) -> PolicySpec:
+    raw = fleet_doc.get("policy")
+    if isinstance(raw, Mapping):
+        return PolicySpec.from_dict(raw)
+    return PolicySpec()
+
+
+def _project_dict_from_bay_toml(
+    doc: Mapping[str, Any],
+    *,
+    env: str,
+    default_box: str,
+    env_boxes: Sequence[str],
+    default_domain: str,
+) -> list[dict[str, Any]]:
+    """Convert one parsed ``bay.toml`` into project dicts for ``compile_box_manifest``."""
+    deploy_map = doc.get("deploy")
+    if not isinstance(deploy_map, Mapping) or env not in deploy_map:
+        return []
+    deploy_env = deploy_map[env]
+    if not isinstance(deploy_env, Mapping):
+        return []
+
+    name = str(doc["name"])
+    raw_boxes = deploy_env.get("boxes") or doc.get("boxes")
+    target_boxes: list[str]
+    if isinstance(raw_boxes, list | tuple) and raw_boxes:
+        target_boxes = [str(b) for b in raw_boxes]
+    elif deploy_env.get("box"):
+        target_boxes = [str(deploy_env["box"])]
+    elif default_box and default_box in env_boxes:
+        target_boxes = [default_box]
+    elif env_boxes:
+        target_boxes = [env_boxes[0]]
+    else:
+        target_boxes = [default_box] if default_box else []
+
+    image = str(deploy_env.get("image") or doc.get("image") or f"{name}:latest")
+    port = int(deploy_env.get("port") or doc.get("port") or 8080)
+    replicas = int(deploy_env.get("replicas") or doc.get("replicas") or 1)
+    domain = str(deploy_env.get("domain") or "").strip()
+    raw_dep_access = deploy_env.get("access")
+    access_raw = raw_dep_access if isinstance(raw_dep_access, Mapping) else doc.get("access")
+    access_mode = "public"
+    if isinstance(access_raw, Mapping):
+        mode = str(access_raw.get("mode") or "public")
+        access_mode = mode if mode in ("public", "vpn", "tailnet") else "public"
+    if not domain and access_mode != "internal" and default_domain:
+        domain = f"{name}.{default_domain}"
+
+    health_path, healthcheck = _normalize_health(
+        deploy_env.get("health") if "health" in deploy_env else doc.get("health"),
+        port,
+    )
+
+    merged_inline_env: dict[str, str] = {}
+    if isinstance(doc.get("env"), Mapping):
+        merged_inline_env.update({str(k): str(v) for k, v in doc["env"].items()})
+    if isinstance(deploy_env.get("env"), Mapping):
+        merged_inline_env.update({str(k): str(v) for k, v in deploy_env["env"].items()})
+
+    volumes: list[str] = []
+    for mount in doc.get("mounts") or ():
+        if isinstance(mount, Mapping) and mount.get("volume") and mount.get("path"):
+            volumes.append(f"{mount['volume']}:{mount['path']}")
+
+    jobs_out: list[dict[str, Any]] = []
+    for raw_job in doc.get("jobs") or ():
+        if isinstance(raw_job, Mapping):
+            cmd = raw_job.get("command")
+            cmd_str = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd or "")
+            jobs_out.append(
+                {
+                    "name": f"{name}-{raw_job['name']}",
+                    "schedule": str(raw_job["schedule"]),
+                    "command": cmd_str,
+                    "container": name,
+                    "timeout_seconds": int(raw_job.get("timeout", 3600)),
+                }
+            )
+
+    build_target: dict[str, Any] | None = None
+    raw_build = doc.get("build")
+    if isinstance(raw_build, Mapping):
+        build_target = {
+            "repo": str(raw_build.get("repo") or name),
+            "branch": str(deploy_env.get("branch") or "main"),
+            "strategy": str(raw_build.get("strategy") or "dockerfile"),
+            "dockerfile": str(raw_build.get("dockerfile") or "Dockerfile"),
+            "context": str(raw_build.get("context") or "."),
+            "track": str(deploy_env.get("track") or "branch"),
+            "zero_downtime": bool(
+                deploy_env.get("zero_downtime", doc.get("zero_downtime", True))
+            ),
+        }
+
+    main_project: dict[str, Any] = {
+        "name": name,
+        "image": image,
+        "type": "service",
+        "boxes": target_boxes,
+        "replicas": replicas,
+        "port": port,
+        "domain": domain if access_mode != "internal" else "",
+        "access": access_mode,
+        "health_path": health_path,
+        "healthcheck": healthcheck,
+        "env": merged_inline_env,
+        "env_path": f"{name}.env",
+        "volumes": volumes,
+        "command": deploy_env.get("command") or doc.get("command"),
+        "release": deploy_env.get("release") or doc.get("release"),
+        "mem_limit": deploy_env.get("memory") or doc.get("memory"),
+        "shm_size": deploy_env.get("shm_size") or doc.get("shm_size"),
+        "cpus": deploy_env.get("cpus") or doc.get("cpus"),
+        "zero_downtime": bool(deploy_env.get("zero_downtime", doc.get("zero_downtime", False))),
+        "build": isinstance(raw_build, Mapping),
+        "jobs": jobs_out,
+    }
+    if build_target is not None:
+        main_project["build_target"] = build_target
+
+    out = [main_project]
+
+    # Compile sibling [services.<svc>]
+    raw_services = doc.get("services")
+    if isinstance(raw_services, Mapping):
+        raw_deploy_services = deploy_env.get("services")
+        deploy_services: Mapping[str, Any] = (
+            raw_deploy_services if isinstance(raw_deploy_services, Mapping) else {}
+        )
+        for svc_key, raw_svc in sorted(raw_services.items()):
+            if not isinstance(raw_svc, Mapping):
+                continue
+            svc_full_name = f"{name}-{svc_key}"
+            svc_image = str(raw_svc.get("image") or image)
+            svc_port = int(raw_svc.get("port") or port)
+            raw_svc_override = deploy_services.get(svc_key)
+            svc_override: Mapping[str, Any] = (
+                raw_svc_override if isinstance(raw_svc_override, Mapping) else {}
+            )
+            svc_domain = str(svc_override.get("domain") or raw_svc.get("domain") or "")
+            svc_path = str(raw_svc.get("path") or "/")
+            if not svc_domain and raw_svc.get("path") and domain:
+                svc_domain = domain
+            svc_env = dict(merged_inline_env) if raw_svc.get("inherit") else {}
+            if isinstance(raw_svc.get("env"), Mapping):
+                svc_env.update({str(k): str(v) for k, v in raw_svc["env"].items()})
+            svc_hp, svc_hc = _normalize_health(raw_svc.get("health"), svc_port)
+            out.append(
+                {
+                    "name": svc_full_name,
+                    "image": svc_image,
+                    "type": "service",
+                    "boxes": target_boxes,
+                    "replicas": int(raw_svc.get("replicas") or 1),
+                    "port": svc_port,
+                    "domain": svc_domain,
+                    "path_prefix": svc_path,
+                    "access": access_mode,
+                    "health_path": svc_hp,
+                    "healthcheck": svc_hc,
+                    "env": svc_env,
+                    "env_path": f"{svc_full_name}.env",
+                    "command": raw_svc.get("command"),
+                    "mem_limit": raw_svc.get("memory"),
+                    "cpus": raw_svc.get("cpus"),
+                    "zero_downtime": bool(raw_svc.get("zero_downtime", False)),
+                }
+            )
+
+    return out
+
+
+def _resource_projects_from_fleet(
+    fleet_doc: Mapping[str, Any],
+    *,
+    env_boxes: Sequence[str],
+    default_box: str,
+) -> list[dict[str, Any]]:
+    """Convert ``bay.fleet.toml`` ``[resources.*]`` (incl. Postgres PITR WAL) to project specs."""
+    raw_resources = fleet_doc.get("resources")
+    if not isinstance(raw_resources, Mapping):
+        return []
+    out: list[dict[str, Any]] = []
+    for res_name, raw_res in sorted(raw_resources.items()):
+        if not isinstance(raw_res, Mapping):
+            continue
+        placed = raw_res.get("box", default_box)
+        if isinstance(placed, list | tuple):
+            target_boxes = [str(b) for b in placed if str(b) in env_boxes]
+        elif isinstance(placed, str) and placed in env_boxes:
+            target_boxes = [placed]
+        else:
+            target_boxes = []
+        if not target_boxes:
+            continue
+
+        kind = str(raw_res.get("kind") or "container")
+        backups: list[dict[str, Any]] = []
+        raw_backup = raw_res.get("backup")
+        if isinstance(raw_backup, Mapping):
+            pitr_enabled = bool(raw_backup.get("pitr_wal_enabled", False))
+            wal_bucket = str(raw_backup.get("wal_archive_bucket") or "")
+            restore_sched = str(raw_backup.get("restore_test_schedule") or "")
+            backups.append(
+                {
+                    "name": f"{res_name}-backup",
+                    "kind": str(raw_backup.get("method") or kind),
+                    "container": str(res_name),
+                    "databases": list(raw_backup.get("databases") or ()),
+                    "schedule": str(raw_backup.get("schedule") or "daily"),
+                    "pitr_wal_enabled": pitr_enabled,
+                    "wal_archive_bucket": wal_bucket,
+                    "restore_test_schedule": restore_sched,
+                }
+            )
+        # Also support top-level `[resources.<pg>.pitr]` shorthand
+        raw_pitr = raw_res.get("pitr")
+        if isinstance(raw_pitr, Mapping) and raw_pitr.get("enabled", True):
+            if backups:
+                backups[0]["pitr_wal_enabled"] = True
+                backups[0]["wal_archive_bucket"] = str(
+                    raw_pitr.get("wal_archive_bucket") or raw_pitr.get("bucket") or ""
+                )
+                backups[0]["restore_test_schedule"] = str(
+                    raw_pitr.get("restore_test_schedule") or ""
+                )
+            else:
+                backups.append(
+                    {
+                        "name": f"{res_name}-pitr",
+                        "kind": "pg_dump" if kind == "postgres" else kind,
+                        "container": str(res_name),
+                        "schedule": "daily",
+                        "pitr_wal_enabled": True,
+                        "wal_archive_bucket": str(
+                            raw_pitr.get("wal_archive_bucket") or raw_pitr.get("bucket") or ""
+                        ),
+                        "restore_test_schedule": str(
+                            raw_pitr.get("restore_test_schedule") or ""
+                        ),
+                    }
+                )
+
+        res_env = {str(k): str(v) for k, v in (raw_res.get("env") or {}).items()}
+        if kind == "postgres" and any(b.get("pitr_wal_enabled") for b in backups):
+            res_env.setdefault("BAY_PITR_WAL_ENABLED", "1")
+            if backups[0].get("wal_archive_bucket"):
+                res_env.setdefault("BAY_WAL_ARCHIVE_BUCKET", str(backups[0]["wal_archive_bucket"]))
+
+        out.append(
+            {
+                "name": str(res_name),
+                "image": str(raw_res["image"]),
+                "type": "accessory",
+                "boxes": target_boxes,
+                "port": int(raw_res.get("port") or (5432 if kind == "postgres" else 6379)),
+                "command": raw_res.get("command"),
+                "mem_limit": raw_res.get("memory"),
+                "shm_size": raw_res.get("shm_size"),
+                "cpus": raw_res.get("cpus"),
+                "network_mode": raw_res.get("network_mode"),
+                "volumes": list(raw_res.get("volumes") or ()),
+                "env": res_env,
+                "env_path": f"{res_name}.env",
+                "healthcheck": (
+                    healthcheck_to_sdk(raw_res["health"])
+                    if isinstance(raw_res.get("health"), Mapping)
+                    else None
+                ),
+                "backups": backups,
+            }
+        )
+    return out
+
+
+def target_boxes_for_env(
+    fleet_doc: Mapping[str, Any],
+    env: str,
+    *,
+    box_filter: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return ``{box_name: box_cfg}`` for boxes belonging to ``env``."""
+    raw_boxes = fleet_doc.get("boxes")
+    if not isinstance(raw_boxes, Mapping):
+        return {}
+    selected: dict[str, dict[str, Any]] = {}
+    for bname, bcfg in sorted(raw_boxes.items()):
+        if not isinstance(bcfg, Mapping):
+            continue
+        if str(bcfg.get("env") or "") != env:
+            continue
+        if box_filter and bname != box_filter:
+            continue
+        selected[str(bname)] = dict(bcfg)
+    if box_filter and not selected:
+        raise BayError(
+            f"box {box_filter!r} not found in environment {env!r}",
+            code=ErrorCode.NOT_FOUND,
+        )
+    return selected
+
+
+def compile_fleet_manifests(
+    fleet_dir: Path | str,
+    env: str,
+    *,
+    box: str | None = None,
+    project: str | None = None,
+    secrets: Mapping[str, Mapping[str, str]] | None = None,
+    extra_projects: Sequence[Mapping[str, Any]] = (),
+    signing_private_key_b64: str | None = None,
+    signer_key_id: str | None = None,
+    box_public_keys: Mapping[str, str] | None = None,
+    policy: PolicySpec | None = None,
+) -> dict[str, HostManifest]:
+    """Compile ``bay.fleet.toml`` + ``projects/*/bay.toml`` into signed ``HostManifest`` per box."""
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    fleet_name = str(fleet_doc.get("name") or root.name)
+    default_box = str(fleet_doc.get("default_box") or "")
+    default_domain = str(fleet_doc.get("default_domain") or "")
+
+    all_env_boxes = target_boxes_for_env(fleet_doc, env)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    if not selected_boxes:
+        raise BayError(
+            f"no boxes configured for environment {env!r} in {root / 'bay.fleet.toml'}",
+            code=ErrorCode.NOT_FOUND,
+        )
+
+    env_box_names = list(all_env_boxes.keys())
+    compiled_projects: list[dict[str, Any]] = []
+
+    # Shared fleet resources (Postgres/Redis/containers)
+    if not project:
+        compiled_projects.extend(
+            _resource_projects_from_fleet(
+                fleet_doc, env_boxes=env_box_names, default_box=default_box
+            )
+        )
+
+    # Discovered projects/<name>/bay.toml
+    for _toml_path, proj_doc in _discover_project_tomls(root):
+        pname = str(proj_doc.get("name") or "")
+        if project and pname != project:
+            continue
+        compiled_projects.extend(
+            _project_dict_from_bay_toml(
+                proj_doc,
+                env=env,
+                default_box=default_box,
+                env_boxes=env_box_names,
+                default_domain=default_domain,
+            )
+        )
+
+    for extra in extra_projects:
+        if project and str(extra.get("name") or "") != project:
+            continue
+        compiled_projects.append(dict(extra))
+
+    # Resolve keys and secrets
+    pub_keys_doc = load_v3_keys(root)
+    eff_signing_key = (
+        signing_private_key_b64
+        if signing_private_key_b64 is not None
+        else load_signing_private_key(root)
+    )
+    eff_key_id = (
+        signer_key_id
+        if signer_key_id is not None
+        else str(pub_keys_doc.get("signing_key_id") or "")
+    )
+    eff_box_pubs: dict[str, str] = {}
+    raw_box_pubs = pub_keys_doc.get("boxes")
+    if isinstance(raw_box_pubs, Mapping):
+        for bname, entry in raw_box_pubs.items():
+            if isinstance(entry, Mapping) and entry.get("public_key_b64"):
+                eff_box_pubs[str(bname)] = str(entry["public_key_b64"])
+    if box_public_keys:
+        eff_box_pubs.update({str(k): str(v) for k, v in box_public_keys.items()})
+
+    merged_secrets = _load_local_secrets(root, env)
+    if secrets:
+        for svc, kv in secrets.items():
+            merged_secrets.setdefault(str(svc), {}).update(
+                {str(k): str(v) for k, v in kv.items()}
+            )
+
+    fleet_commit = _git_short_commit(root)
+    eff_policy = policy or _parse_policy(fleet_doc)
+
+    manifests: dict[str, HostManifest] = {}
+    for bname in selected_boxes:
+        manifests[bname] = compile_box_manifest(
+            fleet_name=fleet_name,
+            box_name=bname,
+            env=env,
+            projects=compiled_projects,
+            boxes=all_env_boxes,
+            secrets=merged_secrets,
+            fleet_commit=fleet_commit,
+            box_public_key_b64=eff_box_pubs.get(bname),
+            signing_private_key_b64=eff_signing_key,
+            signer_key_id=eff_key_id,
+            policy=eff_policy,
+        )
+    return manifests
+
+
+# ── Client resolution ───────────────────────────────────────────────────────
+
+
+def default_box_client(
+    box_name: str,
+    box_cfg: Mapping[str, Any],
+) -> BaydClient | SshBridgeClient | AutoFallbackClient:
+    """Build a direct ``BaydClient`` (with optional multiplexed SSH fallback) from box config."""
+    transport = str(box_cfg.get("transport") or "auto").lower()
+    bearer = (
+        str(box_cfg["bearer_token"])
+        if box_cfg.get("bearer_token")
+        else os.environ.get("BAYD_TOKEN")
+    )
+    tailnet_device = (
+        str(box_cfg["tailnet_device"])
+        if box_cfg.get("tailnet_device")
+        else os.environ.get("BAY_TAILNET_DEVICE")
+    )
+    ssh_host = str(box_cfg.get("ssh_host") or box_cfg.get("tailnet_ip") or box_name)
+    ssh_user = str(box_cfg.get("ssh_user") or "root")
+    ssh_port = int(box_cfg.get("ssh_port") or 22)
+
+    ssh_client = SshBridgeClient(
+        host=ssh_host,
+        box_name=box_name,
+        user=ssh_user,
+        port=ssh_port,
+    )
+    if transport == "ssh":
+        return ssh_client
+
+    bayd_url = str(box_cfg.get("bayd_url") or "").strip()
+    if not bayd_url:
+        host = str(box_cfg.get("tailnet_ip") or box_cfg.get("host") or box_name)
+        port = int(box_cfg.get("bayd_port") or DEFAULT_BAYD_PORT)
+        scheme = str(box_cfg.get("bayd_scheme") or "http")
+        bayd_url = f"{scheme}://{host}:{port}"
+
+    bayd_client = BaydClient(
+        bayd_url,
+        box_name=box_name,
+        bearer_token=bearer,
+        tailnet_device=tailnet_device,
+    )
+    if transport == "bayd":
+        return bayd_client
+    return AutoFallbackClient(bayd_client, ssh_client)
+
+
+def _resolve_client(
+    box_name: str,
+    box_cfg: Mapping[str, Any],
+    *,
+    box_clients: Mapping[str, Any] | None = None,
+    client_factory: ClientFactory | None = None,
+) -> Any:
+    if box_clients and box_name in box_clients:
+        return box_clients[box_name]
+    if client_factory is not None:
+        return client_factory(box_name, box_cfg)
+    return default_box_client(box_name, box_cfg)
+
+
+# ── Policy evaluation & cryptographic human approval ────────────────────────
+
+
+def _compute_approval_digest(
+    env: str,
+    box_plans: Mapping[str, Mapping[str, Any]],
+    box_manifests: Mapping[str, HostManifest] | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 digest binding planned actions & desired state.
+
+    Excludes ephemeral compilation metadata (``manifest_id``, ``compiled_at``,
+    per-encryption nonces) while cryptographically binding every planned action,
+    container ``config_hash``/``image``, env file ``sha256``, and Traefik route
+    so approvals remain valid for the exact same plan and fail closed on any drift.
+    """
+    canonical: dict[str, Any] = {"env": env, "boxes": {}}
+    for bname in sorted(box_plans):
+        bp = box_plans[bname]
+        entry: dict[str, Any] = {
+            "summary": bp.get("summary", {}),
+            "actions": bp.get("actions", []),
+        }
+        if box_manifests and bname in box_manifests:
+            mf = box_manifests[bname]
+            entry["containers"] = [
+                {
+                    "name": c.name,
+                    "image": c.image,
+                    "type": c.type,
+                    "config_hash": c.config_hash,
+                }
+                for c in sorted(mf.containers, key=lambda x: x.name)
+            ]
+            entry["env_digests"] = [
+                {"service": e.service, "path": e.path, "sha256": e.sha256}
+                for e in sorted(mf.env_files, key=lambda x: (x.service, x.path))
+            ]
+            entry["routes"] = [
+                {
+                    "domain": r.domain,
+                    "path_prefix": r.path_prefix,
+                    "service_name": r.service_name,
+                    "backends": [b.url for b in r.backends],
+                }
+                for r in sorted(mf.traefik_routes, key=lambda x: (x.domain, x.path_prefix))
+            ]
+        canonical["boxes"][bname] = entry
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
+def evaluate_plan_policy(
+    box_plans: Mapping[str, Mapping[str, Any]],
+    policy: PolicySpec,
+    *,
+    env: str,
+    box_manifests: Mapping[str, HostManifest] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a multi-box plan against ``PolicySpec`` guardrails."""
+    blast_radius = 0
+    remove_count = 0
+    recreate_count = 0
+    canary_count = 0
+    create_or_start_count = 0
+    accessory_mutations: list[str] = []
+    reasons: list[str] = []
+
+    accessory_names: set[str] = set()
+    if box_manifests:
+        for mf in box_manifests.values():
+            for spec in mf.containers:
+                if spec.type == "accessory":
+                    accessory_names.add(spec.name)
+
+    for bname, bp in sorted(box_plans.items()):
+        if not bp.get("ok", False):
+            reasons.append(f"box {bname!r} plan failed")
+            continue
+        raw_actions = bp.get("actions") or ()
+        for act in raw_actions:
+            if isinstance(act, Mapping):
+                kind = str(act.get("kind") or "")
+                target = str(act.get("name") or "")
+            else:
+                kind = str(act)
+                target = ""
+            if kind == "NoOp":
+                continue
+            blast_radius += 1
+            if kind == "Remove":
+                remove_count += 1
+            elif kind == "Recreate":
+                recreate_count += 1
+                if target in accessory_names:
+                    accessory_mutations.append(f"{bname}:{target}")
+            elif kind == "CanarySwap":
+                canary_count += 1
+            else:
+                create_or_start_count += 1
+
+    if remove_count >= 3 or (
+        blast_radius > max(policy.max_auto_blast_radius * 2, 1) and remove_count > 0
+    ):
+        risk = "critical"
+    elif (
+        remove_count > 0
+        or accessory_mutations
+        or blast_radius > policy.max_auto_blast_radius
+    ):
+        risk = "high"
+    elif recreate_count > 0:
+        risk = "medium"
+    else:
+        risk = "low"
+
+    if remove_count > 0:
+        reasons.append(f"{remove_count} destructive container removal(s)")
+    if accessory_mutations:
+        reasons.append(f"stateful accessory recreate(s): {', '.join(accessory_mutations)}")
+    if blast_radius > policy.max_auto_blast_radius:
+        reasons.append(
+            f"blast radius {blast_radius} exceeds max_auto_blast_radius "
+            f"({policy.max_auto_blast_radius})"
+        )
+    if recreate_count > 0 and risk == "medium":
+        reasons.append(f"{recreate_count} non-zero-downtime container recreate(s)")
+
+    if blast_radius == 0:
+        auto_approvable = True
+        requires_human_approval = False
+    else:
+        auto_approvable = (
+            risk in policy.auto_allowed_risks
+            and risk not in policy.require_human_approval
+            and blast_radius <= policy.max_auto_blast_radius
+        )
+        requires_human_approval = not auto_approvable
+        if requires_human_approval and not reasons:
+            reasons.append(f"risk level {risk!r} requires human approval under policy")
+
+    approval_digest = _compute_approval_digest(env, box_plans, box_manifests)
+    return {
+        "risk": risk,
+        "blast_radius": blast_radius,
+        "max_auto_blast_radius": policy.max_auto_blast_radius,
+        "auto_approvable": auto_approvable,
+        "requires_human_approval": requires_human_approval,
+        "reasons": reasons,
+        "approval_digest": approval_digest,
+        "counts": {
+            "remove": remove_count,
+            "recreate": recreate_count,
+            "canary_swap": canary_count,
+            "create_or_start": create_or_start_count,
+        },
+        "policy": policy.to_dict(),
+    }
+
+
+def _canonical_approval_bytes(record: Mapping[str, Any]) -> bytes:
+    payload = {
+        "approval_digest": str(record.get("approval_digest") or ""),
+        "env": str(record.get("env") or ""),
+        "approver": str(record.get("approver") or ""),
+        "approved_at": str(record.get("approved_at") or ""),
+        "signer_key_id": str(record.get("signer_key_id") or ""),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def create_approval_record(
+    plan_result: Mapping[str, Any],
+    *,
+    private_key_b64: str | None = None,
+    approver: str = "operator",
+    signer_key_id: str = "",
+) -> dict[str, Any]:
+    """Create a (optionally Ed25519-signed) human approval record bound to ``plan_result``."""
+    pol = plan_result.get("policy_evaluation")
+    digest = (
+        str(pol["approval_digest"])
+        if isinstance(pol, Mapping) and pol.get("approval_digest")
+        else str(plan_result.get("approval_digest") or "")
+    )
+    if not digest:
+        raise BayError("plan result missing approval_digest", code=ErrorCode.VALIDATION_ERROR)
+
+    record: dict[str, Any] = {
+        "approval_digest": digest,
+        "env": str(plan_result.get("env") or ""),
+        "approver": approver,
+        "approved_at": _now_rfc3339(),
+        "signer_key_id": signer_key_id,
+        "signature": None,
+    }
+    if private_key_b64:
+        raw_priv = base64.b64decode(private_key_b64.encode("ascii"), validate=True)
+        priv = Ed25519PrivateKey.from_private_bytes(raw_priv)
+        sig = priv.sign(_canonical_approval_bytes(record))
+        record["signature"] = base64.b64encode(sig).decode("ascii")
+    return record
+
+
+def verify_approval(
+    expected_digest: str,
+    *,
+    approval_token: str | None = None,
+    approval_record: Mapping[str, Any] | None = None,
+    signing_public_key_b64: str | None = None,
+) -> tuple[bool, str]:
+    """Verify a human approval token or signed approval record fail-closed."""
+    rec: Mapping[str, Any] | None = approval_record
+
+    if rec is None and approval_token:
+        token = approval_token.strip()
+        if not token:
+            return False, "empty approval token"
+        # Allow JSON-encoded or base64url-encoded approval record tokens
+        if token.startswith("{"):
+            try:
+                parsed = json.loads(token)
+                if isinstance(parsed, Mapping):
+                    rec = parsed
+            except ValueError:
+                return False, "malformed JSON approval token"
+        elif token.startswith("sha256:"):
+            if signing_public_key_b64:
+                return (
+                    False,
+                    "cryptographically signed approval record required when "
+                    "fleet signing key is configured",
+                )
+            if hmac.compare_digest(token, expected_digest):
+                return True, "digest approval token verified"
+            return False, "approval token digest does not match current plan"
+        else:
+            try:
+                decoded = base64.urlsafe_b64decode(token.encode("ascii"))
+                parsed = json.loads(decoded.decode("utf-8"))
+                if isinstance(parsed, Mapping):
+                    rec = parsed
+            except (ValueError, binascii.Error, UnicodeDecodeError):
+                return False, "unrecognized approval token format"
+
+    if rec is None:
+        return False, "no human approval provided"
+
+    provided_digest = str(rec.get("approval_digest") or "")
+    if not provided_digest or not hmac.compare_digest(provided_digest, expected_digest):
+        return False, "approval record digest does not match current plan"
+
+    if signing_public_key_b64:
+        sig_b64 = str(rec.get("signature") or "")
+        if not sig_b64:
+            return False, "approval record missing Ed25519 signature"
+        try:
+            raw_pub = base64.b64decode(signing_public_key_b64.encode("ascii"), validate=True)
+            raw_sig = base64.b64decode(sig_b64.encode("ascii"), validate=True)
+            pub = Ed25519PublicKey.from_public_bytes(raw_pub)
+            pub.verify(raw_sig, _canonical_approval_bytes(rec))
+            approver_name = rec.get("approver", "unknown")
+            return True, f"cryptographic approval verified (approver={approver_name})"
+        except (InvalidSignature, ValueError, binascii.Error, UnicodeEncodeError):
+            return False, "approval record Ed25519 signature verification failed"
+
+    return True, f"approval record verified (approver={rec.get('approver', 'unknown')})"
+
+
+# ── Direct-to-box operations ────────────────────────────────────────────────
+
+
+def direct_plan(
+    fleet_dir: Path | str,
+    env: str,
+    *,
+    box: str | None = None,
+    project: str | None = None,
+    remove_orphans: bool = False,
+    secrets: Mapping[str, Mapping[str, str]] | None = None,
+    extra_projects: Sequence[Mapping[str, Any]] = (),
+    signing_private_key_b64: str | None = None,
+    box_public_keys: Mapping[str, str] | None = None,
+    policy: PolicySpec | None = None,
+    box_clients: Mapping[str, Any] | None = None,
+    client_factory: ClientFactory | None = None,
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Fan out ``/v1/plan`` concurrently across all boxes in ``env`` and evaluate ``PolicySpec``."""
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    manifests = compile_fleet_manifests(
+        root,
+        env,
+        box=box,
+        project=project,
+        secrets=secrets,
+        extra_projects=extra_projects,
+        signing_private_key_b64=signing_private_key_b64,
+        box_public_keys=box_public_keys,
+        policy=policy,
+    )
+    eff_policy = policy or _parse_policy(fleet_doc)
+
+    box_results: dict[str, dict[str, Any]] = {}
+
+    def _plan_one(bname: str) -> tuple[str, dict[str, Any]]:
+        client = _resolve_client(
+            bname,
+            selected_boxes[bname],
+            box_clients=box_clients,
+            client_factory=client_factory,
+        )
+        try:
+            res = client.plan(manifests[bname], remove_orphans=remove_orphans)
+            return bname, dict(res)
+        except Exception as exc:  # noqa: BLE001
+            return bname, {
+                "ok": False,
+                "box": bname,
+                "error": str(exc),
+                "actions": [],
+                "summary": {},
+            }
+
+    workers = max(1, min(max_workers, len(manifests)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_plan_one, bname) for bname in manifests]
+        for fut in as_completed(futures):
+            bname, res = fut.result()
+            box_results[bname] = res
+
+    ordered_boxes = {k: box_results[k] for k in sorted(box_results)}
+    all_ok = all(bool(r.get("ok", False)) for r in ordered_boxes.values())
+    policy_eval = evaluate_plan_policy(
+        ordered_boxes, eff_policy, env=env, box_manifests=manifests
+    )
+
+    total_summary: dict[str, int] = {}
+    for res in ordered_boxes.values():
+        summ = res.get("summary")
+        if isinstance(summ, Mapping):
+            for k, v in summ.items():
+                if isinstance(v, int):
+                    total_summary[str(k)] = total_summary.get(str(k), 0) + v
+
+    base_argv = ["bay", "v3", "up", env, "--fleet", str(root)]
+    if box:
+        base_argv.extend(["--box", box])
+    if project:
+        base_argv.extend(["--project", project])
+    if remove_orphans:
+        base_argv.append("--remove-orphans")
+
+    next_actions: list[dict[str, Any]] = []
+    if not all_ok:
+        next_actions.append(
+            {
+                "id": "inspect_status",
+                "description": "Inspect live box health and reachability before retrying plan.",
+                "argv": ["bay", "v3", "status", env, "--fleet", str(root)],
+            }
+        )
+    elif policy_eval["blast_radius"] == 0:
+        next_actions.append(
+            {
+                "id": "status",
+                "description": "No changes needed; inspect live fleet status.",
+                "argv": ["bay", "v3", "status", env, "--fleet", str(root)],
+            }
+        )
+    elif policy_eval["requires_human_approval"]:
+        next_actions.append(
+            {
+                "id": "approve_and_apply",
+                "description": (
+                    "Human approval required by PolicySpec. Review plan and supply an "
+                    "approval token or signed approval record to apply."
+                ),
+                "argv": [*base_argv, "--approval-token", str(policy_eval["approval_digest"])],
+            }
+        )
+    else:
+        next_actions.append(
+            {
+                "id": "apply",
+                "description": "Plan is auto-approvable under PolicySpec; apply directly to boxes.",
+                "argv": base_argv,
+            }
+        )
+
+    return {
+        "ok": all_ok,
+        "fleet_name": str(fleet_doc.get("name") or root.name),
+        "fleet_dir": str(root),
+        "env": env,
+        "boxes": ordered_boxes,
+        "summary": total_summary,
+        "policy_evaluation": policy_eval,
+        "next_actions": next_actions,
+    }
+
+
+def direct_up(
+    fleet_dir: Path | str,
+    env: str,
+    *,
+    box: str | None = None,
+    project: str | None = None,
+    remove_orphans: bool = False,
+    secrets: Mapping[str, Mapping[str, str]] | None = None,
+    extra_projects: Sequence[Mapping[str, Any]] = (),
+    signing_private_key_b64: str | None = None,
+    box_public_keys: Mapping[str, str] | None = None,
+    policy: PolicySpec | None = None,
+    approval_token: str | None = None,
+    approval_record: Mapping[str, Any] | None = None,
+    stream_cb: StreamCallback | None = None,
+    box_clients: Mapping[str, Any] | None = None,
+    client_factory: ClientFactory | None = None,
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Verify policy approval, sign & seal manifests, and push directly to ``bayd`` in parallel."""
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    manifests = compile_fleet_manifests(
+        root,
+        env,
+        box=box,
+        project=project,
+        secrets=secrets,
+        extra_projects=extra_projects,
+        signing_private_key_b64=signing_private_key_b64,
+        box_public_keys=box_public_keys,
+        policy=policy,
+    )
+    eff_policy = policy or _parse_policy(fleet_doc)
+
+    # Step 1: Plan first to evaluate PolicySpec guardrails fail-closed
+    plan_res = direct_plan(
+        root,
+        env,
+        box=box,
+        project=project,
+        remove_orphans=remove_orphans,
+        secrets=secrets,
+        extra_projects=extra_projects,
+        signing_private_key_b64=signing_private_key_b64,
+        box_public_keys=box_public_keys,
+        policy=eff_policy,
+        box_clients=box_clients,
+        client_factory=client_factory,
+        max_workers=max_workers,
+    )
+    if not plan_res["ok"]:
+        return {
+            "ok": False,
+            "env": env,
+            "fleet_name": plan_res["fleet_name"],
+            "fleet_dir": str(root),
+            "error": "pre-apply plan failed on one or more boxes",
+            "plan": plan_res,
+            "boxes": {},
+            "forensics": [],
+            "next_actions": plan_res["next_actions"],
+        }
+
+    pol_eval = plan_res["policy_evaluation"]
+    pub_keys = load_v3_keys(root)
+    signing_pub = (
+        str(pub_keys["signing_public_key_b64"])
+        if pub_keys.get("signing_public_key_b64")
+        else None
+    )
+
+    approval_status = "auto_approved"
+    if pol_eval["requires_human_approval"]:
+        ok_approval, reason = verify_approval(
+            str(pol_eval["approval_digest"]),
+            approval_token=approval_token,
+            approval_record=approval_record,
+            signing_public_key_b64=signing_pub,
+        )
+        if not ok_approval:
+            return {
+                "ok": False,
+                "policy_refused": True,
+                "env": env,
+                "fleet_name": plan_res["fleet_name"],
+                "fleet_dir": str(root),
+                "error": f"policy guardrail refused apply: {reason}",
+                "policy_evaluation": pol_eval,
+                "boxes": {},
+                "forensics": [],
+                "next_actions": plan_res["next_actions"],
+            }
+        approval_status = reason
+
+    # Step 2: Push signed & per-box sealed manifests concurrently to bayd
+    stream_lock = threading.Lock()
+
+    def _apply_one(bname: str) -> tuple[str, dict[str, Any]]:
+        client = _resolve_client(
+            bname,
+            selected_boxes[bname],
+            box_clients=box_clients,
+            client_factory=client_factory,
+        )
+
+        def _box_stream(ev: dict[str, Any]) -> None:
+            if stream_cb is not None:
+                with stream_lock:
+                    stream_cb({"box": bname, **ev})
+
+        cb = _box_stream if stream_cb is not None else None
+        try:
+            res = client.apply(
+                manifests[bname],
+                remove_orphans=remove_orphans,
+                stream_cb=cb,
+            )
+            return bname, dict(res)
+        except Exception as exc:  # noqa: BLE001
+            return bname, {
+                "ok": False,
+                "box": bname,
+                "error": str(exc),
+                "forensics": [],
+            }
+
+    apply_results: dict[str, dict[str, Any]] = {}
+    workers = max(1, min(max_workers, len(manifests)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_apply_one, bname) for bname in manifests]
+        for fut in as_completed(futures):
+            bname, res = fut.result()
+            apply_results[bname] = res
+
+    ordered = {k: apply_results[k] for k in sorted(apply_results)}
+    all_ok = all(bool(r.get("ok", False)) for r in ordered.values())
+    changed = any(bool(r.get("changed", False)) for r in ordered.values())
+
+    # Collect receipts and immediately surface any ForensicBundles on failure
+    receipts: dict[str, dict[str, Any]] = {}
+    surfaced_forensics: list[dict[str, Any]] = []
+    for bname, res in ordered.items():
+        receipts[bname] = {
+            "ok": bool(res.get("ok", False)),
+            "changed": bool(res.get("changed", False)),
+            "manifest_id": res.get("manifest_id", manifests[bname].manifest_id),
+            "receipt_path": res.get("receipt_path"),
+            "duration_seconds": res.get("duration_seconds"),
+        }
+        for bundle in res.get("forensics") or ():
+            if isinstance(bundle, Mapping):
+                surfaced_forensics.append({"box": bname, **dict(bundle)})
+
+    next_actions: list[dict[str, Any]] = []
+    if not all_ok:
+        next_actions.append(
+            {
+                "id": "rollback",
+                "description": "Roll back failed boxes to their previous healthy manifest.",
+                "argv": ["bay", "v3", "rollback", env, "--fleet", str(root)],
+            }
+        )
+        if surfaced_forensics:
+            first = surfaced_forensics[0]
+            next_actions.append(
+                {
+                    "id": "inspect_forensics",
+                    "description": "Inspect the captured crash forensic bundle.",
+                    "argv": [
+                        "bay",
+                        "v3",
+                        "forensics",
+                        env,
+                        "--fleet",
+                        str(root),
+                        "--box",
+                        str(first["box"]),
+                        "--id",
+                        str(first.get("bundle_id", "")),
+                    ],
+                }
+            )
+    else:
+        next_actions.append(
+            {
+                "id": "status",
+                "description": "Verify live fleet health and metrics.",
+                "argv": ["bay", "v3", "status", env, "--fleet", str(root)],
+            }
+        )
+
+    return {
+        "ok": all_ok,
+        "changed": changed,
+        "fleet_name": str(fleet_doc.get("name") or root.name),
+        "fleet_dir": str(root),
+        "env": env,
+        "approval": approval_status,
+        "policy_evaluation": pol_eval,
+        "boxes": ordered,
+        "receipts": receipts,
+        "forensics": surfaced_forensics,
+        "next_actions": next_actions,
+    }
+
+
+def direct_status(
+    fleet_dir: Path | str,
+    env: str,
+    *,
+    box: str | None = None,
+    box_clients: Mapping[str, Any] | None = None,
+    client_factory: ClientFactory | None = None,
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Fan out ``/v1/status`` and ``/metrics`` concurrently across all boxes in ``env``."""
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    if not selected_boxes:
+        raise BayError(f"no boxes configured for env {env!r}", code=ErrorCode.NOT_FOUND)
+
+    def _status_one(bname: str) -> tuple[str, dict[str, Any]]:
+        client = _resolve_client(
+            bname,
+            selected_boxes[bname],
+            box_clients=box_clients,
+            client_factory=client_factory,
+        )
+        try:
+            st = dict(client.status(env=env))
+        except Exception as exc:  # noqa: BLE001
+            return bname, {
+                "ok": False,
+                "box": bname,
+                "error": str(exc),
+                "containers": {},
+                "metrics": {},
+            }
+        metrics_map: dict[str, float] = {}
+        metrics_fn = getattr(client, "metrics", None)
+        if callable(metrics_fn):
+            try:
+                raw_metrics = metrics_fn()
+                if isinstance(raw_metrics, str):
+                    metrics_map = parse_prometheus_metrics(raw_metrics)
+            except Exception:  # noqa: BLE001 - metrics fetch is best-effort
+                metrics_map = {}
+        st["metrics"] = metrics_map
+        return bname, st
+
+    results: dict[str, dict[str, Any]] = {}
+    workers = max(1, min(max_workers, len(selected_boxes)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_status_one, bname) for bname in selected_boxes]
+        for fut in as_completed(futures):
+            bname, res = fut.result()
+            results[bname] = res
+
+    ordered = {k: results[k] for k in sorted(results)}
+    total_containers = 0
+    running_containers = 0
+    unhealthy_containers = 0
+    drifted_containers = 0
+    for st in ordered.values():
+        containers = st.get("containers")
+        if isinstance(containers, Mapping):
+            for cdata in containers.values():
+                if not isinstance(cdata, Mapping):
+                    continue
+                total_containers += 1
+                if cdata.get("status") == "running":
+                    running_containers += 1
+                if cdata.get("health") == "unhealthy":
+                    unhealthy_containers += 1
+                if cdata.get("image_drifted"):
+                    drifted_containers += 1
+
+    all_ok = all(bool(r.get("ok", False)) for r in ordered.values())
+    return {
+        "ok": all_ok,
+        "fleet_name": str(fleet_doc.get("name") or root.name),
+        "fleet_dir": str(root),
+        "env": env,
+        "boxes": ordered,
+        "summary": {
+            "boxes_total": len(ordered),
+            "boxes_healthy": sum(1 for r in ordered.values() if r.get("ok")),
+            "containers_total": total_containers,
+            "containers_running": running_containers,
+            "containers_unhealthy": unhealthy_containers,
+            "containers_drifted": drifted_containers,
+        },
+    }
+
+
+def direct_rollback(
+    fleet_dir: Path | str,
+    env: str,
+    *,
+    box: str | None = None,
+    box_clients: Mapping[str, Any] | None = None,
+    client_factory: ClientFactory | None = None,
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Fan out ``/v1/rollback`` across target boxes in ``env``."""
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    if not selected_boxes:
+        raise BayError(f"no boxes configured for env {env!r}", code=ErrorCode.NOT_FOUND)
+
+    def _rb_one(bname: str) -> tuple[str, dict[str, Any]]:
+        client = _resolve_client(
+            bname,
+            selected_boxes[bname],
+            box_clients=box_clients,
+            client_factory=client_factory,
+        )
+        try:
+            return bname, dict(client.rollback())
+        except Exception as exc:  # noqa: BLE001
+            return bname, {"ok": False, "box": bname, "error": str(exc)}
+
+    results: dict[str, dict[str, Any]] = {}
+    workers = max(1, min(max_workers, len(selected_boxes)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for fut in as_completed([pool.submit(_rb_one, b) for b in selected_boxes]):
+            bname, res = fut.result()
+            results[bname] = res
+
+    ordered = {k: results[k] for k in sorted(results)}
+    return {
+        "ok": all(bool(r.get("ok", False)) for r in ordered.values()),
+        "fleet_name": str(fleet_doc.get("name") or root.name),
+        "fleet_dir": str(root),
+        "env": env,
+        "boxes": ordered,
+    }
+
+
+def direct_forensics(
+    fleet_dir: Path | str,
+    env: str,
+    *,
+    box: str | None = None,
+    bundle_id: str | None = None,
+    box_clients: Mapping[str, Any] | None = None,
+    client_factory: ClientFactory | None = None,
+) -> dict[str, Any]:
+    """List or fetch crash ``ForensicBundle`` records from target boxes."""
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    if not selected_boxes:
+        raise BayError(f"no boxes configured for env {env!r}", code=ErrorCode.NOT_FOUND)
+
+    if bundle_id:
+        for bname, bcfg in selected_boxes.items():
+            client = _resolve_client(
+                bname, bcfg, box_clients=box_clients, client_factory=client_factory
+            )
+            try:
+                res = dict(client.get_forensic(bundle_id))
+                if res.get("ok"):
+                    return {"ok": True, "box": bname, "forensic": res.get("forensic")}
+            except BaydClientError as exc:
+                if exc.status_code == 404:
+                    continue
+                return {"ok": False, "box": bname, "error": str(exc)}
+        return {
+            "ok": False,
+            "error": f"forensic bundle {bundle_id!r} not found across {sorted(selected_boxes)}",
+        }
+
+    all_bundles: list[dict[str, Any]] = []
+    errors: dict[str, str] = {}
+    for bname, bcfg in selected_boxes.items():
+        client = _resolve_client(
+            bname, bcfg, box_clients=box_clients, client_factory=client_factory
+        )
+        try:
+            res = dict(client.list_forensics())
+            for item in res.get("forensics") or ():
+                if isinstance(item, Mapping):
+                    all_bundles.append({"box": bname, **dict(item)})
+        except Exception as exc:  # noqa: BLE001
+            errors[bname] = str(exc)
+
+    all_bundles.sort(key=lambda x: str(x.get("captured_at") or ""), reverse=True)
+    return {
+        "ok": len(errors) == 0,
+        "env": env,
+        "forensics": all_bundles,
+        "errors": errors,
+    }
+
+
+def direct_logs(
+    fleet_dir: Path | str,
+    env: str,
+    service: str,
+    *,
+    box: str | None = None,
+    tail: int = 200,
+    scrub: bool = True,
+    box_clients: Mapping[str, Any] | None = None,
+    client_factory: ClientFactory | None = None,
+) -> dict[str, Any]:
+    """Fetch (optionally scrubbed) container logs directly from ``bayd``."""
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    if not selected_boxes:
+        raise BayError(f"no boxes configured for env {env!r}", code=ErrorCode.NOT_FOUND)
+
+    logs_by_box: dict[str, dict[str, Any]] = {}
+    for bname, bcfg in selected_boxes.items():
+        client = _resolve_client(
+            bname, bcfg, box_clients=box_clients, client_factory=client_factory
+        )
+        try:
+            logs_by_box[bname] = dict(client.logs(service, tail=tail, scrub=scrub))
+        except Exception as exc:  # noqa: BLE001
+            logs_by_box[bname] = {"ok": False, "box": bname, "error": str(exc)}
+
+    any_ok = any(bool(v.get("ok")) for v in logs_by_box.values())
+    return {
+        "ok": any_ok,
+        "env": env,
+        "service": service,
+        "scrubbed": scrub,
+        "tail": tail,
+        "boxes": logs_by_box,
+    }
+
+
+# ── Declarative Headscale ACL compilation & bidirectional audit ─────────────
+
+
+def compile_fleet_acl(
+    fleet_dir: Path | str,
+    *,
+    operators: Sequence[Mapping[str, Any]] | None = None,
+    tailnet_routes: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compile and bidirectionally audit a declarative Headscale ACL from fleet + projects."""
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    raw_boxes = fleet_doc.get("boxes")
+    boxes: dict[str, dict[str, Any]] = (
+        {str(k): dict(v) for k, v in raw_boxes.items() if isinstance(v, Mapping)}
+        if isinstance(raw_boxes, Mapping)
+        else {}
+    )
+    default_box = str(fleet_doc.get("default_box") or "")
+
+    acl_projects: list[dict[str, Any]] = []
+    expected_peers: list[tuple[str, str]] = []
+
+    for _toml_path, proj_doc in _discover_project_tomls(root):
+        deploy_map = proj_doc.get("deploy")
+        proj_boxes: set[str] = set()
+        if isinstance(deploy_map, Mapping):
+            for dep_cfg in deploy_map.values():
+                if not isinstance(dep_cfg, Mapping):
+                    continue
+                if isinstance(dep_cfg.get("boxes"), list | tuple):
+                    proj_boxes.update(str(b) for b in dep_cfg["boxes"])
+                elif dep_cfg.get("box"):
+                    proj_boxes.add(str(dep_cfg["box"]))
+                elif default_box:
+                    proj_boxes.add(default_box)
+        sorted_boxes = sorted(proj_boxes)
+        if len(sorted_boxes) >= 2:
+            for idx, a in enumerate(sorted_boxes):
+                for b in sorted_boxes[idx + 1 :]:
+                    expected_peers.append((a, b))
+        port = int(proj_doc.get("port") or 443)
+        acl_projects.append(
+            {
+                "name": str(proj_doc.get("name") or ""),
+                "boxes": sorted_boxes,
+                "ports": [port, 443] if port != 443 else [443],
+                "allow": list(proj_doc.get("allow") or ()),
+                "tailnet": list(proj_doc.get("tailnet") or ()),
+            }
+        )
+
+    # Optional bay.acl.toml for operators and explicit cross-box routes
+    eff_operators: list[Mapping[str, Any]] = list(operators or ())
+    eff_routes: list[Mapping[str, Any]] = list(tailnet_routes or ())
+    acl_file = root / "bay.acl.toml"
+    if acl_file.is_file():
+        acl_doc = tomllib.loads(acl_file.read_text(encoding="utf-8"))
+        if isinstance(acl_doc, Mapping):
+            if not eff_operators and isinstance(acl_doc.get("operators"), list):
+                eff_operators = [o for o in acl_doc["operators"] if isinstance(o, Mapping)]
+            if not eff_routes and isinstance(acl_doc.get("routes"), list):
+                eff_routes = [r for r in acl_doc["routes"] if isinstance(r, Mapping)]
+
+    # Fleet [tailnet] operators / ingress routes
+    tailnet_cfg = fleet_doc.get("tailnet")
+    if isinstance(tailnet_cfg, Mapping):
+        if not eff_operators and isinstance(tailnet_cfg.get("operators"), list):
+            eff_operators = [o for o in tailnet_cfg["operators"] if isinstance(o, Mapping)]
+        ingress_box = str(tailnet_cfg.get("ingress_box") or "").strip()
+        raw_routes = tailnet_cfg.get("routes")
+        if ingress_box and isinstance(raw_routes, Mapping):
+            for rcfg in raw_routes.values():
+                if not isinstance(rcfg, Mapping):
+                    continue
+                upstream = str(rcfg.get("upstream") or "")
+                # Extract peer box if upstream points to a known box name
+                for candidate_box in boxes:
+                    if f"://{candidate_box}" in upstream and candidate_box != ingress_box:
+                        eff_routes.append(
+                            {
+                                "from": ingress_box,
+                                "to": candidate_box,
+                                "ports": 443,
+                                "bidirectional": True,
+                            }
+                        )
+                        expected_peers.append((ingress_box, candidate_box))
+
+    policy = compile_headscale_acl(
+        boxes=boxes,
+        projects=acl_projects,
+        operators=eff_operators,
+        tailnet_routes=eff_routes,
+    )
+    findings = audit_acl_bidirectional(
+        policy,
+        expected_peers=expected_peers,
+        boxes=boxes,
+    )
+    return {
+        "ok": len(findings) == 0,
+        "fleet_name": str(fleet_doc.get("name") or root.name),
+        "fleet_dir": str(root),
+        "policy": policy,
+        "expected_peers": [list(p) for p in expected_peers],
+        "findings": findings,
+    }
+
+
+def audit_fleet_acl(
+    fleet_dir: Path | str,
+    *,
+    policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Audit an existing Headscale ACL policy (or the fleet's compiled policy) bidirectionally."""
+    compiled = compile_fleet_acl(fleet_dir)
+    if policy is None:
+        return compiled
+    root = Path(fleet_dir)
+    fleet_doc = load_fleet_doc(root)
+    raw_boxes = fleet_doc.get("boxes")
+    boxes = (
+        {str(k): dict(v) for k, v in raw_boxes.items() if isinstance(v, Mapping)}
+        if isinstance(raw_boxes, Mapping)
+        else {}
+    )
+    expected_peers = [
+        (str(pair[0]), str(pair[1]))
+        for pair in compiled.get("expected_peers", ())
+        if isinstance(pair, list | tuple) and len(pair) == 2
+    ]
+    findings = audit_acl_bidirectional(policy, expected_peers=expected_peers, boxes=boxes)
+    return {
+        "ok": len(findings) == 0,
+        "fleet_name": compiled["fleet_name"],
+        "fleet_dir": str(root),
+        "policy": dict(policy),
+        "expected_peers": [list(p) for p in expected_peers],
+        "findings": findings,
+    }

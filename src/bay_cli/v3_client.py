@@ -1,0 +1,738 @@
+"""Bay v3 direct control-plane transport client (HTTP/Tailnet + multiplexed SSH fallback).
+
+Talks directly to ``bayd`` over HTTP/HTTPS (typically across the Tailnet) using
+only the Python standard library (``urllib.request`` / ``http.client``) so CLI
+startup stays fast and never imports ``requests`` or ``ruamel.yaml``.
+
+For hosts where ``bayd`` is not yet running, :class:`SshBridgeClient` provides a
+zero-daemon fallback using multiplexed SSH (``ControlMaster=auto``) that pipes a
+signed desired-state bundle straight into ``python3 -m bay_reconcile``, bypassing
+Ansible completely.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import ssl
+import subprocess
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from bay_cli.errors import BayError, ErrorCode
+from bay_spec.models import HostManifest, container_spec_to_dict
+
+StreamCallback = Callable[[dict[str, Any]], None]
+SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
+
+DEFAULT_BAYD_PORT = 9443
+DEFAULT_TIMEOUT = 30.0
+
+
+class BaydClientError(BayError):
+    """Structured transport or API error returned by ``bayd`` or SSH bridge."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        endpoint: str = "",
+        box_name: str = "",
+        payload: dict[str, Any] | None = None,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(message, code=ErrorCode.REMOTE_ERROR, hint=hint)
+        self.status_code = status_code
+        self.endpoint = endpoint
+        self.box_name = box_name
+        self.payload = payload
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            **super().to_dict(),
+            "status_code": self.status_code,
+            "endpoint": self.endpoint,
+            "box_name": self.box_name,
+        }
+        if self.payload is not None:
+            out["payload"] = self.payload
+        return out
+
+
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
+    """Parse Prometheus exposition text into a mapping of metric key -> float value."""
+    parsed: dict[str, float] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key = parts[0]
+        try:
+            parsed[key] = float(parts[1])
+        except ValueError:
+            continue
+    return parsed
+
+
+def _manifest_dict(manifest: HostManifest | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(manifest, HostManifest):
+        return manifest.to_dict()
+    return dict(manifest)
+
+
+def _normalize_base_url(base_url: str) -> str:
+    url = base_url.strip().rstrip("/")
+    if not url:
+        raise ValueError("base_url must be non-empty")
+    if "://" not in url:
+        url = f"http://{url}"
+    return url
+
+
+class BaydClient:
+    """Direct HTTP/Tailnet client for a single ``bayd`` host daemon."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        box_name: str = "",
+        bearer_token: str | None = None,
+        tailnet_device: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        self.base_url = _normalize_base_url(base_url)
+        self.box_name = box_name
+        self.bearer_token = bearer_token
+        self.tailnet_device = tailnet_device
+        self.timeout = timeout
+        self.ssl_context = ssl_context
+
+    def _headers(self, *, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": "bay-cli/3.0.0",
+        }
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+        if self.tailnet_device:
+            headers["X-Tailnet-Device"] = self.tailnet_device
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _open(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        headers = self._headers(extra=extra_headers)
+        if body is not None:
+            headers.setdefault("Content-Type", "application/json; charset=utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            return urllib.request.urlopen(req, timeout=self.timeout, context=self.ssl_context)
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read()
+            payload: dict[str, Any] | None = None
+            detail = f"HTTP {exc.code}"
+            try:
+                parsed = json.loads(raw_err.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    if parsed.get("error"):
+                        detail = str(parsed["error"])
+            except (UnicodeDecodeError, ValueError):
+                text = raw_err.decode("utf-8", errors="replace").strip()
+                if text:
+                    detail = text
+            raise BaydClientError(
+                f"bayd {method} {path} failed ({exc.code}): {detail}",
+                status_code=exc.code,
+                endpoint=path,
+                box_name=self.box_name,
+                payload=payload,
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise BaydClientError(
+                f"bayd {method} {path} unreachable at {self.base_url}: {exc}",
+                status_code=None,
+                endpoint=path,
+                box_name=self.box_name,
+                hint="Check Tailnet connectivity, bayd service health, or fall back to SSH bridge.",
+            ) from exc
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        encoded = (
+            json.dumps(json_body, sort_keys=True).encode("utf-8")
+            if json_body is not None
+            else None
+        )
+        with self._open(method, path, body=encoded, extra_headers=extra_headers) as resp:
+            raw = resp.read()
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise BaydClientError(
+                f"bayd {method} {path} returned invalid JSON",
+                status_code=None,
+                endpoint=path,
+                box_name=self.box_name,
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise BaydClientError(
+                f"bayd {method} {path} returned non-object JSON",
+                status_code=None,
+                endpoint=path,
+                box_name=self.box_name,
+            )
+        return parsed
+
+    def health(self) -> dict[str, Any]:
+        """Call ``GET /v1/health``."""
+        return self._request_json("GET", "/v1/health")
+
+    def status(self, *, env: str | None = None) -> dict[str, Any]:
+        """Call ``GET /v1/status``."""
+        path = "/v1/status"
+        if env:
+            path = f"{path}?{urllib.parse.urlencode({'env': env})}"
+        return self._request_json("GET", path)
+
+    def plan(
+        self,
+        manifest: HostManifest | Mapping[str, Any],
+        *,
+        remove_orphans: bool = False,
+    ) -> dict[str, Any]:
+        """Call ``POST /v1/plan`` with a signed or unsigned ``HostManifest``."""
+        payload = {
+            "manifest": _manifest_dict(manifest),
+            "remove_orphans": remove_orphans,
+        }
+        return self._request_json("POST", "/v1/plan", json_body=payload)
+
+    def apply(
+        self,
+        manifest: HostManifest | Mapping[str, Any],
+        *,
+        remove_orphans: bool = False,
+        stream_cb: StreamCallback | None = None,
+    ) -> dict[str, Any]:
+        """Call ``POST /v1/apply``, streaming NDJSON progress when ``stream_cb`` is given."""
+        payload = {
+            "manifest": _manifest_dict(manifest),
+            "remove_orphans": remove_orphans,
+        }
+        if stream_cb is None:
+            return self._request_json("POST", "/v1/apply", json_body=payload)
+
+        encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+        final_result: dict[str, Any] | None = None
+        with self._open(
+            "POST",
+            "/v1/apply",
+            body=encoded,
+            extra_headers={"Accept": "application/x-ndjson"},
+        ) as resp:
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError as exc:
+                    raise BaydClientError(
+                        f"bayd streaming /v1/apply returned invalid NDJSON: {line[:120]}",
+                        endpoint="/v1/apply",
+                        box_name=self.box_name,
+                    ) from exc
+                if not isinstance(event, dict):
+                    continue
+                stream_cb(event)
+                ev_type = event.get("event")
+                if ev_type == "error":
+                    raise BaydClientError(
+                        f"bayd streaming apply error: {event.get('error', 'unknown error')}",
+                        endpoint="/v1/apply",
+                        box_name=self.box_name,
+                        payload=event,
+                    )
+                if ev_type == "result" and isinstance(event.get("data"), dict):
+                    final_result = dict(event["data"])
+
+        if final_result is None:
+            raise BaydClientError(
+                "bayd streaming /v1/apply closed without a final result event",
+                endpoint="/v1/apply",
+                box_name=self.box_name,
+            )
+        return final_result
+
+    def rollback(self) -> dict[str, Any]:
+        """Call ``POST /v1/rollback``."""
+        return self._request_json("POST", "/v1/rollback", json_body={})
+
+    def adopt(self, manifest: HostManifest | Mapping[str, Any]) -> dict[str, Any]:
+        """Call ``POST /v1/adopt`` to verify zero-restart v2 -> v3 adoption."""
+        return self._request_json(
+            "POST",
+            "/v1/adopt",
+            json_body={"manifest": _manifest_dict(manifest)},
+        )
+
+    def list_forensics(self) -> dict[str, Any]:
+        """Call ``GET /v1/forensics``."""
+        return self._request_json("GET", "/v1/forensics")
+
+    def get_forensic(self, bundle_id: str) -> dict[str, Any]:
+        """Call ``GET /v1/forensics/<bundle_id>``."""
+        safe_id = urllib.parse.quote(bundle_id, safe="")
+        return self._request_json("GET", f"/v1/forensics/{safe_id}")
+
+    def logs(
+        self,
+        service: str,
+        *,
+        tail: int = 200,
+        scrub: bool = True,
+    ) -> dict[str, Any]:
+        """Call ``GET /v1/logs/<service>?tail=<n>&scrub=<0|1>``."""
+        safe_service = urllib.parse.quote(service, safe="")
+        query = urllib.parse.urlencode({"tail": max(1, tail), "scrub": "1" if scrub else "0"})
+        return self._request_json("GET", f"/v1/logs/{safe_service}?{query}")
+
+    def metrics(self) -> str:
+        """Call ``GET /metrics`` and return raw Prometheus exposition text."""
+        with self._open("GET", "/metrics", extra_headers={"Accept": "text/plain"}) as resp:
+            data: bytes = resp.read()
+        return data.decode("utf-8", errors="replace")
+
+    def metrics_parsed(self) -> dict[str, float]:
+        """Fetch and parse ``GET /metrics`` into a flat float mapping."""
+        return parse_prometheus_metrics(self.metrics())
+
+
+def manifest_to_reconcile_bundle(
+    manifest: HostManifest,
+    *,
+    remove_orphans: bool = False,
+    resolved_envs: Mapping[str, Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Convert a ``HostManifest`` into a ``bay_reconcile`` JSON bundle for SSH fallback.
+
+    Preserves ``manifest_id``, ``signature``, and ``signer_key_id`` metadata in
+    the bundle envelope while producing a container array directly consumable by
+    ``bay_reconcile.bundle.load_bundle``.
+    """
+    env_lookup: dict[str, dict[str, str]] = {}
+    for ef in manifest.env_files:
+        if ef.plaintext:
+            env_lookup[ef.service] = dict(ef.plaintext)
+    if resolved_envs:
+        for svc, vals in resolved_envs.items():
+            env_lookup[svc] = dict(vals)
+
+    bundle_containers: list[dict[str, Any]] = []
+    for spec in manifest.containers:
+        raw = container_spec_to_dict(spec)
+        # bay_reconcile.bundle expects `cpus` (float) instead of `nano_cpus`
+        nano_cpus = raw.pop("nano_cpus", None)
+        if isinstance(nano_cpus, int) and nano_cpus > 0:
+            raw["cpus"] = round(nano_cpus / 1e9, 6)
+        # bay_reconcile.bundle expects `shm_size` as a size string (e.g. "256m" or "1024b")
+        shm_size = raw.get("shm_size")
+        if isinstance(shm_size, int) and shm_size > 0:
+            raw["shm_size"] = f"{shm_size}b"
+        # Merge resolved plaintext env when container spec env is empty
+        if not raw.get("env"):
+            merged = env_lookup.get(spec.name)
+            if merged is None:
+                base, sep, suffix = spec.name.rpartition("-")
+                if sep and suffix.isdigit():
+                    merged = env_lookup.get(base)
+            if merged:
+                raw["env"] = dict(merged)
+        bundle_containers.append(raw)
+
+    return {
+        "stack": manifest.fleet_name or "bay",
+        "managed_label": "bay.managed",
+        "remove_orphans": remove_orphans,
+        "containers": bundle_containers,
+        "manifest_id": manifest.manifest_id,
+        "fleet_commit": manifest.fleet_commit,
+        "box_name": manifest.box_name,
+        "env": manifest.env,
+        "signature": manifest.signature,
+        "signer_key_id": manifest.signer_key_id,
+    }
+
+
+_REMOTE_RECONCILE_SHIM = (
+    "import os, subprocess, sys, tempfile; "
+    "data = sys.stdin.buffer.read(); "
+    "fd, path = tempfile.mkstemp(prefix='bay-v3-bundle-', suffix='.json'); "
+    "os.chmod(path, 0o600); "
+    "os.write(fd, data); os.close(fd); "
+    "args = [sys.executable, '-m', 'bay_reconcile', path] + sys.argv[1:]; "
+    "rc = 1\n"
+    "try:\n"
+    "    proc = subprocess.run(args, check=False)\n"
+    "    rc = proc.returncode\n"
+    "finally:\n"
+    "    try: os.unlink(path)\n"
+    "    except OSError: pass\n"
+    "raise SystemExit(rc)"
+)
+
+
+@dataclass
+class SshBridgeClient:
+    """Zero-daemon multiplexed SSH transport piping bundles straight to ``bay_reconcile``."""
+
+    host: str
+    box_name: str = ""
+    user: str = "root"
+    port: int = 22
+    identity_file: str | None = None
+    control_path: str | None = None
+    control_persist: int = 60
+    python_bin: str = "python3"
+    timeout: float = 120.0
+    runner: SubprocessRunner | None = None
+
+    def _resolved_control_path(self) -> str:
+        if self.control_path:
+            return self.control_path
+        digest = hashlib.sha256(f"{self.user}@{self.host}:{self.port}".encode()).hexdigest()[:16]
+        return str(Path(tempfile.gettempdir()) / f"bay-v3-cm-{digest}.sock")
+
+    def build_ssh_argv(self, remote_cmd: str) -> list[str]:
+        """Build a multiplexed ``ssh -o ControlMaster=auto`` command argv."""
+        argv = [
+            "ssh",
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPersist={max(1, self.control_persist)}",
+            "-o",
+            f"ControlPath={self._resolved_control_path()}",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-p",
+            str(self.port),
+        ]
+        if self.identity_file:
+            argv.extend(["-i", self.identity_file])
+        argv.append(f"{self.user}@{self.host}")
+        argv.append(remote_cmd)
+        return argv
+
+    def _run(self, remote_cmd: str, *, stdin_data: str = "") -> subprocess.CompletedProcess[str]:
+        argv = self.build_ssh_argv(remote_cmd)
+        exec_fn: SubprocessRunner = self.runner or subprocess.run
+        try:
+            return exec_fn(
+                argv,
+                input=stdin_data,
+                text=True,
+                capture_output=True,
+                timeout=self.timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BaydClientError(
+                f"SSH bridge to {self.user}@{self.host}:{self.port} failed: {exc}",
+                endpoint="ssh://bay_reconcile",
+                box_name=self.box_name or self.host,
+            ) from exc
+
+    def _run_reconcile(
+        self,
+        manifest: HostManifest,
+        *,
+        plan_only: bool,
+        remove_orphans: bool = False,
+        resolved_envs: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        bundle = manifest_to_reconcile_bundle(
+            manifest,
+            remove_orphans=remove_orphans,
+            resolved_envs=resolved_envs,
+        )
+        extra_arg = " --plan-only" if plan_only else ""
+        remote_cmd = (
+            f"{shlex.quote(self.python_bin)} -c "
+            f"{shlex.quote(_REMOTE_RECONCILE_SHIM)}{extra_arg}"
+        )
+        proc = self._run(remote_cmd, stdin_data=json.dumps(bundle, sort_keys=True))
+        stdout = (proc.stdout or "").strip()
+        if not stdout:
+            stderr_msg = (proc.stderr or "").strip()
+            raise BaydClientError(
+                f"SSH bridge returned empty output (rc={proc.returncode}): {stderr_msg}",
+                endpoint="ssh://bay_reconcile",
+                box_name=self.box_name or self.host,
+            )
+        try:
+            parsed = json.loads(stdout.splitlines()[-1])
+        except ValueError as exc:
+            raise BaydClientError(
+                f"SSH bridge returned invalid JSON (rc={proc.returncode}): {stdout[:160]}",
+                endpoint="ssh://bay_reconcile",
+                box_name=self.box_name or self.host,
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise BaydClientError(
+                "SSH bridge returned non-object JSON",
+                endpoint="ssh://bay_reconcile",
+                box_name=self.box_name or self.host,
+            )
+        if proc.returncode != 0 and parsed.get("ok") is not False:
+            parsed["ok"] = False
+            fallback_err = (proc.stderr or "").strip() or f"exit code {proc.returncode}"
+            parsed.setdefault("error", fallback_err)
+        parsed["transport"] = "ssh-bridge"
+        parsed.setdefault("manifest_id", manifest.manifest_id)
+        parsed.setdefault("fleet_commit", manifest.fleet_commit)
+        parsed.setdefault("box", manifest.box_name or self.box_name or self.host)
+        parsed.setdefault("env", manifest.env)
+        return parsed
+
+    def health(self) -> dict[str, Any]:
+        """Verify SSH reachability over the multiplexed ControlMaster socket."""
+        proc = self._run("echo bay-ssh-ok")
+        ok = proc.returncode == 0 and "bay-ssh-ok" in (proc.stdout or "")
+        if not ok:
+            raise BaydClientError(
+                f"SSH health probe failed (rc={proc.returncode}): {(proc.stderr or '').strip()}",
+                endpoint="ssh://health",
+                box_name=self.box_name or self.host,
+            )
+        return {
+            "ok": True,
+            "status": "healthy",
+            "transport": "ssh-bridge",
+            "box": self.box_name or self.host,
+        }
+
+    def status(self, *, env: str | None = None) -> dict[str, Any]:
+        """Read the latest v2/v3 deploy receipt over SSH."""
+        target_env = env or "prod"
+        remote_script = (
+            "import json, pathlib, sys; "
+            f"p = pathlib.Path('/var/lib/bay/receipts/{target_env}.json'); "
+            "print(p.read_text() if p.is_file() else json.dumps({'ok': True, 'receipt': None}))"
+        )
+        proc = self._run(f"{shlex.quote(self.python_bin)} -c {shlex.quote(remote_script)}")
+        receipt: dict[str, Any] | None = None
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            try:
+                loaded = json.loads(proc.stdout)
+                if isinstance(loaded, dict) and "receipt" not in loaded:
+                    receipt = loaded
+                elif isinstance(loaded, dict):
+                    val = loaded.get("receipt")
+                    receipt = val if isinstance(val, dict) else None
+            except ValueError:
+                receipt = None
+        return {
+            "ok": proc.returncode == 0,
+            "transport": "ssh-bridge",
+            "bayd_version": None,
+            "box": self.box_name or self.host,
+            "env": target_env,
+            "receipt": receipt,
+            "containers": {},
+        }
+
+    def plan(
+        self,
+        manifest: HostManifest,
+        *,
+        remove_orphans: bool = False,
+        resolved_envs: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Run ``python3 -m bay_reconcile --plan-only`` over multiplexed SSH."""
+        raw = self._run_reconcile(
+            manifest,
+            plan_only=True,
+            remove_orphans=remove_orphans,
+            resolved_envs=resolved_envs,
+        )
+        raw_plan = raw.get("plan")
+        summary: dict[str, Any] = dict(raw_plan) if isinstance(raw_plan, Mapping) else {}
+        is_noop = all(
+            int(v) == 0 for k, v in summary.items() if k != "noop" and isinstance(v, int)
+        )
+        raw.setdefault("summary", summary)
+        raw.setdefault("is_noop", is_noop)
+        return raw
+
+    def apply(
+        self,
+        manifest: HostManifest,
+        *,
+        remove_orphans: bool = False,
+        stream_cb: StreamCallback | None = None,
+        resolved_envs: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Run ``python3 -m bay_reconcile`` over multiplexed SSH."""
+        if stream_cb is not None:
+            stream_cb(
+                {
+                    "event": "ssh_bridge_start",
+                    "box": self.box_name or self.host,
+                    "manifest_id": manifest.manifest_id,
+                }
+            )
+        raw = self._run_reconcile(
+            manifest,
+            plan_only=False,
+            remove_orphans=remove_orphans,
+            resolved_envs=resolved_envs,
+        )
+        if stream_cb is not None:
+            stream_cb(
+                {
+                    "event": "complete",
+                    "box": self.box_name or self.host,
+                    "ok": bool(raw.get("ok", False)),
+                    "changed": bool(raw.get("changed", False)),
+                }
+            )
+        return raw
+
+    def close_control_master(self) -> None:
+        """Close the persistent SSH ControlMaster socket if open."""
+        sock = self._resolved_control_path()
+        if not os.path.exists(sock):
+            return
+        argv = [
+            "ssh",
+            "-O",
+            "exit",
+            "-o",
+            f"ControlPath={sock}",
+            f"{self.user}@{self.host}",
+        ]
+        exec_fn: SubprocessRunner = self.runner or subprocess.run
+        try:
+            exec_fn(argv, text=True, capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+class AutoFallbackClient:
+    """Prefers direct ``bayd`` HTTP/Tailnet and falls back to multiplexed SSH on connect error."""
+
+    def __init__(
+        self,
+        bayd_client: BaydClient,
+        ssh_fallback: SshBridgeClient | None = None,
+    ) -> None:
+        self.bayd = bayd_client
+        self.ssh = ssh_fallback
+
+    def health(self) -> dict[str, Any]:
+        try:
+            return self.bayd.health()
+        except BaydClientError as exc:
+            if exc.status_code is None and self.ssh is not None:
+                return self.ssh.health()
+            raise
+
+    def status(self, *, env: str | None = None) -> dict[str, Any]:
+        try:
+            return self.bayd.status(env=env)
+        except BaydClientError as exc:
+            if exc.status_code is None and self.ssh is not None:
+                return self.ssh.status(env=env)
+            raise
+
+    def plan(
+        self,
+        manifest: HostManifest,
+        *,
+        remove_orphans: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return self.bayd.plan(manifest, remove_orphans=remove_orphans)
+        except BaydClientError as exc:
+            if exc.status_code is None and self.ssh is not None:
+                return self.ssh.plan(manifest, remove_orphans=remove_orphans)
+            raise
+
+    def apply(
+        self,
+        manifest: HostManifest,
+        *,
+        remove_orphans: bool = False,
+        stream_cb: StreamCallback | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self.bayd.apply(
+                manifest,
+                remove_orphans=remove_orphans,
+                stream_cb=stream_cb,
+            )
+        except BaydClientError as exc:
+            if exc.status_code is None and self.ssh is not None:
+                return self.ssh.apply(
+                    manifest,
+                    remove_orphans=remove_orphans,
+                    stream_cb=stream_cb,
+                )
+            raise
+
+    def rollback(self) -> dict[str, Any]:
+        return self.bayd.rollback()
+
+    def adopt(self, manifest: HostManifest) -> dict[str, Any]:
+        return self.bayd.adopt(manifest)
+
+    def list_forensics(self) -> dict[str, Any]:
+        return self.bayd.list_forensics()
+
+    def get_forensic(self, bundle_id: str) -> dict[str, Any]:
+        return self.bayd.get_forensic(bundle_id)
+
+    def logs(self, service: str, *, tail: int = 200, scrub: bool = True) -> dict[str, Any]:
+        return self.bayd.logs(service, tail=tail, scrub=scrub)
+
+    def metrics(self) -> str:
+        return self.bayd.metrics()
+
+    def metrics_parsed(self) -> dict[str, float]:
+        return self.bayd.metrics_parsed()
