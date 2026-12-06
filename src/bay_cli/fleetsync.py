@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
+import platform
 import socket
 import subprocess
 import sys
@@ -100,24 +102,33 @@ _MACHINE_SALT = b"bay-claim"
 
 
 def machine_tag() -> str | None:
-    """The first 12 hex of sha256(``/etc/machine-id`` bytes + ``bay-claim``), or None."""
-    import hashlib
+    """The first 12 hex of sha256(``/etc/machine-id`` bytes + ``bay-claim``), or None.
 
+    On non-Linux platforms without ``/etc/machine-id``, falls back to hashing
+    ``platform.node()`` so dead-claim detection still works on macOS/BSD.
+    """
     try:
         raw = Path("/etc/machine-id").read_bytes().strip()
     except OSError:
-        return None
-    if not raw:
-        return None
-    return hashlib.sha256(raw + _MACHINE_SALT).hexdigest()[:12]
+        raw = b""
+    if raw:
+        return hashlib.sha256(raw + _MACHINE_SALT).hexdigest()[:12]
+    if not sys.platform.startswith("linux"):
+        node = platform.node().strip()
+        if node:
+            return hashlib.sha256(node.encode("utf-8") + _MACHINE_SALT).hexdigest()[:12]
+    return None
 
 
 def pid_namespace() -> str | None:
-    """The inode of this process's pid namespace (``readlink /proc/self/ns/pid``), or None."""
+    """The inode of this process's pid namespace (``readlink /proc/self/ns/pid``), or None.
+
+    On non-Linux platforms (no pid namespaces), returns ``"0"``.
+    """
     try:
         link = os.readlink("/proc/self/ns/pid")
     except OSError:
-        return None
+        return None if sys.platform.startswith("linux") else "0"
     inode = link.partition("[")[2].rstrip("]")
     return inode if inode.isdigit() else None
 
@@ -126,8 +137,40 @@ def pid_namespace() -> str | None:
 GONE = "gone"
 
 
+def _ps_start_token(pid: int) -> str | None:
+    """Non-Linux start token from ``ps -p <pid> -o lstart=`` as pure digits, or None."""
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return GONE if _no_such_process(pid) else None
+    text = proc.stdout.strip()
+    if not text:
+        return GONE if _no_such_process(pid) else None
+    digest = hashlib.sha256(text.encode("utf-8")).digest()[:6]
+    return str(int.from_bytes(digest, "big"))
+
+
 def proc_start(pid: int) -> str | None:
-    """Field 22 of ``/proc/<pid>/stat`` (the start time), :data:`GONE`, or None (cannot tell)."""
+    """Field 22 of ``/proc/<pid>/stat`` (the start time), :data:`GONE`, or None (cannot tell).
+
+    On non-Linux platforms without ``/proc``, checks ``os.kill(pid, 0)`` and
+    ``ps -p <pid> -o lstart=`` (falling back to ``"0"`` when ``ps`` is
+    unavailable but the process is alive).
+    """
+    if not sys.platform.startswith("linux"):
+        if _no_such_process(pid):
+            return GONE
+        token = _ps_start_token(pid)
+        if token is not None:
+            return token
+        return GONE if _no_such_process(pid) else "0"
     try:
         text = Path(f"/proc/{pid}/stat").read_text()
     except FileNotFoundError:
@@ -394,23 +437,27 @@ def _must(
 NOT_GIT, TOPLEVEL, INSIDE = "not_git", "toplevel", "inside"
 
 
+def _where_and_top(repo: Path) -> tuple[str, Path | None]:
+    if not repo.is_dir():
+        return NOT_GIT, None
+    proc = gitrepo._run(repo, "rev-parse", "--show-toplevel")
+    if proc is None:
+        raise git_failed(("rev-parse", "--show-toplevel"), proc)
+    if proc.returncode != 0:
+        if "not a git repository" in str(proc.stderr):
+            return NOT_GIT, None
+        raise git_failed(("rev-parse", "--show-toplevel"), proc)
+    top = Path(str(proc.stdout).strip())
+    return (TOPLEVEL if top.resolve() == repo.resolve() else INSIDE), top
+
+
 def where(repo: Path) -> str:
     """Where the fleet sits: :data:`NOT_GIT`, :data:`TOPLEVEL` or :data:`INSIDE` a bigger repo.
 
     Raises :class:`SyncError` (``git_failed``) when git fails for another
     reason than "not a git repository": a failed git is never read as "no repo".
     """
-    if not repo.is_dir():
-        return NOT_GIT
-    proc = gitrepo._run(repo, "rev-parse", "--show-toplevel")
-    if proc is None:
-        raise git_failed(("rev-parse", "--show-toplevel"), proc)
-    if proc.returncode != 0:
-        if "not a git repository" in str(proc.stderr):
-            return NOT_GIT
-        raise git_failed(("rev-parse", "--show-toplevel"), proc)
-    top = Path(str(proc.stdout).strip())
-    return TOPLEVEL if top.resolve() == repo.resolve() else INSIDE
+    return _where_and_top(repo)[0]
 
 
 def remotes(repo: Path) -> list[str]:
@@ -492,15 +539,72 @@ def _fetch(repo: Path, *, timeout: int = 60) -> str | None:
     return None
 
 
-def dirty_paths(repo: Path) -> list[str]:
-    """Tracked-modified and untracked paths of the fleet, relative to it (plans/ left out)."""
+def _parse_status_v2(
+    stdout: str, repo: Path, top: Path
+) -> tuple[bool, str | None, str | None, int, int, bool, list[str]]:
+    """Parse ``git status --porcelain=v2 --branch -z`` output."""
+    has_head_ = True
+    branch: str | None = None
+    upstream: str | None = None
+    ahead = 0
+    behind = 0
+    has_ab = False
+    dirty: list[str] = []
+    parts = stdout.split("\0")
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if not entry:
+            continue
+        if entry.startswith("# "):
+            if entry.startswith("# branch.oid "):
+                oid = entry[len("# branch.oid ") :].strip()
+                has_head_ = oid != "(initial)"
+            elif entry.startswith("# branch.head "):
+                head = entry[len("# branch.head ") :].strip()
+                branch = None if head == "(detached)" else head
+            elif entry.startswith("# branch.upstream "):
+                upstream = entry[len("# branch.upstream ") :].strip() or None
+            elif entry.startswith("# branch.ab "):
+                ab_parts = entry[len("# branch.ab ") :].split()
+                if len(ab_parts) >= 2:
+                    ahead = abs(int(ab_parts[0]))
+                    behind = abs(int(ab_parts[1]))
+                    has_ab = True
+            continue
+        if entry.startswith("1 "):
+            fields = entry.split(" ", 8)
+            if len(fields) == 9:
+                dirty.append(fields[8])
+        elif entry.startswith("2 "):
+            fields = entry.split(" ", 9)
+            if len(fields) == 10:
+                dirty.append(fields[9])
+            i += 1  # the source path of a rename/copy follows
+        elif entry.startswith("u "):
+            fields = entry.split(" ", 10)
+            if len(fields) == 11:
+                dirty.append(fields[10])
+        elif entry.startswith("? "):
+            dirty.append(entry[2:])
+    if top.resolve() != repo.resolve():
+        prefix = repo.resolve().relative_to(top.resolve()).as_posix() + "/"
+        dirty = [p[len(prefix) :] if p.startswith(prefix) else p for p in dirty]
+    return has_head_, branch, upstream, ahead, behind, has_ab, sorted(set(dirty))
+
+
+def _status_v2(
+    repo: Path, top: Path
+) -> tuple[bool, str | None, str | None, int, int, bool, list[str]]:
     spec = [".", *(f":(exclude){e}" for e in DIRTY_EXCLUDE)]
     proc = gitrepo._run(
         repo,
         "-c",
         "core.quotepath=off",
         "status",
-        "--porcelain=v1",
+        "--porcelain=v2",
+        "--branch",
         "-z",
         "--untracked-files=normal",
         "--",
@@ -509,50 +613,67 @@ def dirty_paths(repo: Path) -> list[str]:
     if proc is None or proc.returncode != 0:
         # Fail closed: an unreadable status is never "nothing uncommitted".
         raise git_failed(("status",), proc)
-    out: list[str] = []
-    parts = proc.stdout.split("\0")
-    i = 0
-    while i < len(parts):
-        entry = parts[i]
-        i += 1
-        if len(entry) < 4:
-            continue
-        status, path = entry[:2], entry[3:]
-        if "R" in status or "C" in status:
-            i += 1  # the source path of a rename follows
-        out.append(path)
-    top = Path(str(_must(repo, "rev-parse", "--show-toplevel").stdout).strip())
-    if top.resolve() != repo.resolve():
-        prefix = repo.resolve().relative_to(top.resolve()).as_posix() + "/"
-        out = [p[len(prefix) :] if p.startswith(prefix) else p for p in out]
-    return sorted(set(out))
+    return _parse_status_v2(proc.stdout, repo, top)
+
+
+def dirty_paths(repo: Path) -> list[str]:
+    """Tracked-modified and untracked paths of the fleet, relative to it (plans/ left out)."""
+    kind, top = _where_and_top(repo)
+    if kind == NOT_GIT or top is None:
+        raise git_failed(("status",), None)
+    return _status_v2(repo, top)[6]
 
 
 def state(repo: Path, *, fetch: bool = True) -> State:
     """The sync state of the fleet at ``repo``. ``fetch=False`` reads the last fetch."""
-    kind = where(repo)
-    if kind == NOT_GIT or not has_head(repo):
+    kind, top = _where_and_top(repo)
+    if kind == NOT_GIT or top is None:
         return State(is_git=False)
-    st = State(not_toplevel=kind == INSIDE)
-    st.dirty_paths = dirty_paths(repo)
-    branch = _must(repo, "symbolic-ref", "--short", "-q", "HEAD", ok=(0, 1))
-    st.branch = str(branch.stdout).strip() or None
-    if not remotes(repo):
-        st.no_remote = True
-        return st
-    if fetch:
+    remote_list = remotes(repo)
+    unreachable: str | None = None
+    fetched = False
+    if remote_list and fetch:
         problem = _fetch(repo)
         if problem:
-            st.unreachable = problem
-            return st
-        st.fetched = True
-    if upstream_target(repo) is None:
+            unreachable = problem
+        else:
+            fetched = True
+    has_head_, branch, upstream, ahead, behind, has_ab, dirty = _status_v2(repo, top)
+    if not has_head_:
+        return State(is_git=False)
+    st = State(
+        not_toplevel=kind == INSIDE,
+        branch=branch,
+        dirty_paths=dirty,
+    )
+    if not remote_list:
+        st.no_remote = True
         return st
-    st.upstream = _upstream_name(repo)
-    counts = str(
-        _must(repo, "rev-list", "--left-right", "--count", "HEAD...@{u}").stdout
-    ).split()
-    st.ahead, st.behind = int(counts[0]), int(counts[1])
+    if unreachable is not None:
+        st.unreachable = unreachable
+        return st
+    st.fetched = fetched
+    if upstream is None:
+        return st
+    remote_prefix = upstream.split("/", 1)[0] if "/" in upstream else ""
+    if remote_prefix not in remote_list:
+        target = upstream_target(repo)
+        if target is None:
+            return st
+        st.upstream = f"{target[0]}/{target[1].removeprefix('refs/heads/')}"
+        counts = str(
+            _must(repo, "rev-list", "--left-right", "--count", "HEAD...@{u}").stdout
+        ).split()
+        st.ahead, st.behind = int(counts[0]), int(counts[1])
+        return st
+    st.upstream = upstream
+    if has_ab:
+        st.ahead, st.behind = ahead, behind
+    else:
+        counts = str(
+            _must(repo, "rev-list", "--left-right", "--count", "HEAD...@{u}").stdout
+        ).split()
+        st.ahead, st.behind = int(counts[0]), int(counts[1])
     return st
 
 

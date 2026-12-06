@@ -28,14 +28,13 @@ they write anything or touch a box (:func:`check`):
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from bay_cli.errors import BayError
+from bay_cli.utils.atomic import atomic_write_text
 
 COMPAT_FILE = "bay.compat.json"
 #: The newest file format this Bay reads and writes.
@@ -168,8 +167,7 @@ def check(fleet_root: Path, installed: str | None) -> Check:
         )
     from bay_cli import bay_toml
 
-    schema = json.loads(SCHEMA_PATH.read_text())
-    problems = sorted({str(v) for v in bay_toml.schema_violations(doc, schema)})
+    problems = sorted({str(v) for v in bay_toml.schema_violations_for(doc, SCHEMA_PATH)})
     if problems:
         return _invalid(installed, "; ".join(problems))
     deployed_with = str(doc["deployed_with"])
@@ -219,18 +217,7 @@ def write(fleet_root: Path, version: str) -> Path:
         raise BayError(f"cannot write {COMPAT_FILE}: {version!r} is not a version like 2.16.0")
     path = fleet_root / COMPAT_FILE
     text = json.dumps({"compat_version": COMPAT_VERSION, "deployed_with": version}, indent=2)
-    fd, tmp = tempfile.mkstemp(dir=fleet_root, prefix=f".{COMPAT_FILE}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    return path
+    return atomic_write_text(path, text + "\n", mode=0o644)
 
 
 def allowed_line(result: Check) -> str:

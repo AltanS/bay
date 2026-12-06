@@ -12,6 +12,9 @@ typecheck:
 	uv run mypy
 	uv run ruff check src/bay_reconcile tests/test_reconcile_*.py
 
+lint-cli:
+	uv run ruff check --select E9,F,B --ignore B008,B904 src/bay_cli
+
 test: test-framework test-bootstrap test-python
 
 test-framework:
@@ -52,4 +55,4 @@ ifndef VERSION
 endif
 	bash scripts/release.sh $(VERSION)
 
-.PHONY: install hooks toc lint typecheck test test-framework test-bootstrap test-python docs docs-alerts docs-skill release
+.PHONY: install hooks toc lint lint-cli typecheck test test-framework test-bootstrap test-python docs docs-alerts docs-skill release

@@ -130,13 +130,15 @@ def _profile_env(profile: bool) -> dict[str, str]:
 
 
 def _mitogen_env(bay_dir: Path) -> dict[str, str]:
-    """Enable Mitogen strategy plugin when installed in the bay venv.
+    """Enable Mitogen strategy plugin when installed in the bay venv or active interpreter.
 
     Mitogen replaces Ansible's per-task SSH+Python overhead with a persistent
     remote interpreter. Opt-in by `uv add mitogen` in the framework; opt-out
     by removing it from deps. Set BAY_NO_MITOGEN=1 to disable at runtime.
     """
+    import importlib.util
     import os
+
     if os.environ.get("BAY_NO_MITOGEN"):
         return {}
     candidates = list(
@@ -144,12 +146,26 @@ def _mitogen_env(bay_dir: Path) -> dict[str, str]:
             "lib/python*/site-packages/ansible_mitogen/plugins/strategy"
         )
     )
-    if not candidates:
-        return {}
-    return {
-        "ANSIBLE_STRATEGY_PLUGINS": str(candidates[0]),
-        "ANSIBLE_STRATEGY": "mitogen_linear",
-    }
+    if candidates:
+        return {
+            "ANSIBLE_STRATEGY_PLUGINS": str(candidates[0]),
+            "ANSIBLE_STRATEGY": "mitogen_linear",
+        }
+    spec = importlib.util.find_spec("ansible_mitogen")
+    if spec is not None:
+        roots: list[Path] = []
+        if spec.submodule_search_locations:
+            roots.extend(Path(p) for p in spec.submodule_search_locations)
+        elif spec.origin:
+            roots.append(Path(spec.origin).parent)
+        for root in roots:
+            strategy_dir = root / "plugins" / "strategy"
+            if strategy_dir.is_dir():
+                return {
+                    "ANSIBLE_STRATEGY_PLUGINS": str(strategy_dir),
+                    "ANSIBLE_STRATEGY": "mitogen_linear",
+                }
+    return {}
 
 
 # Interpreter-only entries in <venv>/bin: their own shebangs are meaningless

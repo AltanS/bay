@@ -18,6 +18,7 @@ editing the file.
 from __future__ import annotations
 
 import difflib
+import functools
 import ipaddress
 import json
 import re
@@ -84,10 +85,24 @@ def load(path: str | Path) -> dict[str, Any]:
         raise BayTomlError(f"the file is not valid TOML: {exc}") from exc
 
 
+@functools.lru_cache(maxsize=16)
+def load_schema_file(path: Path) -> dict[str, Any]:
+    """Load and cache a JSON Schema file by path."""
+    schema: dict[str, Any] = json.loads(path.read_text())
+    return schema
+
+
+@functools.lru_cache(maxsize=16)
+def validator_for_schema(path: Path) -> Any:
+    """Build and cache a ``Draft202012Validator`` for the schema at ``path``."""
+    from jsonschema import Draft202012Validator
+
+    return Draft202012Validator(load_schema_file(path))
+
+
 def load_schema() -> dict[str, Any]:
     """Return the bay.toml JSON Schema."""
-    schema: dict[str, Any] = json.loads(SCHEMA_PATH.read_text())
-    return schema
+    return load_schema_file(SCHEMA_PATH)
 
 
 #: ``[deploy.<env>] track``: what a push to the branch does (docs/bay-toml.md).
@@ -167,7 +182,14 @@ def _join(base: str, key: str) -> str:
 # ── Layer 1: JSON Schema ────────────────────────────────────────────────────
 
 def _schema_violations(doc: dict[str, Any]) -> Iterator[Violation]:
-    yield from schema_violations(doc, load_schema())
+    yield from schema_violations_for(doc, SCHEMA_PATH)
+
+
+def schema_violations_for(doc: Any, schema_path: Path) -> Iterator[Violation]:
+    """Check ``doc`` against the cached validator for ``schema_path``."""
+    validator = validator_for_schema(schema_path)
+    for error in validator.iter_errors(doc):
+        yield from _translate(error)
 
 
 def schema_violations(doc: Any, schema: dict[str, Any]) -> Iterator[Violation]:

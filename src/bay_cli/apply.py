@@ -61,7 +61,7 @@ import contextlib
 import copy
 import json
 import shutil
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -73,6 +73,7 @@ from bay_cli import scope as scopemod
 from bay_cli.context import Context
 from bay_cli.errors import BayError, ErrorCode
 from bay_cli.fleet import GENERATED_SERVICES
+from bay_cli.utils.atomic import atomic_write_text
 
 #: ``(cx, box_env, config_files_root=<dir>[, code_targets=...]) -> None``.
 #: Raises on a failed deploy. Tests swap in a fake. ``code_targets`` is passed
@@ -470,11 +471,7 @@ def _write_services(cx: Context, text: str) -> Path:
             "the fleet's services file was edited by hand since the last compile",
             hint="Move the change into bay.toml or bay.fleet.toml.",
         )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(text)
-    tmp.replace(target)
-    return target
+    return atomic_write_text(target, text)
 
 
 def _confirmed(record: Mapping[str, Any]) -> bool:
@@ -620,7 +617,20 @@ def _skip_run_blockers(
         or (allow_dirty and g["reason"] == fleetsync.REASON_DIRTY)
         or (allow_older_bay and g["reason"] == fleetsync.REASON_BAY_OLDER)
     ]
-    if not skipped:
+    extra_holder: dict[str, Any] | None = None
+    if take_over and cx is not None and not any(
+        g["reason"] == fleetsync.REASON_ENV_BUSY for g in skipped
+    ):
+        box_envs = {
+            str(b)
+            for b in (
+                plan.get("box_env"),
+                *(m.get("from_box_env") for m in plan.get("moves") or []),
+            )
+            if b
+        }
+        extra_holder = planmod.foreign_claim(cx, box_envs, str(plan.get("plan_id") or ""))
+    if not skipped and extra_holder is None:
         return
     messages = {g["message"] for g in skipped}
     plan["blockers"] = [b for b in plan["blockers"] if b not in messages]
@@ -655,6 +665,16 @@ def _skip_run_blockers(
                 f"WARNING: --allow-dirty: {len(plan['allowed_dirty'])} uncommitted fleet "
                 "path(s) deploy, and no other machine can see them."
             )
+    if extra_holder is not None:
+        holder = dict(extra_holder)
+        plan["took_over"] = holder
+        fleetsync.notice(
+            f"TAKING OVER: {holder['claimed_by']} claimed {holder['box_env']} at "
+            f"{holder['claimed_at']}"
+            + (f" (plan {holder['plan_id']})" if holder.get("plan_id") else "")
+            + " and has not reported. "
+            "This run deploys anyway (--take-over)."
+        )
     if plan.get("reason") in {g["reason"] for g in skipped}:
         left = [g["reason"] for g in plan["run_blockers"]]
         if plan.get("dirty_owned"):
@@ -753,40 +773,50 @@ def up(
             proj = planmod.load_project(cx, proj.name, cwd=proj.cwd)
 
         seen = _SeenReceipts(read_receipts)
-        if plan_id:
-            saved = planmod.load_saved(cx, plan_id)
-            plan = planmod.recheck(proj, saved, opts, read_receipts=seen, check_box=check_box)
-        else:
-            plan = planmod.make_plan(proj, opts, read_receipts=seen)
-        plan["fleet_sync"] = fleetsync.sync_record(cx.fleet_root, pulled)
-        prior = _save_plan(cx, plan)
-        forced = _gate(
-            plan,
-            force,
-            reason,
-            say,
-            cx=cx,
-            take_over=take_over,
-            allow_dirty=allow_dirty,
-            allow_older_bay=allow_older_bay,
-        )
-        commit = str(plan["wanted"]["commit"])
-        return _with_layout_notes(moved, _apply_plan(
-            cx,
-            plan,
-            [(proj, commit)],
-            forced=forced,
-            reason=reason,
-            message=f"bay: {action} {proj.name} {plan['env']} {commit[:12]}",
-            action=action,
-            read_receipts=read_receipts,
-            deploy=deploy,
-            say=say,
-            push=push,
-            code=code,
-            before=seen.get(str(plan.get("box_env"))),
-            prior_plan=prior,
-        ))
+        with contextlib.ExitStack() as compile_stack:
+            cache = planmod.CompiledCache(compile_stack)
+            if plan_id:
+                saved = planmod.load_saved(cx, plan_id)
+                plan = planmod.recheck(
+                    proj,
+                    saved,
+                    opts,
+                    read_receipts=seen,
+                    check_box=check_box,
+                    keep_compiled=cache,
+                )
+            else:
+                plan = planmod.make_plan(proj, opts, read_receipts=seen, keep_compiled=cache)
+            plan["fleet_sync"] = fleetsync.sync_record(cx.fleet_root, pulled)
+            prior = _save_plan(cx, plan)
+            forced = _gate(
+                plan,
+                force,
+                reason,
+                say,
+                cx=cx,
+                take_over=take_over,
+                allow_dirty=allow_dirty,
+                allow_older_bay=allow_older_bay,
+            )
+            commit = str(plan["wanted"]["commit"])
+            return _with_layout_notes(moved, _apply_plan(
+                cx,
+                plan,
+                [(proj, commit)],
+                forced=forced,
+                reason=reason,
+                message=f"bay: {action} {proj.name} {plan['env']} {commit[:12]}",
+                action=action,
+                read_receipts=read_receipts,
+                deploy=deploy,
+                say=say,
+                push=push,
+                code=code,
+                before=seen.get(str(plan.get("box_env"))),
+                prior_plan=prior,
+                compiled_cache=cache,
+            ))
 
 
 def _save_plan(cx: Context, plan: Mapping[str, Any]) -> bytes | None:
@@ -853,61 +883,73 @@ def up_env(
     with fleetsync.write_run(cx.fleet_root, "up", opts.env) as pulled:
         moved = _migrate_layout(cx, say)
         seen = _SeenReceipts(read_receipts)
-        if plan_id:
-            saved = planmod.load_saved(cx, plan_id)
-            plan = planmod.recheck_env(
-                cx, saved, opts, cwd=cwd, read_receipts=seen, check_box=check_box
+        with contextlib.ExitStack() as compile_stack:
+            cache = planmod.CompiledCache(compile_stack)
+            if plan_id:
+                saved = planmod.load_saved(cx, plan_id)
+                plan = planmod.recheck_env(
+                    cx,
+                    saved,
+                    opts,
+                    cwd=cwd,
+                    read_receipts=seen,
+                    check_box=check_box,
+                    keep_compiled=cache,
+                )
+            else:
+                plan = planmod.make_env_plan(
+                    cx, opts, cwd=cwd, read_receipts=seen, keep_compiled=cache
+                )
+            plan["fleet_sync"] = fleetsync.sync_record(cx.fleet_root, pulled)
+            prior = _save_plan(cx, plan)
+            if not plan["projects"] and not plan.get("box_env"):
+                raise BayError(
+                    f"no project has [deploy.{plan['env']}], so there is nothing to deploy",
+                    code=ErrorCode.NOT_FOUND,
+                )
+            forced = _gate(
+                plan,
+                force,
+                reason,
+                say,
+                cx=cx,
+                take_over=take_over,
+                allow_dirty=allow_dirty,
+                allow_older_bay=allow_older_bay,
             )
-        else:
-            plan = planmod.make_env_plan(cx, opts, cwd=cwd, read_receipts=seen)
-        plan["fleet_sync"] = fleetsync.sync_record(cx.fleet_root, pulled)
-        prior = _save_plan(cx, plan)
-        if not plan["projects"] and not plan.get("box_env"):
-            raise BayError(
-                f"no project has [deploy.{plan['env']}], so there is nothing to deploy",
-                code=ErrorCode.NOT_FOUND,
-            )
-        forced = _gate(
-            plan,
-            force,
-            reason,
-            say,
-            cx=cx,
-            take_over=take_over,
-            allow_dirty=allow_dirty,
-            allow_older_bay=allow_older_bay,
-        )
-        if not plan["projects"]:
-            return _with_layout_notes(moved, _apply_route_plan(
+            if not plan["projects"]:
+                return _with_layout_notes(moved, _apply_route_plan(
+                    cx,
+                    plan,
+                    forced=forced,
+                    cwd=cwd,
+                    read_receipts=read_receipts,
+                    deploy=deploy,
+                    say=say,
+                    push=push,
+                    prior_plan=prior,
+                    compiled_cache=cache,
+                ))
+            members = [
+                (planmod.load_project(cx, p["name"], cwd=cwd, fetch=False), str(p["wanted"]["commit"]))
+                for p in plan["projects"]
+            ]
+            return _with_layout_notes(moved, _apply_plan(
                 cx,
                 plan,
+                members,
                 forced=forced,
-                cwd=cwd,
+                reason=reason,
+                message=f"bay: up {plan['env']} ({len(members)} projects)",
+                action="up",
                 read_receipts=read_receipts,
                 deploy=deploy,
                 say=say,
                 push=push,
+                before=seen.get(str(plan.get("box_env"))),
                 prior_plan=prior,
+                compiled_cache=cache,
             ))
-        members = [
-            (planmod.load_project(cx, p["name"], cwd=cwd, fetch=False), str(p["wanted"]["commit"]))
-            for p in plan["projects"]
-        ]
-        return _with_layout_notes(moved, _apply_plan(
-            cx,
-            plan,
-            members,
-            forced=forced,
-            reason=reason,
-            message=f"bay: up {plan['env']} ({len(members)} projects)",
-            action="up",
-            read_receipts=read_receipts,
-            deploy=deploy,
-            say=say,
-            push=push,
-            before=seen.get(str(plan.get("box_env"))),
-            prior_plan=prior,
-        ))
 
 
 def _apply_plan(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -915,6 +957,27 @@ def _apply_plan(*args: Any, **kwargs: Any) -> dict[str, Any]:
     written = Written()
     with box_guard(), unwind_on_error(written):
         return _apply_plan_steps(*args, written=written, **kwargs)
+
+
+def _can_reuse_compiled(
+    cache: planmod.CompiledCache | None,
+    members: list[tuple[planmod.ProjectRef, str]],
+    env: str,
+    frozen_changed: bool,
+    moves: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """True when the scratch fleet compiled during planning matches the written locks."""
+    if cache is None or cache.compiled is None or cache.compiled.result is None:
+        return False
+    if frozen_changed or len(cache.pins) != len(members):
+        return False
+    for proj, commit in members:
+        if cache.pins.get(proj.name) != commit:
+            return False
+        move = moves.get(proj.name)
+        if move is not None and cache.boxes.get(proj.name, {}).get(env) != move["to"]:
+            return False
+    return True
 
 
 def _apply_plan_steps(
@@ -934,6 +997,7 @@ def _apply_plan_steps(
     before: list[dict[str, Any]] | None = None,
     prior_plan: bytes | None = None,
     written: Written | None = None,
+    compiled_cache: planmod.CompiledCache | None = None,
 ) -> dict[str, Any]:
     """Steps 2 to 8 of ``bay up`` for the projects of an accepted plan.
 
@@ -995,12 +1059,14 @@ def _apply_plan_steps(
     env_set = set(_env_boxes(cx, box_env))
     locks: dict[str, dict[str, Any]] = {}
     previous_by: dict[str, dict[str, Any] | None] = {}
+    frozen_changed = False
     # The services file before this up's compile: the old pins' build containers.
     old_data, _ = planmod.current_services(cx)
     for proj, commit in members:
         lock = copy.deepcopy(proj.lock)
         envs = lock.setdefault("envs", {})
         record = dict(envs.get(env, {}))
+        was_frozen = bool(record.get("frozen"))
         old_pin = lockfile.env_pin(proj.lock, env)
         previous = record.get("previous")
         if old_pin and old_pin != commit:
@@ -1044,6 +1110,8 @@ def _apply_plan_steps(
         if previous is not None:
             record["previous"] = previous
         freeze_note = _freeze(proj, record, commit, rollback=action == "rollback")
+        if bool(record.get("frozen")) != was_frozen:
+            frozen_changed = True
         if freeze_note:
             say(f"note: {freeze_note}")
         envs[env] = record
@@ -1051,11 +1119,17 @@ def _apply_plan_steps(
         locks[proj.name] = lock
         previous_by[proj.name] = previous
 
-    # 3. compile into the fleet. The scratch fleet stays until the deploy
-    # has finished: the deploy copies config files from its files/.
+    # 3. compile into the fleet. Reuse the scratch fleet from make_plan() when
+    # no compile input changed (no freeze/thaw or pin drift); otherwise recompile.
+    # The scratch fleet stays until the deploy finishes (files/ for config copies).
     failure: str | None = None
     first = members[0][0]
-    with planmod.compiled_fleet(cx, cwd=first.cwd) as comp:
+    with contextlib.ExitStack() as compile_local:
+        if _can_reuse_compiled(compiled_cache, members, env, frozen_changed, moves):
+            assert compiled_cache is not None and compiled_cache.compiled is not None
+            comp = compiled_cache.compiled
+        else:
+            comp = compile_local.enter_context(planmod.compiled_fleet(cx, cwd=first.cwd))
         if comp.result is None:
             raise BayError(
                 "compile failed after the lock was written:\n  " + "\n  ".join(comp.errors)
@@ -1171,7 +1245,14 @@ def _apply_plan_steps(
     # Results are per box (:func:`box_results`): a member is ok only when the run
     # did not fail and its own box wrote an ok receipt for this fleet commit.
     run_failed = failure is not None
-    hosts, map_problem = box_names(cx, box_env)
+    if (
+        box_names is _DEFAULT_BOX_NAMES
+        and compiled_cache is not None
+        and box_env in compiled_cache.host_maps
+    ):
+        hosts, map_problem = compiled_cache.host_maps[box_env], None
+    else:
+        hosts, map_problem = box_names(cx, box_env)
     unread = unreadable_boxes(
         entries, hosts, cx, box_env, only=set(scope["boxes"]) if read_hosts else None
     )
@@ -1530,6 +1611,7 @@ def _apply_route_steps(
     push: bool,
     prior_plan: bytes | None = None,
     written: Written | None = None,
+    compiled_cache: planmod.CompiledCache | None = None,
 ) -> dict[str, Any]:
     """Apply a route-only plan: compile, commit, claim, deploy the ingress box env, push.
 
@@ -1557,7 +1639,16 @@ def _apply_route_steps(
         unstage=[approval_path] if approval_path.is_file() else [],
         again=again_command(cx, "up", env, None),
     )
-    with planmod.compiled_fleet(cx, cwd=cwd) as comp:
+    with contextlib.ExitStack() as compile_local:
+        if (
+            compiled_cache is not None
+            and compiled_cache.compiled is not None
+            and compiled_cache.compiled.result is not None
+            and not compiled_cache.pins
+        ):
+            comp = compiled_cache.compiled
+        else:
+            comp = compile_local.enter_context(planmod.compiled_fleet(cx, cwd=cwd))
         if comp.result is None:
             raise BayError("compile failed:\n  " + "\n  ".join(comp.errors))
         services = _write_services(cx, comp.result.text())
@@ -1892,6 +1983,9 @@ def box_names(cx: Context, box_env: str) -> tuple[dict[str, list[str]] | None, s
     then cannot judge per box (:func:`env_wide_results`).
     """
     return scopemod.host_map(cx, box_env)
+
+
+_DEFAULT_BOX_NAMES = box_names
 
 
 def env_wide_results(
@@ -2888,6 +2982,8 @@ def env_status(
     now: datetime | None = None,
     same_settings: bool | None = None,
     track: str = "branch",
+    order: planmod.CodeOrder | None = None,
+    no_input_change: Collection[str] = (),
 ) -> tuple[str, str]:
     """``(status word, reason)`` for one env.
 
@@ -2943,7 +3039,10 @@ def env_status(
         return "drift", "the box receipt differs from the one bay up recorded"
     if wanted_commit and lock_commit and wanted_commit != lock_commit:
         wanted12, pin12 = wanted_commit[:12], lock_commit[:12]
-        runs_wanted = bool(commits) and all(c == wanted12 for c in (commits or {}).values())
+        runs_wanted = bool(commits) and all(
+            c == wanted12 or name in no_input_change
+            for name, c in (commits or {}).items()
+        )
         if same_settings is True:
             return _same_settings_status(
                 record,
@@ -2980,6 +3079,45 @@ def env_status(
             f"the project is at {wanted12}, the fleet pins {pin12}, and the box "
             "does not run it yet",
         )
+    if not in_fleet and lock_commit and commits:
+        pin12 = lock_commit[:12]
+        if order is not None:
+            lagging = sorted(
+                {
+                    c
+                    for name, c in commits.items()
+                    if c
+                    and c != pin12
+                    and name not in no_input_change
+                    and order(lock_commit, c) == "older"
+                }
+            )
+            if lagging:
+                if track == "branch" and not record.get("frozen"):
+                    return (
+                        "building",
+                        f"the fleet pins {pin12}, but the box still runs {', '.join(lagging)}; "
+                        "the image build is pending or held (bay build status)",
+                    )
+                return (
+                    "behind",
+                    f"the fleet pins {pin12}, but the box still runs {', '.join(lagging)}: "
+                    "run bay plan",
+                )
+        if track == "pin":
+            diff_commits = sorted(
+                {
+                    c
+                    for name, c in commits.items()
+                    if c and c != pin12 and name not in no_input_change
+                }
+            )
+            if diff_commits:
+                return (
+                    "behind",
+                    f"the fleet pins {pin12}, but the box runs {', '.join(diff_commits)} "
+                    '(track = "pin"): run bay plan',
+                )
     return "ok", "WANTED, PINNED and RUNNING agree"
 
 
@@ -3082,6 +3220,14 @@ def show(
                 for n, c in planmod.running_sources(cache[box_env], built, pin=code_pin).items()
                 if n in built
             }
+        code_order = None if proj.in_fleet else planmod._code_orderer(proj)
+        unchanged = (
+            planmod.no_input_change_containers(
+                proj, compiled, pinned_doc or wanted.doc, wanted.commit or lock_commit, code
+            )
+            if not proj.in_fleet and code
+            else set()
+        )
         status, why = env_status(
             record,
             lock_commit,
@@ -3091,6 +3237,8 @@ def show(
             in_fleet=proj.in_fleet,
             same_settings=same,
             track=bay_toml.track(pinned_doc or wanted.doc or {}, env),
+            order=code_order,
+            no_input_change=unchanged,
         )
         # The boxes a HALF record waits for, and the run that covers them (2.18.1).
         half: list[str] = []

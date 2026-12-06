@@ -401,7 +401,7 @@ def _detect_network(
     if not link_data:
         raise BayError(
             f"Interface '{interface}' not found on host",
-            hint=f"Try --interface with a different name. Run 'ip link' on the host to list interfaces.",
+            hint="Try --interface with a different name. Run 'ip link' on the host to list interfaces.",
         )
     mac = link_data[0].get("address", "")
 
@@ -602,7 +602,7 @@ def inspect(
 
         # ── Rich output ────────────────────────────────────────────
         if existing and not drifts:
-            console.success(f"network.yml is up to date — no drift detected")
+            console.success("network.yml is up to date — no drift detected")
         elif drifts:
             drift_table = Table(title="Drift Detected", border_style="yellow")
             drift_table.add_column("Field", style="bold")

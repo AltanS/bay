@@ -211,7 +211,7 @@ def list_alerts(
             }
         )
 
-    if as_json:
+    if console.want_json(as_json):
         import json
 
         typer.echo(json.dumps({"alerts": rows, "recipient_count": len(selected)}, indent=2))

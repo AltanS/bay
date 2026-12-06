@@ -32,6 +32,11 @@ def is_json_mode() -> bool:
     return _json_mode
 
 
+def want_json(local_flag: bool = False) -> bool:
+    """Return True when either a command's ``--json`` or root ``bay --json`` is set."""
+    return bool(local_flag or _json_mode)
+
+
 def is_yes_mode() -> bool:
     return _yes_mode
 

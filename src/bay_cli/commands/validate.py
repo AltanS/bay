@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 
@@ -474,12 +475,20 @@ def _validate_inventory(root: Path, env: str, result: ValidationResult) -> None:
 
 # ── Schema validation ───────────────────────────────────────────────────
 
+@functools.lru_cache(maxsize=1)
 def _load_schema() -> dict[str, Any]:
     """Load the services.yml JSON schema from package data."""
     schema_path = Path(__file__).parent.parent / "schemas" / "services.schema.json"
     if not schema_path.is_file():
         raise BayError(f"Schema file not found: {schema_path}")
     return json.loads(schema_path.read_text())
+
+
+@functools.lru_cache(maxsize=1)
+def _services_validator() -> Any:
+    from jsonschema import Draft202012Validator
+
+    return Draft202012Validator(_load_schema())
 
 
 def _validate_services_schema(
@@ -492,8 +501,6 @@ def _validate_services_schema(
     Returns the plain-dict version of services data for use by later checks,
     or None if services.yml was not found / not parsed.
     """
-    from jsonschema import Draft202012Validator, ValidationError
-
     console.header("Service Schema")
 
     # Find services.yml in parsed files
@@ -509,12 +516,10 @@ def _validate_services_schema(
         result.warn("services.yml  not found or not parsed, skipping schema validation")
         return None
 
-    schema = _load_schema()
-
     # Convert ruamel CommentedMap to plain dict for jsonschema
     plain_data = _to_plain(services_data)
 
-    validator = Draft202012Validator(schema)
+    validator = _services_validator()
     errors = sorted(validator.iter_errors(plain_data), key=lambda e: list(e.path))
 
     if not errors:
@@ -669,10 +674,10 @@ def _validate_expose_host_ack(
                 continue
             result.fail(
                 f"{rel_path}  accessory '{name}' sets expose: host without "
-                f"expose_host_ack: true. " + _why + "Add "
-                f"'expose_host_ack: true' next to 'expose: host' to record "
-                f"that you accept the bypass, or use expose: loopback / "
-                f"gateway instead."
+                "expose_host_ack: true. " + _why + "Add "
+                "'expose_host_ack: true' next to 'expose: host' to record "
+                "that you accept the bypass, or use expose: loopback / "
+                "gateway instead."
             )
 
     services = data.get("services") or {}
@@ -689,10 +694,10 @@ def _validate_expose_host_ack(
                 continue
             result.fail(
                 f"{rel_path}  service '{name}' sets ports.expose: host "
-                f"without ports.expose_host_ack: true. " + _why + "Add "
-                f"'expose_host_ack: true' under 'ports:' to record that you "
-                f"accept the bypass, or drop the host binding and let Traefik "
-                f"front the service."
+                "without ports.expose_host_ack: true. " + _why + "Add "
+                "'expose_host_ack: true' under 'ports:' to record that you "
+                "accept the bypass, or drop the host binding and let Traefik "
+                "front the service."
             )
 
 
@@ -1110,11 +1115,6 @@ def _validate_cross_references(
             for name, svc in build_services.items()
             if svc["build"].get("strategy", "") in ("", "local")
         ]
-        non_local_build_services = [
-            name
-            for name, svc in build_services.items()
-            if svc["build"].get("strategy", "") in ("remote", "push", "registry")
-        ]
 
         # Per-service warning: registry + webhook won't auto-build
         # (remote/push strategies now support auto-builds via build server webhook)
@@ -1211,7 +1211,6 @@ def _validate_connectivity(
 
     services = services_data.get("services", {}) or {}
     accessories = services_data.get("accessories", {}) or {}
-    all_entries = {**services, **accessories}
 
     # ── Domain uniqueness ──────────────────────────────────────────────
     _check_domain_uniqueness(services, result)
@@ -2509,7 +2508,7 @@ def _validate_build_repos(root: Path, result: ValidationResult) -> None:
     """
     import tomllib
 
-    from bay_cli import bay_toml, lockfile
+    from bay_cli import lockfile
     from bay_cli.fleet import PROJECTS_DIR
 
     projects = root / PROJECTS_DIR
@@ -3493,6 +3492,10 @@ def validate(
             "resolve has since disappeared."
         ),
     ),
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output structured JSON instead of human-readable text."),
+    ] = False,
 ) -> None:
     """Validate configuration files before deploying.
 
@@ -3509,50 +3512,59 @@ def validate(
         bay validate --check-token-scope --check-webhook-health
         bay validate --check-config-age --region eu
     """
-    cx = context_from(ctx)
-    bay_dir, root = cx.framework_root, cx.fleet_root
+    json_out = console.want_json(as_json)
+    prev_json = console.is_json_mode()
+    if json_out and not prev_json:
+        console.set_json_mode(True)
+    try:
+        cx = context_from(ctx)
+        bay_dir, root = cx.framework_root, cx.fleet_root
 
-    if env is None:
-        env = _default_env(root)
+        if env is None:
+            env = _default_env(root)
 
-    result = run_validation(
-        root,
-        env,
-        bay_dir=bay_dir,
-        check_token_scope=check_token_scope,
-        check_webhook_health=check_webhook_health,
-        use_probe_cache=not no_probe_cache,
-    )
-
-    # ── Optional remote config-age check ────────────────────────────────
-    if check_config_age:
-        from bay_cli.commands.ops import _resolve_target_host
-        limit = _resolve_target_host(cx, region) if region else None
-        _check_config_age_remote(root, env, bay_dir, result, limit=limit)
-
-    # ── Summary ──────────────────────────────────────────────────────
-    console.header("Summary")
-
-    if console.is_json_mode():
-        console.emit_result(result.to_dict(), command="validate")
-        if result.total_issues:
-            raise typer.Exit(code=1)
-        return
-
-    total = len(result.passed) + len(result.failed) + len(result.warnings)
-    console.console.print(
-        f"  {len(result.passed)} passed, "
-        f"{len(result.failed)} failed, "
-        f"{len(result.warnings)} warnings "
-        f"({total} checks)"
-    )
-    console.console.print()
-
-    if result.total_issues:
-        console.error(
-            f"{result.total_issues} issue{'s' if result.total_issues != 1 else ''} found. "
-            "Fix the above before deploying."
+        result = run_validation(
+            root,
+            env,
+            bay_dir=bay_dir,
+            check_token_scope=check_token_scope,
+            check_webhook_health=check_webhook_health,
+            use_probe_cache=not no_probe_cache,
         )
-        raise typer.Exit(code=1)
-    else:
-        console.success("All validation checks passed!")
+
+        # ── Optional remote config-age check ────────────────────────────────
+        if check_config_age:
+            from bay_cli.commands.ops import _resolve_target_host
+
+            limit = _resolve_target_host(cx, region) if region else None
+            _check_config_age_remote(root, env, bay_dir, result, limit=limit)
+
+        # ── Summary ──────────────────────────────────────────────────────
+        console.header("Summary")
+
+        if json_out:
+            console.emit_result(result.to_dict(), command="validate")
+            if result.total_issues:
+                raise typer.Exit(code=1)
+            return
+
+        total = len(result.passed) + len(result.failed) + len(result.warnings)
+        console.console.print(
+            f"  {len(result.passed)} passed, "
+            f"{len(result.failed)} failed, "
+            f"{len(result.warnings)} warnings "
+            f"({total} checks)"
+        )
+        console.console.print()
+
+        if result.total_issues:
+            console.error(
+                f"{result.total_issues} issue{'s' if result.total_issues != 1 else ''} found. "
+                "Fix the above before deploying."
+            )
+            raise typer.Exit(code=1)
+        else:
+            console.success("All validation checks passed!")
+    finally:
+        if json_out and not prev_json:
+            console.set_json_mode(prev_json)

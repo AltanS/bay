@@ -58,10 +58,10 @@ import shutil
 import tempfile
 import tomllib
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from functools import partial
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,7 @@ from bay_cli.fleet import (
     LockTooNew,
     lock_version_message,
 )
+from bay_cli.utils.atomic import atomic_write_text
 
 PLAN_VERSION = 1
 PLANS_DIR = "plans"
@@ -548,6 +549,17 @@ class Compiled:
         if not path.exists():
             path.write_text(self.result.text())
         return path
+
+
+@dataclass
+class CompiledCache:
+    """Keep the scratch fleet and host maps from planning alive for ``bay up``."""
+
+    stack: ExitStack
+    compiled: Compiled | None = None
+    pins: dict[str, str] = field(default_factory=dict)
+    boxes: dict[str, dict[str, str]] = field(default_factory=dict)
+    host_maps: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
 
 def _mount_sources(doc: Mapping[str, Any]) -> list[str]:
@@ -2077,6 +2089,101 @@ class CodeStatus:
     keep: list[str] = field(default_factory=list)
 
 
+def no_input_change_containers(
+    proj: ProjectRef,
+    compiled_data: Mapping[str, Any],
+    doc: Mapping[str, Any] | None,
+    wanted_commit: str | None,
+    running_commits_map: Mapping[str, str | None],
+) -> set[str]:
+    """Build containers whose running commit -> wanted commit touched no build input.
+
+    Uses ``bay_reconcile.pushinputs`` with the same rules as the webhook
+    receiver and ``rebuild.sh`` (``build.paths.include``, ``exclude``, or a
+    narrower ``context``). Only returns a container when path filtering or a
+    narrower context is configured, ``git diff --name-only --no-renames``
+    succeeds, and neither build inputs nor ``bay.toml`` / mounted files changed.
+    """
+    if proj.in_fleet or not wanted_commit or not running_commits_map:
+        return set()
+    from bay_cli.compiler import _repo_mount_paths
+    from bay_reconcile import pushinputs
+
+    repo = proj.checkout
+    wanted_full = gitrepo.resolve_commit(repo, wanted_commit)
+    if wanted_full is None and proj.repo:
+        found = reposource.find_commit(proj.cx.fleet_root, proj.repo, wanted_commit, cwd=proj.cwd)
+        if found.path and found.commit:
+            repo, wanted_full = found.path, found.commit
+    if wanted_full is None:
+        return set()
+
+    own_files = {proj.toml_path}
+    if isinstance(doc, Mapping):
+        own_files.update(_repo_mount_paths(dict(doc), proj.toml_path))
+
+    services = compiled_data.get("services") or {}
+    accessories = compiled_data.get("accessories") or {}
+    diff_cache: dict[str, list[str] | None] = {}
+    unchanged: set[str] = set()
+
+    for name, running in running_commits_map.items():
+        if not running or running == wanted_full[:12]:
+            continue
+        entry = services.get(name) or accessories.get(name)
+        if not isinstance(entry, Mapping):
+            continue
+        build = entry.get("build")
+        if not isinstance(build, Mapping):
+            continue
+        paths = build.get("paths") if isinstance(build.get("paths"), Mapping) else {}
+        include = list(paths.get("include") or [])
+        exclude = list(paths.get("exclude") or [])
+        context = pushinputs.clean_dir(str(build.get("context") or ""))
+        dockerfile = str(build.get("dockerfile") or "")
+        if not include and not exclude and not context:
+            continue
+        if running not in diff_cache:
+            run_full = gitrepo.resolve_commit(repo, running)
+            if run_full is None or gitrepo.is_ancestor(repo, run_full, wanted_full) is not True:
+                diff_cache[running] = None
+            else:
+                out = gitrepo._out(
+                    repo,
+                    "-c",
+                    "core.quotepath=off",
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    f"{run_full}..{wanted_full}",
+                )
+                diff_cache[running] = (
+                    [line for line in out.splitlines() if line] if out is not None else None
+                )
+        changed = diff_cache[running]
+        if changed is None:
+            continue
+        if any(
+            f in own_files
+            or any(f.startswith(m.rstrip("/") + "/") for m in own_files if m.endswith("/"))
+            for f in changed
+        ):
+            continue
+        try:
+            hits = pushinputs.input_files(
+                changed,
+                include=include,
+                exclude=exclude,
+                context=context,
+                dockerfile=dockerfile,
+            )
+        except (pushinputs.PatternError, re.error):
+            continue
+        if not hits:
+            unchanged.add(name)
+    return unchanged
+
+
 def code_status(
     commits: Mapping[str, str | None],
     *,
@@ -2088,6 +2195,7 @@ def code_status(
     frozen: Mapping[str, Any] | None = None,
     order: CodeOrder | None = None,
     force_code: bool = False,
+    no_input_change: Collection[str] = (),
 ) -> CodeStatus:
     """Code against config.
 
@@ -2143,6 +2251,12 @@ def code_status(
             if where == "newer":
                 out.keep.append(name)
             elif where == "older":
+                if name in no_input_change:
+                    info.append(
+                        f"{name}: no build input changed between {known[name]} and {target} "
+                        "(running image stays)"
+                    )
+                    continue
                 # bay up points :latest at the WANTED image (_code_targets), so
                 # the plan says so: a held build, or a build not deployed yet.
                 steps.append(
@@ -2908,6 +3022,7 @@ def _compile_and_diff(
     check_box: BoxCheck | None,
     fleet_doc: Mapping[str, Any],
     scope_of: ScopeOf | None = None,
+    keep_compiled: CompiledCache | None = None,
 ) -> _Diff:
     """Compile the fleet copy, diff it against PINNED, check secrets and (``--remote``) the box.
 
@@ -2918,7 +3033,13 @@ def _compile_and_diff(
     from bay_cli import secrets_check
 
     out = _Diff()
-    with compiled_fleet(cx, pins, cwd=cwd, boxes=boxes) as comp:
+    with ExitStack() as local_stack:
+        target_stack = keep_compiled.stack if keep_compiled is not None else local_stack
+        comp = target_stack.enter_context(compiled_fleet(cx, pins, cwd=cwd, boxes=boxes))
+        if keep_compiled is not None:
+            keep_compiled.compiled = comp
+            keep_compiled.pins = dict(pins)
+            keep_compiled.boxes = {k: dict(v) for k, v in boxes.items()}
         blockers.extend(comp.errors)
         notes.extend(comp.notes)
         notes.extend(comp.uncommitted)
@@ -3115,8 +3236,19 @@ def add_run_blockers(
             }
         )
     dead: list[dict[str, Any]] = []
+    plan_scope = plan.get("scope")
+    target_boxes: set[str] | None = (
+        set(plan_scope["boxes"])
+        if scopemod.is_limited(plan_scope) and plan_scope.get("boxes")
+        else None
+    )
     holder = foreign_claim(
-        cx, {b for b in box_envs if b}, str(plan["plan_id"]), now=now, dead=dead
+        cx,
+        {b for b in box_envs if b},
+        str(plan["plan_id"]),
+        now=now,
+        dead=dead,
+        scoped_boxes=target_boxes,
     )
     for d in dead:
         plan.setdefault("notes", []).append(
@@ -3146,6 +3278,7 @@ def foreign_claim(
     *,
     now: datetime | None = None,
     dead: list[dict[str, Any]] | None = None,
+    scoped_boxes: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """The newest fresh claim of another run on ``box_envs``, or None.
 
@@ -3156,7 +3289,10 @@ def foreign_claim(
     A record whose ``claimed_run`` is this process's is its own (not counted). One
     that this machine can prove is gone (:func:`bay_cli.fleetsync.claim_state`:
     same machine, same pid namespace, the pid gone or reused) is not counted
-    and is appended to ``dead``. Every other fresh pending record counts.
+    and is appended to ``dead``. When ``scoped_boxes`` is given, a pending claim
+    whose ``half_boxes`` cover only disjoint boxes in the same env does not
+    block (whole-env claims without ``half_boxes`` still cover every box of the
+    env and block). Every other fresh pending record counts.
     ``claimed_by`` is never compared.
     """
     from datetime import timedelta
@@ -3184,6 +3320,11 @@ def foreign_claim(
             box_env = (boxes.get(box) or {}).get("env") if isinstance(box, str) else None
             if box_env not in box_envs:
                 continue
+            if scoped_boxes is not None:
+                env_box_list = scopemod.env_boxes(boxes, str(box_env))
+                claimed_boxes = set(lockfile.half_boxes(record, env_box_list))
+                if claimed_boxes and not (claimed_boxes & scoped_boxes):
+                    continue
             state = fleetsync.claim_state(record)
             if state == fleetsync.CLAIM_OWN:
                 continue
@@ -3276,6 +3417,7 @@ def make_plan(
     *,
     read_receipts: ReceiptReader | None = None,
     check_box: BoxCheck | None = None,
+    keep_compiled: CompiledCache | None = None,
 ) -> dict[str, Any]:
     """Build the plan body, then its id, approval and verdict. Does not save it."""
     check_data_mode(opts.data)
@@ -3365,8 +3507,11 @@ def make_plan(
             check_box=check_box,
             fleet_doc=proj.fleet,
             scope_of=scope_of,
+            keep_compiled=keep_compiled,
         )
     scoped = diff.scope or scope_of(None, diff.steps)
+    if keep_compiled is not None and scoped.maps:
+        keep_compiled.host_maps.update(scoped.maps)
     notes.extend(scoped.notes)
     half_note = half_plan_note(proj, env, place.box, place.box_env, scoped.scope)
     if half_note is not None:
@@ -3502,6 +3647,11 @@ def project_code(
         if name in built
     }
     track = bay_toml.track(wanted.doc, env)
+    unchanged = (
+        no_input_change_containers(proj, diff.wanted_data, wanted.doc, wanted.commit, commits)
+        if track == "branch" and opts.code_order and not adopt_pending(proj, env, wanted.commit)
+        else set()
+    )
     code = code_status(
         commits,
         project=proj.name,
@@ -3515,6 +3665,7 @@ def project_code(
         if opts.code_order and not adopt_pending(proj, env, wanted.commit)
         else None,
         force_code=opts.force_code,
+        no_input_change=unchanged,
     )
     explained = {str(s["container"]) for s in diff.steps if s["container"]}
     diff.steps.extend(
@@ -3738,6 +3889,7 @@ def make_env_plan(
     cwd: Path | None = None,
     read_receipts: ReceiptReader | None = None,
     check_box: BoxCheck | None = None,
+    keep_compiled: CompiledCache | None = None,
 ) -> dict[str, Any]:
     """One plan for every project that has ``[deploy.<env>]``: ``bay plan <env>`` in a fleet.
 
@@ -3848,7 +4000,17 @@ def make_env_plan(
     diff = _Diff()
     if route_only:
         diff = _route_only_diff(
-            cx, opts, env, cwd, current, running, blockers, notes, check_box, fleet_doc
+            cx,
+            opts,
+            env,
+            cwd,
+            current,
+            running,
+            blockers,
+            notes,
+            check_box,
+            fleet_doc,
+            keep_compiled=keep_compiled,
         )
     elif members and not any(w.problems for _, w in members):
         diff = _compile_and_diff(
@@ -3868,6 +4030,7 @@ def make_env_plan(
             notes=notes,
             check_box=check_box,
             fleet_doc=fleet_doc,
+            keep_compiled=keep_compiled,
         )
     # Code against config, per project, as the one-project plan does it.
     keep: list[str] = []
@@ -3965,6 +4128,8 @@ def _route_only_diff(
     notes: list[str],
     check_box: BoxCheck | None,
     fleet_doc: Mapping[str, Any],
+    *,
+    keep_compiled: CompiledCache | None = None,
 ) -> _Diff:
     """The diff of a route-only plan: the whole fleet at its pins against PINNED.
 
@@ -3990,6 +4155,7 @@ def _route_only_diff(
         notes=notes,
         check_box=check_box,
         fleet_doc=fleet_doc,
+        keep_compiled=keep_compiled,
     )
     owned = sorted({str(s["project"]) for s in diff.steps if s.get("project")})
     if owned:
@@ -4057,11 +4223,7 @@ def approval_file(cx: Context, plan_id: str) -> Path:
 
 def save(cx: Context, plan: Mapping[str, Any]) -> Path:
     path = plan_file(cx, str(plan["plan_id"]))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(plan, indent=2) + "\n")
-    tmp.replace(path)
-    return path
+    return atomic_write_text(path, json.dumps(plan, indent=2) + "\n")
 
 
 def load_saved(cx: Context, plan_id: str) -> dict[str, Any]:
@@ -4105,7 +4267,8 @@ def approve(cx: Context, plan_id: str, reason: str) -> Path:
     if body_sha256(saved) != saved.get("plan_sha256"):
         raise BayError(f"plan {plan_id} was changed after it was saved")
     path = approval_file(cx, plan_id)
-    path.write_text(
+    return atomic_write_text(
+        path,
         json.dumps(
             {
                 "plan_id": plan_id,
@@ -4115,9 +4278,8 @@ def approve(cx: Context, plan_id: str, reason: str) -> Path:
             },
             indent=2,
         )
-        + "\n"
+        + "\n",
     )
-    return path
 
 
 def _lock_shas(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -4238,6 +4400,7 @@ def recheck(
     *,
     read_receipts: ReceiptReader | None = None,
     check_box: BoxCheck | None = None,
+    keep_compiled: CompiledCache | None = None,
 ) -> dict[str, Any]:
     """Plan again with the saved plan's env, commit and checks. Mark it stale when it moved.
 
@@ -4270,7 +4433,13 @@ def recheck(
         # The saved plan's scope: a plan made with --all-boxes is checked with it.
         all_boxes=opts.all_boxes or saved_all_boxes(saved),
     )
-    fresh = make_plan(proj, again, read_receipts=read_receipts, check_box=check_box)
+    fresh = make_plan(
+        proj,
+        again,
+        read_receipts=read_receipts,
+        check_box=check_box,
+        keep_compiled=keep_compiled,
+    )
     _absorb_migration(proj.cx, saved, fresh)
     fresh["stale"] = stale_reasons(saved, fresh)
     decide(fresh)
@@ -4285,6 +4454,7 @@ def recheck_env(
     cwd: Path | None = None,
     read_receipts: ReceiptReader | None = None,
     check_box: BoxCheck | None = None,
+    keep_compiled: CompiledCache | None = None,
 ) -> dict[str, Any]:
     """:func:`recheck` for a whole-environment plan: each project at its saved commit."""
     _refuse_remove_plan(saved)
@@ -4303,7 +4473,13 @@ def recheck_env(
     )
     ats = {p["name"]: p["wanted"]["commit"] for p in saved["projects"] if p["wanted"]["commit"]}
     fresh = make_env_plan(
-        cx, again, ats=ats, cwd=cwd, read_receipts=read_receipts, check_box=check_box
+        cx,
+        again,
+        ats=ats,
+        cwd=cwd,
+        read_receipts=read_receipts,
+        check_box=check_box,
+        keep_compiled=keep_compiled,
     )
     _absorb_migration(cx, saved, fresh)
     fresh["stale"] = stale_reasons(saved, fresh)

@@ -147,12 +147,17 @@ def init_project(
     box: str | None = None,
     domain: str | None = None,
     toml_path: str | None = None,
+    local: bool = False,
 ) -> dict[str, Any]:
     """Register the app in the fleet: write ``projects/<name>/bay.lock``, commit the fleet.
 
     ``toml_path`` is relative to the repo root (a monorepo keeps one bay.toml
     per app). By default it is ``bay.toml`` at the repo root. The lock
     records ``repo`` (the origin URL) and ``toml_path``.
+
+    With ``local=True``, a repo with no ``origin`` remote is still accepted:
+    the lock records its local ``file://`` URI with a warning so a user can
+    test Bay locally without pushing to a remote first.
 
     With no file at that path, draft one and write it (``drafted`` is true).
     With a file there, read it, change nothing in it and register what it
@@ -173,11 +178,20 @@ def init_project(
     if not gitrepo.is_repo(cx.fleet_root) or gitrepo.head(cx.fleet_root) is None:
         raise BayError(f"the fleet {cx.fleet_root} is not a git repo with a commit")
     repo_url = gitrepo.remote_url(root)
+    used_local = False
+    local_warnings: list[str] = []
     if repo_url is None:
-        raise BayError(
-            f"{root} has no origin remote",
-            hint="Bay finds the repo by its origin URL. Give the repo an origin remote "
-            "and push it, then run bay init again.",
+        if not local:
+            raise BayError(
+                f"{root} has no origin remote",
+                hint="Bay finds the repo by its origin URL. Give the repo an origin remote "
+                "and push it, or pass --local to register a local-only repo, then run bay init again.",
+            )
+        repo_url = root.resolve().as_uri()
+        used_local = True
+        local_warnings.append(
+            f"no origin remote: recorded local path {repo_url} in the lock "
+            "(this machine only; add an origin remote before deploying from another machine)"
         )
 
     layout.ensure_for_write(cx.fleet_root)
@@ -215,7 +229,15 @@ def init_project(
 
     if existing is not None:
         return _register_existing(
-            cx, fleet_doc, existing, root=root, rel=rel, repo_url=repo_url, lock_file=lock_file
+            cx,
+            fleet_doc,
+            existing,
+            root=root,
+            rel=rel,
+            repo_url=repo_url,
+            lock_file=lock_file,
+            used_local=used_local,
+            extra_warnings=local_warnings,
         )
 
     boxes = fleet_doc.get("boxes") or {}
@@ -246,7 +268,7 @@ def init_project(
     toml_file.write_text(text)
     lockfile.write(lock_file, raw)
     fleet_commit = _commit_lock(cx, lock_file, project)
-    warnings: list[str] = []
+    warnings: list[str] = list(local_warnings)
     if not hints.dockerfile:
         warnings.append("no Dockerfile: add one, or set image in bay.toml")
     return {
@@ -258,6 +280,7 @@ def init_project(
         "toml_path": rel,
         "fleet_commit": fleet_commit,
         "drafted": True,
+        "local": used_local,
         "env": env,
         "box": chosen_box,
         "domain": chosen_domain,
@@ -299,12 +322,14 @@ def _register_existing(
     rel: str,
     repo_url: str,
     lock_file: Path,
+    used_local: bool = False,
+    extra_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Write the lock for a bay.toml that is already there. The file is never touched."""
     project = str(doc["name"])
     lockfile.write(lock_file, lockfile.new_lock(project, repo=repo_url, toml_path=rel))
     fleet_commit = _commit_lock(cx, lock_file, project)
-    warnings: list[str] = []
+    warnings: list[str] = list(extra_warnings or [])
     if not gitrepo.is_tracked(root, rel) or gitrepo.path_dirty(root, rel):
         warnings.append(
             f"{rel} is untracked or has uncommitted changes: bay plan reads the committed "
@@ -327,6 +352,7 @@ def _register_existing(
         "toml_path": rel,
         "fleet_commit": fleet_commit,
         "drafted": False,
+        "local": used_local,
         "env": None,
         "box": None,
         "domain": None,

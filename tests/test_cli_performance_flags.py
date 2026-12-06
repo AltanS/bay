@@ -96,7 +96,8 @@ def test_run_playbook_sets_mitogen_strategy(tmp_path):
 
 
 def test_run_playbook_without_mitogen_sets_no_strategy(tmp_path):
-    env = _run(_bay_dir(tmp_path, mitogen=False))
+    with patch("importlib.util.find_spec", return_value=None):
+        env = _run(_bay_dir(tmp_path, mitogen=False))
     assert "ANSIBLE_STRATEGY" not in env
 
 
@@ -129,7 +130,8 @@ def test_strategy_line_names_mitogen(tmp_path, capsys):
 
 
 def test_strategy_line_reports_missing_mitogen(tmp_path, capsys):
-    _run(_bay_dir(tmp_path, mitogen=False))
+    with patch("importlib.util.find_spec", return_value=None):
+        _run(_bay_dir(tmp_path, mitogen=False))
     out = capsys.readouterr().out
     assert "strategy: linear (mitogen unavailable)" in out
 

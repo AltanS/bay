@@ -27,6 +27,7 @@ from pathlib import Path
 
 from bay_cli.context import package_root
 from bay_cli.errors import BayError
+from bay_cli.utils.atomic import atomic_write_text
 
 SKILL_NAME = "bay"
 MANIFEST_VERSION = 1
@@ -148,11 +149,8 @@ def load_manifest() -> dict[str, dict[str, str]]:
 
 def save_manifest(installs: dict[str, dict[str, str]]) -> None:
     path = manifest_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"version": MANIFEST_VERSION, "skill": SKILL_NAME, "installs": dict(sorted(installs.items()))}
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 # ── actions ─────────────────────────────────────────────────────────────────
@@ -177,8 +175,7 @@ def _write(path: Path, text: str, *, force: bool) -> tuple[str, str]:
         return "refused", "the file has no bay-skill stamp; move it away first"
     if state == "edited" and not force:
         return "refused", "the file was edited by hand; pass --force to overwrite"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    atomic_write_text(path, text)
     return "written", state
 
 

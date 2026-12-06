@@ -72,18 +72,19 @@ def missing(
     """
     from bay_cli import secrets_check
 
+    json_out = console.want_json(as_json)
     cx = context_from(ctx)
     try:
         found = secrets_check.missing_secrets(cx, env)
     except secrets_check.SecretsUncheckable as exc:
         reason = f"cannot check: {exc}"
-        if as_json:
+        if json_out:
             print(json.dumps({"env": env, "checked": False, "warning": reason, "missing": []}, indent=2))
         else:
             console.warning(reason)
         return
 
-    if as_json:
+    if json_out:
         print(json.dumps(
             {"env": env, "checked": True, "warning": None,
              "missing": [m.to_dict() for m in found]},

@@ -109,7 +109,9 @@ def box_host(cx: Context, env: str, box: str) -> tuple[str, list[str]]:
     return hosts[0], sorted(mapping[hosts[0]])
 
 
-def busy_claim(cx: Context, env: str) -> dict[str, Any] | None:
+def busy_claim(
+    cx: Context, env: str, *, boxes: set[str] | None = None
+) -> dict[str, Any] | None:
     """The fresh claim of a ``bay up`` on box env ``env``, or None.
 
     :func:`bay_cli.plan.foreign_claim`: a claim this machine can prove dead
@@ -117,7 +119,7 @@ def busy_claim(cx: Context, env: str) -> dict[str, Any] | None:
     """
     from bay_cli import plan as planmod
 
-    return planmod.foreign_claim(cx, {env}, "")
+    return planmod.foreign_claim(cx, {env}, "", scoped_boxes=boxes)
 
 
 def busy_message(holder: dict[str, Any]) -> str:
@@ -307,12 +309,13 @@ def upgrade(
     from bay_cli.commands import ops
     from bay_cli.commands.output import routed_output
 
+    json_out = console.want_json(as_json)
     cx = context_from(ctx)
     doc = _doc(env, box, None, [])
     offset = log_offset(log)
     try:
-        with routed_output(as_json, log) as say:
-            if not as_json:
+        with routed_output(json_out, log) as say:
+            if not json_out:
                 console.show_banner(cx, subtitle=f"Host upgrade → {env} / {box}")
             ops._fleet_gate(
                 ctx, cx, "host upgrade", env,
@@ -322,7 +325,7 @@ def upgrade(
             ops._validate_env(env, cx.fleet_root)
             host, on_host = box_host(cx, env, box)
             doc.update({"host": host, "boxes_on_host": on_host})
-            holder = busy_claim(cx, env)
+            holder = busy_claim(cx, env, boxes=set(on_host) if on_host else {box})
             if holder is not None:
                 raise HostUpgradeError(
                     busy_message(holder),
@@ -359,14 +362,14 @@ def upgrade(
             }
         )
         doc.update(getattr(exc, "extra", {}) or {})
-        if not as_json:
+        if not json_out:
             if log is not None:
                 # The redirect is undone: the terminal gets the summary.
                 print_summary([f"bay host upgrade: FAILED ({doc['reason']})", *recap_lines(log, offset)])
             raise
         typer.echo(json.dumps(doc, indent=2))
         raise typer.Exit(exc.exit_code) from None
-    if as_json:
+    if json_out:
         typer.echo(json.dumps(doc, indent=2))
     elif log is not None:
         typer.echo("\n".join([_render(doc), *recap_lines(log, offset)]))

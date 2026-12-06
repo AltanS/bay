@@ -296,7 +296,7 @@ def add(
         f"[bold]Region '{region_name}' added successfully.[/bold]",
         "",
         "Next steps:",
-        f"  1. Create DNS records:",
+        "  1. Create DNS records:",
         f"     [dim]*.{region_name}.{domain_base} -> {server_ip}[/dim]",
     ]
 

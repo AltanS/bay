@@ -95,7 +95,7 @@ def status(ctx: typer.Context, as_json: _JsonOpt = False) -> None:
         # Nothing to be in step with (or bay never pushes it): clean is enough.
         ok = clean and not st.unreachable
     doc["clean"] = clean
-    if as_json:
+    if console.want_json(as_json):
         typer.echo(json.dumps(doc, indent=2))
     else:
         typer.echo(_render_status(doc, st, ok))

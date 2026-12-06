@@ -40,7 +40,7 @@ def validate(
     from bay_cli import bay_toml
 
     violations = bay_toml.validate_file(path)
-    if json_output or console.is_json_mode():
+    if console.want_json(json_output):
         typer.echo(
             json.dumps(
                 {"ok": not violations, "violations": [v.to_dict() for v in violations]},

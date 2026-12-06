@@ -358,8 +358,16 @@ def status_document(
     """The ``bay status --json`` document (``schemas/status.schema.json``)."""
     boxes: list[dict[str, Any]] = []
     if remote:
-        for name in [env] if env else list_envs(cx):
-            boxes.extend(fetch_receipts(cx, name, run=run))
+        envs = [env] if env else list_envs(cx)
+        if len(envs) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(len(envs), 8)) as pool:
+                for entries in pool.map(lambda name: fetch_receipts(cx, name, run=run), envs):
+                    boxes.extend(entries)
+        else:
+            for name in envs:
+                boxes.extend(fetch_receipts(cx, name, run=run))
     return {
         "status_version": STATUS_VERSION,
         "framework": framework_state(cx),

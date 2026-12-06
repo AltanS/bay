@@ -190,8 +190,7 @@ def load_lock(path: Path, fleet_root: Path) -> Lock:
     found = newer_lock_version(raw)
     if found is not None:
         raise FleetError([lock_version_message(rel, found)])
-    schema = json.loads(LOCK_SCHEMA_PATH.read_text())
-    problems = sorted(set(bay_toml.schema_violations(raw, schema)))
+    problems = sorted(set(bay_toml.schema_violations_for(raw, LOCK_SCHEMA_PATH)))
     if problems:
         raise FleetError([f"{rel}: {v}" for v in problems])
     stem = path.parent.name
@@ -226,8 +225,7 @@ def load_lock(path: Path, fleet_root: Path) -> Lock:
 
 def validate_fleet(doc: dict[str, Any]) -> list[Violation]:
     """Every violation in a parsed bay.fleet.toml, sorted."""
-    schema = json.loads(FLEET_SCHEMA_PATH.read_text())
-    found = set(bay_toml.schema_violations(doc, schema))
+    found = set(bay_toml.schema_violations_for(doc, FLEET_SCHEMA_PATH))
     boxes = doc.get("boxes") if isinstance(doc.get("boxes"), dict) else {}
     default_box = doc.get("default_box")
     if isinstance(default_box, str) and boxes and default_box not in boxes:

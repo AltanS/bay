@@ -405,7 +405,7 @@ def expand_domain(
         values = region_vars.get(region)
         if not values or not names.issubset(values):
             continue
-        candidate = _TEMPLATE_VAR_RE.sub(lambda m: values[m.group(1)], domain)
+        candidate = _TEMPLATE_VAR_RE.sub(lambda m, vals=values: vals[m.group(1)], domain)
         if candidate not in expanded:
             expanded.append(candidate)
     return expanded or [domain]
@@ -564,7 +564,7 @@ def _render_table(results: list[CheckResult], *, indent: str = "  ") -> None:
     labels = [display_label(r) for r in results]
     width = max([_LABEL_MIN_WIDTH, *(len(s) for s in labels)]) if labels else _LABEL_MIN_WIDTH
 
-    for r, label in zip(results, labels):
+    for r, label in zip(results, labels, strict=True):
         padded = f"{label:<{width}s}"
         if r.gated:
             # Not a pass. Traefik answered; the app was never reached.
@@ -684,7 +684,7 @@ def _render_grouped(
                 f"{'' if len(theirs) == 1 else 's'}, none failing."
             )
 
-    summary = _render_totals(results)
+    _render_totals(results)
 
     mine_summary = summarize(mine)
     if mine_summary["failed"]:

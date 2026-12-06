@@ -1,10 +1,12 @@
 """Vault management commands."""
 
+from __future__ import annotations
+
 import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 import yaml
@@ -13,21 +15,109 @@ from bay_cli import ansible, console
 from bay_cli.context import Context, context_from
 from bay_cli.errors import BayError
 
+if TYPE_CHECKING:
+    from bay_cli import fleetsync
+
 app = typer.Typer(help="Manage encrypted secrets (ansible-vault).")
 
 
-def _vault_file(cx: Context, env: str, file: Optional[str]) -> str:
+def _vault_file(cx: Context, env: str, file: str | None) -> str:
     if file:
         # Resolved here, against where the operator is: Ansible runs in the fleet.
         return str(Path(file).resolve())
     return str(cx.secrets_file(env))
 
 
+def _prepare_vault_sync(cx: Context, *, offline: bool = False) -> fleetsync.State | None:
+    """Check fleet git sync state before modifying a vault file.
+
+    Non-git fleets return None. Diverged fleets are refused because encrypted
+    vault files cannot be merged by hand. A fleet that is only behind its
+    remote is fast-forwarded cleanly before editing.
+    """
+    from bay_cli import fleetsync
+
+    if fleetsync.where(cx.fleet_root) == fleetsync.NOT_GIT:
+        return None
+    st = fleetsync.state(cx.fleet_root, fetch=not offline)
+    if not st.is_git:
+        return None
+    if st.diverged:
+        raise fleetsync.SyncError(
+            fleetsync.diverged_message(st),
+            reason=fleetsync.REASON_DIVERGED,
+            next_cmd="bay fleet push",
+        )
+    if st.unreachable:
+        console.warning(f"Fleet remote unreachable ({st.unreachable}); editing local vault only.")
+    elif st.behind and not st.ahead and not st.not_toplevel:
+        with fleetsync.run_lock(cx.fleet_root, "vault"):
+            pulled = fleetsync.fast_forward(cx.fleet_root)
+            console.info(pulled.line())
+    return st
+
+
+def _finalize_vault_sync(
+    cx: Context,
+    env: str,
+    vault_file: Path,
+    st: fleetsync.State | None,
+    *,
+    commit: bool,
+    no_push: bool,
+) -> None:
+    """Commit/push the updated vault file with ``--commit``, or print a git reminder."""
+    if st is None:
+        return
+    try:
+        rel = vault_file.resolve().relative_to(cx.fleet_root.resolve())
+    except ValueError:
+        return
+    from bay_cli import fleetsync, gitrepo
+
+    dirty = gitrepo._out(cx.fleet_root, "status", "--porcelain=v1", "--", rel.as_posix())
+    if not (dirty and dirty.strip()):
+        return
+    if commit:
+        with fleetsync.run_lock(cx.fleet_root, "vault"):
+            sha = gitrepo.commit_paths(cx.fleet_root, [vault_file], f"bay: update {env} vault")
+            console.success(f"Committed {rel} ({sha[:12]})")
+            if not no_push and not st.no_remote and not st.not_toplevel and st.upstream is not None:
+                done = fleetsync.push_with_rebase(cx.fleet_root, attempts=1)
+                if done.pushed:
+                    console.success(f"Pushed fleet commit {sha[:12]} to {st.upstream}")
+                else:
+                    console.warning(
+                        f"Vault commit {sha[:12]} was not pushed ({done.problem}); "
+                        "run `bay fleet push`."
+                    )
+    else:
+        console.info(
+            f"Vault file {rel} has uncommitted changes in the fleet repo. "
+            "Commit and push it (or pass --commit next time), then run `bay fleet push`."
+        )
+
+
 @app.command()
 def edit(
     ctx: typer.Context,
     env: str = typer.Argument(..., help="Target environment."),
-    file: Optional[str] = typer.Option(None, "--file", "-f", help="Vault file path."),
+    file: str | None = typer.Option(None, "--file", "-f", help="Vault file path."),
+    commit: Annotated[
+        bool,
+        typer.Option(
+            "--commit",
+            help="Commit (and push if remote) the updated vault file in the fleet repo.",
+        ),
+    ] = False,
+    no_push: Annotated[
+        bool,
+        typer.Option("--no-push", help="With --commit: commit locally without pushing."),
+    ] = False,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="Skip fetching the fleet remote before editing."),
+    ] = False,
 ) -> None:
     """Edit encrypted secrets in $EDITOR (decrypt, edit, re-encrypt).
 
@@ -44,14 +134,17 @@ def edit(
         bay vault edit eu --file group_vars/eu/secrets.yml
     """
     cx = context_from(ctx)
-    ansible.vault_cmd("edit", _vault_file(cx, env, file), bay_dir=cx.framework_root)
+    st = _prepare_vault_sync(cx, offline=offline)
+    target = _vault_file(cx, env, file)
+    ansible.vault_cmd("edit", target, bay_dir=cx.framework_root)
+    _finalize_vault_sync(cx, env, Path(target), st, commit=commit, no_push=no_push)
 
 
 @app.command()
 def view(
     ctx: typer.Context,
     env: str = typer.Argument(..., help="Target environment."),
-    file: Optional[str] = typer.Option(None, "--file", "-f", help="Vault file path."),
+    file: str | None = typer.Option(None, "--file", "-f", help="Vault file path."),
 ) -> None:
     """View encrypted secrets (read-only, no temp files).
 
@@ -67,7 +160,7 @@ def view(
 def encrypt(
     ctx: typer.Context,
     env: str = typer.Argument(..., help="Target environment."),
-    file: Optional[str] = typer.Option(None, "--file", "-f", help="Vault file path."),
+    file: str | None = typer.Option(None, "--file", "-f", help="Vault file path."),
 ) -> None:
     """Encrypt a plaintext secrets file in place.
 
@@ -83,7 +176,7 @@ def encrypt(
 def decrypt(
     ctx: typer.Context,
     env: str = typer.Argument(..., help="Target environment."),
-    file: Optional[str] = typer.Option(None, "--file", "-f", help="Vault file path."),
+    file: str | None = typer.Option(None, "--file", "-f", help="Vault file path."),
 ) -> None:
     """Decrypt a secrets file in place — leaves PLAINTEXT on disk.
 
@@ -119,10 +212,25 @@ def set_key(
     ctx: typer.Context,
     env: str = typer.Argument(..., help="Target environment."),
     key: str = typer.Argument(..., help="Secret key name."),
-    value: Optional[str] = typer.Argument(
+    value: str | None = typer.Argument(
         None,
         help="Secret value. OMIT IT and pipe the value on stdin instead.",
     ),
+    commit: Annotated[
+        bool,
+        typer.Option(
+            "--commit",
+            help="Commit (and push if remote) the updated vault file in the fleet repo.",
+        ),
+    ] = False,
+    no_push: Annotated[
+        bool,
+        typer.Option("--no-push", help="With --commit: commit locally without pushing."),
+    ] = False,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="Skip fetching the fleet remote before editing."),
+    ] = False,
 ) -> None:
     """Set one secret key non-interactively (decrypt, modify, re-encrypt).
 
@@ -166,6 +274,7 @@ def set_key(
         )
 
     cx = context_from(ctx)
+    st = _prepare_vault_sync(cx, offline=offline)
     bay_dir = cx.framework_root
     vault_file = Path(_vault_file(cx, env, None))
 
@@ -211,3 +320,4 @@ def set_key(
         console.success(f"Set secret '{key}' in {vault_file}")
     finally:
         tmp_path.unlink(missing_ok=True)
+    _finalize_vault_sync(cx, env, vault_file, st, commit=commit, no_push=no_push)

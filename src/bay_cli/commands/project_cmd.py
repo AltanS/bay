@@ -228,11 +228,17 @@ def _echo_json(doc: Any) -> None:
 
 
 def _json_error(exc: BayError, extra: dict[str, Any] | None = None) -> None:
-    doc: dict[str, Any] = {"error": str(exc), "hint": exc.hint, "code": exc.code.value}
+    doc: dict[str, Any] = {
+        "ok": False,
+        "error": str(exc),
+        "hint": exc.hint,
+        "code": exc.code.value,
+    }
     if isinstance(exc, FleetSelectionError):
         doc.update(exc.json_doc())
     if extra is not None:
         doc.update(extra)
+    doc["ok"] = False
     _echo_json(doc)
     raise typer.Exit(exc.exit_code)
 
@@ -319,6 +325,13 @@ def init(
             "Default: bay.toml at the repo root.",
         ),
     ] = None,
+    local: Annotated[
+        bool,
+        typer.Option(
+            "--local",
+            help="Allow a local git repo with no origin remote (records a machine-local file:// URI in bay.lock).",
+        ),
+    ] = False,
     as_json: _JsonOpt = False,
 ) -> None:
     """Register this app repo in the fleet. Draft a bay.toml if it has none.
@@ -339,20 +352,26 @@ def init(
     """
     from bay_cli.project_init import existing_identity, init_project
 
-    here = fleet_dir_above(Path.cwd())
-    if here is not None:
-        raise BayError(
-            f"this is a fleet folder ({here}); bay init drafts a bay.toml in an app repo",
-            hint="For an app that lives in the fleet, write projects/<name>/bay.toml "
-            "(see docs/layout-scenarios.md).",
+    json_out = console.want_json(as_json)
+    try:
+        here = fleet_dir_above(Path.cwd())
+        if here is not None:
+            raise BayError(
+                f"this is a fleet folder ({here}); bay init drafts a bay.toml in an app repo",
+                hint="For an app that lives in the fleet, write projects/<name>/bay.toml "
+                "(see docs/layout-scenarios.md).",
+            )
+        identity = existing_identity(Path.cwd(), toml_path)
+        # The verb's --fleet wins over the fleet line of bay.toml.
+        cx = fleet_context(ctx, fleet or (identity[1] if identity else None))
+        result = init_project(
+            cx, Path.cwd(), name=name, box=box, domain=domain, toml_path=toml_path, local=local
         )
-    identity = existing_identity(Path.cwd(), toml_path)
-    # The verb's --fleet wins over the fleet line of bay.toml.
-    cx = fleet_context(ctx, fleet or (identity[1] if identity else None))
-    result = init_project(
-        cx, Path.cwd(), name=name, box=box, domain=domain, toml_path=toml_path
-    )
-    if as_json:
+    except BayError as exc:
+        if not json_out:
+            raise
+        _json_error(exc)
+    if json_out:
         _echo_json(result)
         return
     if result["drafted"]:
@@ -412,14 +431,15 @@ def run_adopt(
     """``bay toml move <name> --to repo`` (and its alias ``bay adopt``): run and print."""
     from bay_cli import adopt as adoptmod
 
+    json_out = console.want_json(as_json)
     try:
         cx = fleet_context(ctx, None)
         result = adoptmod.adopt(cx, Path.cwd(), name, toml_path=toml_path, check=check)
     except BayError as exc:
-        if not as_json:
+        if not json_out:
             raise
         _json_error(exc)
-    if as_json:
+    if json_out:
         _echo_json(result)
         return
     verb = "would copy" if check else "copied"
@@ -454,13 +474,14 @@ def run_move_to_fleet(ctx: typer.Context, name: str, *, check: bool, as_json: bo
     """``bay toml move <name> --to fleet``: run and print."""
     from bay_cli import fleetsync, tomlmove
 
+    json_out = console.want_json(as_json)
     try:
         here = find_bay_toml(Path.cwd())
         _, fleet_name = _read_identity(here) if here else (None, None)
         cx = fleet_context(ctx, fleet_name, allow_cwd=True)
         result = tomlmove.move_to_fleet(cx, Path.cwd(), name, check=check)
     except BayError as exc:
-        if not as_json:
+        if not json_out:
             if isinstance(exc, fleetsync.SyncError):
                 # The exit code of bay up for the same refusal (41, 43, 45).
                 console.error(str(exc))
@@ -470,7 +491,7 @@ def run_move_to_fleet(ctx: typer.Context, name: str, *, check: bool, as_json: bo
             raise
         extra = {"reason": exc.reason} if isinstance(exc, fleetsync.SyncError) else None
         _json_error(exc, extra)
-    if as_json:
+    if json_out:
         _echo_json(result)
         return
     verb = "would copy" if check else "copied"
@@ -542,9 +563,10 @@ def plan(
     """
     from bay_cli import plan as planmod
 
+    json_out = console.want_json(as_json)
     try:
         planmod.check_data_mode(data)
-        with routed_output(as_json, log):
+        with routed_output(json_out, log):
             removal = _saved_remove(ctx, plan_id) if plan_id else None
             if removal is not None:
                 result = _plan_remove(removal)
@@ -594,10 +616,10 @@ def plan(
     except _Done:
         pass
     except BayError as exc:
-        if not as_json:
+        if not json_out:
             raise
         _json_error(exc)
-    if as_json:
+    if json_out:
         _echo_json(result)
     else:
         typer.echo(_render(result))
@@ -608,6 +630,7 @@ def approve(
     ctx: typer.Context,
     plan_id: Annotated[str, typer.Argument(help="The plan id that bay plan printed.")],
     reason: Annotated[str, typer.Option("--reason", help="Why the risky steps are fine.")] = "",
+    as_json: _JsonOpt = False,
 ) -> None:
     """Approve a saved plan with destructive or shared steps.
 
@@ -620,10 +643,20 @@ def approve(
     """
     from bay_cli import plan as planmod
 
-    here = find_bay_toml(Path.cwd())
-    _, fleet_name = _read_identity(here) if here else (None, None)
-    cx = fleet_context(ctx, fleet_name, allow_cwd=True)
-    path = planmod.approve(cx, plan_id, reason)
+    json_out = console.want_json(as_json)
+    try:
+        here = find_bay_toml(Path.cwd())
+        _, fleet_name = _read_identity(here) if here else (None, None)
+        cx = fleet_context(ctx, fleet_name, allow_cwd=True)
+        path = planmod.approve(cx, plan_id, reason)
+    except BayError as exc:
+        if not json_out:
+            raise
+        _json_error(exc)
+    if json_out:
+        record = json.loads(path.read_text())
+        _echo_json({"ok": True, **record, "path": str(path)})
+        return
     console.success(f"approved plan {plan_id} ({path.name})")
 
 
@@ -650,10 +683,11 @@ def _apply(
     from bay_cli import apply as applymod
     from bay_cli import plan as planmod
 
+    json_out = console.want_json(as_json)
     removed: dict[str, Any] | None = None
     try:
         planmod.check_data_mode(data)
-        with routed_output(as_json, log) as say:
+        with routed_output(json_out, log) as say:
             common: dict[str, Any] = {
                 "force": force,
                 "reason": reason,
@@ -702,11 +736,11 @@ def _apply(
     except _Done:
         pass
     except BayError as exc:
-        if not as_json:
+        if not json_out:
             raise
         _json_error(exc, _error_outcome(ctx, exc))
     except applymod.Refused as exc:
-        if as_json:
+        if json_out:
             doc = dict(exc.plan)
             doc.update(_error_outcome(ctx, BayError(str(exc))))
             doc["reason"] = exc.reason
@@ -717,7 +751,7 @@ def _apply(
             console.error(str(exc))
         raise typer.Exit(exc.exit_code) from None
     except applymod.DeployFailed as exc:
-        if as_json:
+        if json_out:
             _echo_json(exc.result)
         else:
             retry = _retry_deploy(exc.result)
@@ -743,10 +777,10 @@ def _apply(
     except KeyboardInterrupt as exc:
         # Ctrl-C. Before the box: the unwind ran. After: the lock stays pending,
         # and the same command repairs the stopped run. With --json: one document.
-        if not as_json:
+        if not json_out:
             raise
         doc = _error_outcome(ctx, exc)
-        doc.update({"error": "interrupted", "hint": None, "reason": "interrupted"})
+        doc.update({"ok": False, "error": "interrupted", "hint": None, "reason": "interrupted"})
         _echo_json(doc)
         raise typer.Exit(130) from None
     except Exception as exc:
@@ -754,7 +788,7 @@ def _apply(
         # it is still one JSON document, never only a traceback.
         from bay_cli.click_compat import ClickException, Exit
 
-        if not as_json or isinstance(exc, (Exit, ClickException)):
+        if not json_out or isinstance(exc, (Exit, ClickException)):
             raise
         wrapped = BayError(f"{type(exc).__name__}: {exc}")
         doc = _error_outcome(ctx, wrapped)
@@ -764,11 +798,11 @@ def _apply(
 
     unpushed = (removed or result).get("reason") == fleetsync.REASON_RECEIPT_UNPUSHED
     if removed is not None:
-        _report_remove(removed, as_json)
+        _report_remove(removed, json_out)
         if unpushed:
             raise typer.Exit(fleetsync.EXIT_RECEIPT_UNPUSHED)
         return
-    if as_json:
+    if json_out:
         _echo_json(result)
         if unpushed:
             raise typer.Exit(fleetsync.EXIT_RECEIPT_UNPUSHED)
@@ -1036,17 +1070,18 @@ def show(
     """
     from bay_cli import apply as applymod
 
+    json_out = console.want_json(as_json)
     if show_routes:
-        _show_routes(ctx, as_json, no_remote)
+        _show_routes(ctx, json_out, no_remote)
         return
     try:
         proj, _ = resolve(ctx, name)
         doc = applymod.show(proj, remote=not no_remote)
     except BayError as exc:
-        if not as_json:
+        if not json_out:
             raise
         _json_error(exc)
-    if as_json:
+    if json_out:
         _echo_json(doc)
     else:
         typer.echo(applymod.render_show(doc))
@@ -1057,6 +1092,7 @@ def _show_routes(ctx: typer.Context, as_json: bool, no_remote: bool) -> None:
     from bay_cli import plan as planmod
     from bay_cli import routes
 
+    json_out = console.want_json(as_json)
     here = find_bay_toml(Path.cwd())
     _, fleet_name = _read_identity(here) if here else (None, None)
     try:
@@ -1069,13 +1105,16 @@ def _show_routes(ctx: typer.Context, as_json: bool, no_remote: bool) -> None:
             try:
                 entries = planmod.default_receipt_reader(cx, env)
             except (BayError, OSError) as exc:
-                console.warning(f"cannot read the receipt of {env}: {exc}")
+                if json_out:
+                    typer.echo(f"warning: cannot read the receipt of {env}: {exc}", err=True)
+                else:
+                    console.warning(f"cannot read the receipt of {env}: {exc}")
         doc = routes.show_routes(fleet, pinned, entries, cx.fleet_root)
     except BayError as exc:
-        if not as_json:
+        if not json_out:
             raise
         _json_error(exc)
-    if as_json:
+    if json_out:
         _echo_json(doc)
     else:
         typer.echo(routes.render_show(doc))

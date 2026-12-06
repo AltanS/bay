@@ -57,7 +57,9 @@ def remove(
         bay --fleet ~/fleets/prod remove shop
         bay --fleet ~/fleets/prod remove shop --env staging
     """
+    from bay_cli import console
     from bay_cli import remove as removemod
+    from bay_cli.commands.output import routed_output
     from bay_cli.commands.project_cmd import (
         _echo_json,
         _json_error,
@@ -65,10 +67,10 @@ def remove(
         find_bay_toml,
         fleet_context,
     )
-    from bay_cli.commands.output import routed_output
 
+    json_out = console.want_json(as_json)
     try:
-        with routed_output(as_json, log):
+        with routed_output(json_out, log):
             here = find_bay_toml(Path.cwd())
             _, fleet_name = _read_identity(here) if here else (None, None)
             cx = fleet_context(ctx, fleet_name, allow_cwd=True)
@@ -84,10 +86,10 @@ def remove(
 
             planmod.save(cx, plan)
     except BayError as exc:
-        if not as_json:
+        if not json_out:
             raise
         _json_error(exc)
-    if as_json:
+    if json_out:
         _echo_json(plan)
     else:
         typer.echo(removemod.render_plan(plan))

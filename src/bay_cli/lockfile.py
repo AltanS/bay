@@ -30,8 +30,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -45,6 +43,7 @@ from bay_cli.fleet import (
     upgrade_lock,
 )
 from bay_cli.fleet import lock_file as _lock_file
+from bay_cli.utils.atomic import atomic_write_text
 
 
 class LockWriteError(Exception):
@@ -81,8 +80,7 @@ def sha256_of(path: Path) -> str | None:
 
 
 def problems(raw: dict[str, Any]) -> list[str]:
-    schema = json.loads(LOCK_SCHEMA_PATH.read_text())
-    return sorted({str(v) for v in bay_toml.schema_violations(raw, schema)})
+    return sorted({str(v) for v in bay_toml.schema_violations_for(raw, LOCK_SCHEMA_PATH)})
 
 
 def new_lock(name: str, *, repo: str | None, toml_path: str = "bay.toml") -> dict[str, Any]:
@@ -102,21 +100,7 @@ def write(path: Path, raw: dict[str, Any]) -> None:
     if found:
         raise LockWriteError("; ".join(found))
     text = json.dumps(raw, indent=2) + "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        raise
+    atomic_write_text(path, text, mode=0o644)
 
 
 def half_boxes(record: Mapping[str, Any], env_boxes: Iterable[str]) -> list[str]:

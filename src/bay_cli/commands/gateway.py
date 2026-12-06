@@ -755,7 +755,7 @@ def status(
         cidr = config.get("headscale_tailnet_cidr", ["100.64.0.0/10"])
         cidr_display = ", ".join(cidr) if isinstance(cidr, list) else str(cidr)
 
-        con.console.print(f"  Type:         [bold]headscale[/bold]")
+        con.console.print("  Type:         [bold]headscale[/bold]")
         con.console.print(f"  Server:       {domain}")
         con.console.print(f"  Tailnet CIDR: {cidr_display}")
 
@@ -766,15 +766,15 @@ def status(
             online = sum(1 for n in nodes if n.get("online", False))
             con.console.print(f"  Nodes:        {online} connected ({len(nodes)} total)")
         except (json.JSONDecodeError, BayError):
-            con.console.print(f"  Nodes:        [dim]unavailable[/dim]")
+            con.console.print("  Nodes:        [dim]unavailable[/dim]")
 
     elif gateway_type == "wireguard":
         allowed_ips = config.get("vpn_allowed_ips", [])
-        con.console.print(f"  Type:        [bold]wireguard[/bold]")
+        con.console.print("  Type:        [bold]wireguard[/bold]")
         if allowed_ips:
             con.console.print(f"  Allowed IPs: {', '.join(str(ip) for ip in allowed_ips)}")
         else:
-            con.console.print(f"  Allowed IPs: [dim]none configured[/dim]")
+            con.console.print("  Allowed IPs: [dim]none configured[/dim]")
 
     else:
         con.console.print(f"  Type: [bold]{gateway_type}[/bold]")
@@ -1852,7 +1852,7 @@ def delete_node(
         con.console.print(f"  IP:        {ip}")
         con.console.print(f"  Last seen: {last_seen}")
         con.console.print()
-        typer.confirm(f"Delete this node?", abort=True)
+        typer.confirm("Delete this node?", abort=True)
 
     try:
         backend.delete_node(node_id)
@@ -2027,7 +2027,6 @@ def route_approve(
             con.warning(f"Route {route} is not currently approved for {node_name}.")
             return
         approved.discard(route)
-        action = "Revoking"
     else:
         if route not in available:
             con.error(f"Route {route} is not available on {node_name}.")
@@ -2037,7 +2036,6 @@ def route_approve(
             con.info(f"Route {route} is already approved for {node_name}.")
             return
         approved.add(route)
-        action = "Approving"
 
     routes_csv = ",".join(sorted(approved))
     try:
@@ -2071,8 +2069,6 @@ def _read_stack_name(cx: Context) -> str:
 
 def _read_region(cx: Context, target_region: str | None) -> str:
     """Read region from consumer group_vars if available."""
-    import yaml
-
     if target_region:
         return target_region
 

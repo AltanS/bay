@@ -11,6 +11,7 @@ Exit codes: 0 written (or ``--check`` found no difference), 1 for a
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -45,34 +46,67 @@ def import_fleet(
         bool,
         typer.Option("--diff", help="With --check: print the full diff of each container."),
     ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print one JSON document."),
+    ] = False,
 ) -> None:
     """Import a fleet from today's YAML files into bay.fleet.toml, bay.toml files and lockfiles."""
     from bay_cli import importer
+    from bay_cli.commands.project_cmd import _json_error
 
-    if not fleet.is_dir():
-        raise BayError(f"{fleet} is not a directory")
-
-    if check:
-        _check(fleet, name, show_diff)
-        return
-
-    if out is None:
-        raise BayError(
-            "--out is required", hint="Pass an empty directory, or use --check to write nothing."
-        )
-    if out.resolve() == fleet.resolve() or fleet.resolve() in out.resolve().parents:
-        raise BayError(
-            f"{out} is inside the fleet it reads", hint="Write the new fleet to another directory."
-        )
-    if out.exists() and any(out.iterdir()):
-        raise BayError(f"{out} is not empty", hint="Pass an empty or new directory.")
+    json_out = console.want_json(as_json)
     try:
-        result = importer.import_fleet(fleet, name)
-    except importer.ImportError_ as exc:
-        for line in exc.lines:
-            typer.echo(line, err=True)
-        raise BayError("import failed") from None
-    result.write(out)
+        if not fleet.is_dir():
+            raise BayError(f"{fleet} is not a directory")
+
+        if check:
+            _check(fleet, name, show_diff, json_out=json_out)
+            return
+
+        if out is None:
+            raise BayError(
+                "--out is required",
+                hint="Pass an empty directory, or use --check to write nothing.",
+            )
+        if out.resolve() == fleet.resolve() or fleet.resolve() in out.resolve().parents:
+            raise BayError(
+                f"{out} is inside the fleet it reads",
+                hint="Write the new fleet to another directory.",
+            )
+        if out.exists() and any(out.iterdir()):
+            raise BayError(f"{out} is not empty", hint="Pass an empty or new directory.")
+        try:
+            result = importer.import_fleet(fleet, name)
+        except importer.ImportError_ as exc:
+            if not json_out:
+                for line in exc.lines:
+                    typer.echo(line, err=True)
+            err = BayError("import failed")
+            if json_out:
+                _json_error(err, {"errors": list(exc.lines)})
+            raise err from None
+        result.write(out)
+    except BayError as exc:
+        if not json_out:
+            raise
+        _json_error(exc)
+    if json_out:
+        typer.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "fleet": str(fleet),
+                    "out": str(out),
+                    "projects": len(result.projects),
+                    "resources": len(result.resources),
+                    "copies": len(result.copies),
+                    "report": result.report_lines(),
+                },
+                indent=2,
+            )
+        )
+        return
     for line in result.report_lines():
         typer.echo(line)
     console.success(
@@ -81,20 +115,56 @@ def import_fleet(
     )
 
 
-def _check(fleet: Path, name: str | None, show_diff: bool) -> None:
+def _check(fleet: Path, name: str | None, show_diff: bool, *, json_out: bool = False) -> None:
     from bay_cli import compiler, importer, roundtrip
+    from bay_cli.commands.project_cmd import _json_error
     from bay_cli.fleet import FleetError
 
     try:
         gate = roundtrip.run_gate(fleet, name=name)
     except importer.ImportError_ as exc:
-        for line in exc.lines:
-            typer.echo(line, err=True)
-        raise BayError("import failed") from None
+        if not json_out:
+            for line in exc.lines:
+                typer.echo(line, err=True)
+        err = BayError("import failed")
+        if json_out:
+            _json_error(err, {"errors": list(exc.lines)})
+        raise err from None
     except (FleetError, compiler.CompileError) as exc:
-        for line in exc.lines:
-            typer.echo(line, err=True)
-        raise BayError("the imported fleet does not compile") from None
+        if not json_out:
+            for line in exc.lines:
+                typer.echo(line, err=True)
+        err = BayError("the imported fleet does not compile")
+        if json_out:
+            _json_error(err, {"errors": list(exc.lines)})
+        raise err from None
+    if json_out:
+        typer.echo(
+            json.dumps(
+                {
+                    "ok": bool(gate.ok),
+                    "fleet": str(fleet),
+                    "containers": gate.containers,
+                    "unsupported": list(gate.unsupported),
+                    "diff_count": len(gate.diffs),
+                    "diffs": [
+                        {
+                            "box": d.box,
+                            "container": d.container,
+                            "keys": list(d.keys),
+                            **({"diff": d.diff} if show_diff else {}),
+                        }
+                        for d in gate.diffs
+                    ],
+                    "report": gate.imported.report_lines(),
+                    "summary": gate.summary_lines(),
+                },
+                indent=2,
+            )
+        )
+        if not gate.ok:
+            raise typer.Exit(1)
+        return
     for line in gate.imported.report_lines():
         typer.echo(line)
     for line in gate.summary_lines():

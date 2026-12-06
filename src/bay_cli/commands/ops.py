@@ -1207,7 +1207,7 @@ def _print_archive_zcat_hint(archive_dir: str, since: str) -> None:
     console.console.print(f"# To search archives since {since}, run:")
     console.console.print(f"zcat {archive_dir}*.log.gz \\")
     console.console.print(f"  | awk -v since='{since}' '$1 >= since' \\")
-    console.console.print(f"  | grep 'your-pattern'")
+    console.console.print("  | grep 'your-pattern'")
     console.console.print(
         "# Lines in the archive are Docker-prepended RFC 3339 timestamps;"
     )

@@ -18,6 +18,7 @@ from bay_cli.console.output import (
     set_json_mode,
     set_yes_mode,
     success,
+    want_json,
     warning,
 )
 from bay_cli.console.theme import BRAND, BRAND_BOLD, BRAND_DIM, SPINNER
@@ -41,5 +42,6 @@ __all__ = [
     "set_yes_mode",
     "show_banner",
     "success",
+    "want_json",
     "warning",
 ]
