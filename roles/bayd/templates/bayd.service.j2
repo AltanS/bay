@@ -1,0 +1,26 @@
+# {{ ansible_managed | default('Managed by Bay') }}
+[Unit]
+Description=Bay v3 Host Reconciliation Daemon (bayd)
+Documentation=https://github.com/AltanS/bay
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ bayd_service_user | default('root') }}
+Group={{ bayd_service_group | default('root') }}
+WorkingDirectory={{ bayd_install_dir }}
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH={{ bayd_install_dir }}
+EnvironmentFile=-/etc/bay/bayd.env
+ExecStart={{ bayd_python_bin | default('/usr/bin/python3') }} -m bayd --config /etc/bay/bayd.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths={{ bayd_state_dir }} {{ bayd_forensics_dir }} {{ bayd_receipts_dir | default('/var/lib/bay/receipts') }} /etc/bay /run /var/run
+
+[Install]
+WantedBy=multi-user.target

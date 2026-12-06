@@ -1,0 +1,58 @@
+---
+# Bay v3 host daemon (bayd) role defaults.
+# Opt-in per box/environment so existing v2 boxes adopt v3 incrementally
+# without touching or restarting any running application container.
+
+bayd_enabled: false
+
+# Network binding: prefers gateway_bind_ip (tailnet IP) when set, else loopback.
+bayd_port: 9443
+bayd_bind_ip: "{{ gateway_bind_ip | default('127.0.0.1', true) }}"
+
+# On-host paths
+bayd_install_dir: "/opt/{{ stack_name | default('bay') }}/.bayd"
+bayd_state_dir: /var/lib/bay/bayd
+bayd_receipts_dir: /var/lib/bay/receipts
+bayd_forensics_dir: /var/lib/bay/forensics
+bayd_env_dir: /etc/bay/env
+bayd_config_dir: /etc/bay/config
+
+# Identity and Docker label contract (matches Bay v2 defaults for zero-restart adoption)
+bayd_box_name: "{{ inventory_hostname | default('') }}"
+bayd_env: "{{ deploy_env | default('prod') }}"
+bayd_stack: "{{ stack_name | default('bay') }}"
+bayd_managed_label: bay.managed
+
+# Runtime
+bayd_python_bin: /usr/bin/python3
+bayd_service_user: root
+bayd_service_group: root
+
+# Authentication and manifest verification (fail-closed)
+# Supported values: "bearer", "tailnet", "both"
+bayd_auth_mode: "bearer"
+bayd_bearer_token: ""
+bayd_allowed_devices: []
+bayd_signing_public_key_b64: ""
+bayd_require_signed_manifests: false
+bayd_box_private_key_b64: ""
+bayd_github_webhook_secrets: {}
+
+# Daemon safety tuning
+bayd_auto_rollback_on_failure: true
+bayd_circuit_breaker_threshold: 3
+bayd_circuit_breaker_cooldown_seconds: 900
+bayd_max_log_lines: 200
+
+# Phase-2 toggle: install Traefik dynamic HTTP provider snippet pointing to bayd
+bayd_traefik_provider_enabled: false
+bayd_traefik_dynamic_dir: "{{ stack_dir | default('/opt/' ~ (stack_name | default('bay'))) }}/dynamic"
+bayd_traefik_poll_interval: "5s"
+
+# Optional Postgres continuous WAL archiving + PITR restore helpers
+bayd_pitr_wal_enabled: false
+bayd_pitr_wal_bucket: ""
+bayd_pitr_wal_prefix: "wal"
+bayd_pitr_wal_endpoint: ""
+bayd_pitr_wal_pg_container: "postgres"
+bayd_pitr_wal_pg_data_dir: "/var/lib/postgresql/data"

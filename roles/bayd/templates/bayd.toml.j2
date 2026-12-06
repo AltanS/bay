@@ -1,0 +1,45 @@
+# {{ ansible_managed | default('Managed by Bay') }}
+# Bay v3 host reconciliation daemon configuration (/etc/bay/bayd.toml)
+
+listen_host = {{ bayd_bind_ip | tojson }}
+listen_port = {{ bayd_port | int }}
+box_name = {{ bayd_box_name | default('') | tojson }}
+env = {{ bayd_env | default('prod') | tojson }}
+
+state_dir = {{ bayd_state_dir | tojson }}
+receipts_dir = {{ bayd_receipts_dir | default('/var/lib/bay/receipts') | tojson }}
+forensics_dir = {{ bayd_forensics_dir | tojson }}
+env_dir = {{ bayd_env_dir | default('/etc/bay/env') | tojson }}
+config_dir = {{ bayd_config_dir | default('/etc/bay/config') | tojson }}
+
+managed_label = {{ bayd_managed_label | default('bay.managed') | tojson }}
+stack = {{ bayd_stack | default('bay') | tojson }}
+
+require_signed_manifests = {{ 'true' if (bayd_require_signed_manifests | default(false) | bool) else 'false' }}
+allow_insecure_no_auth = false
+{% if bayd_signing_public_key_b64 | default('') | length > 0 %}
+signing_public_key_b64 = {{ bayd_signing_public_key_b64 | tojson }}
+{% endif %}
+{% if bayd_box_private_key_b64 | default('') | length > 0 %}
+box_private_key_b64 = {{ bayd_box_private_key_b64 | tojson }}
+{% endif %}
+{% if (bayd_auth_mode | default('bearer')) in ['bearer', 'both'] and (bayd_bearer_token | default('') | length > 0) %}
+bearer_token = {{ bayd_bearer_token | tojson }}
+{% endif %}
+{% if (bayd_auth_mode | default('bearer')) in ['tailnet', 'both'] and (bayd_allowed_devices | default([]) | length > 0) %}
+allowed_tailnet_devices = {{ bayd_allowed_devices | list | tojson }}
+{% else %}
+allowed_tailnet_devices = []
+{% endif %}
+
+auto_rollback_on_failure = {{ 'true' if (bayd_auto_rollback_on_failure | default(true) | bool) else 'false' }}
+circuit_breaker_threshold = {{ bayd_circuit_breaker_threshold | default(3) | int }}
+circuit_breaker_cooldown_seconds = {{ bayd_circuit_breaker_cooldown_seconds | default(900) | int }}
+max_log_lines = {{ bayd_max_log_lines | default(200) | int }}
+{% if bayd_github_webhook_secrets | default({}) | length > 0 %}
+
+[github_webhook_secrets]
+{% for repo_key, secret_val in (bayd_github_webhook_secrets | dictsort) %}
+{{ repo_key | tojson }} = {{ secret_val | tojson }}
+{% endfor %}
+{% endif %}

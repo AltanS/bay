@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# {{ ansible_managed | default('Managed by Bay') }}
+# PostgreSQL Point-in-Time Recovery (PITR) restore helper.
+#
+# Stages archived WAL segments and generates recovery configuration into an
+# isolated target directory (never overwrites a live PGDATA without explicit
+# operator action).
+set -euo pipefail
+
+WAL_BUCKET={{ bayd_pitr_wal_bucket | quote }}
+WAL_PREFIX={{ (bayd_pitr_wal_prefix | default('wal')) | quote }}
+WAL_ENDPOINT={{ (bayd_pitr_wal_endpoint | default('')) | quote }}
+PG_CONTAINER={{ (bayd_pitr_wal_pg_container | default('postgres')) | quote }}
+PG_DATA_DIR={{ (bayd_pitr_wal_pg_data_dir | default('/var/lib/postgresql/data')) | quote }}
+
+TARGET_TIME=""
+TARGET_DIR=""
+BASE_BACKUP=""
+DRY_RUN=0
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: bay-pg-pitr-restore.sh --target-dir <dir> [--target-time <RFC3339>] [--base-backup <tar.gz>] [--dry-run]
+
+Options:
+  --target-dir <dir>       Isolated staging directory for PITR recovery (required)
+  --target-time <RFC3339>  Recovery target timestamp (e.g. 2026-06-01T12:00:00Z); omits for latest
+  --base-backup <path>     Optional base backup archive to extract into --target-dir
+  --dry-run                Print planned commands without modifying files
+EOF
+    exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target-dir)
+            TARGET_DIR="${2:-}"
+            shift 2
+            ;;
+        --target-time)
+            TARGET_TIME="${2:-}"
+            shift 2
+            ;;
+        --base-backup)
+            BASE_BACKUP="${2:-}"
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        *)
+            echo "bay-pg-pitr-restore: unknown argument: $1" >&2
+            usage
+            ;;
+    esac
+done
+
+if [[ -z "${WAL_BUCKET}" ]]; then
+    echo "bay-pg-pitr-restore: bayd_pitr_wal_bucket is not configured" >&2
+    exit 1
+fi
+
+if [[ -z "${TARGET_DIR}" ]]; then
+    echo "bay-pg-pitr-restore: --target-dir is required" >&2
+    usage
+fi
+
+if [[ "${TARGET_DIR}" == "${PG_DATA_DIR}" ]]; then
+    echo "bay-pg-pitr-restore: refusing to stage directly into live PGDATA (${PG_DATA_DIR})" >&2
+    exit 1
+fi
+
+AWS_ARGS=()
+if [[ -n "${WAL_ENDPOINT}" ]]; then
+    AWS_ARGS+=(--endpoint-url "${WAL_ENDPOINT}")
+fi
+
+WAL_STAGE="${TARGET_DIR}/wal-archive"
+DATA_STAGE="${TARGET_DIR}/pgdata"
+SOURCE_URI="s3://${WAL_BUCKET}/${WAL_PREFIX#/}/"
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] Would sync WAL from ${SOURCE_URI} -> ${WAL_STAGE}"
+    if [[ -n "${BASE_BACKUP}" ]]; then
+        echo "[dry-run] Would extract base backup ${BASE_BACKUP} -> ${DATA_STAGE}"
+    fi
+    echo "[dry-run] Would write recovery.signal and postgresql.auto.conf in ${DATA_STAGE}"
+    echo "[dry-run] Target time: ${TARGET_TIME:-latest}"
+    echo "[dry-run] Reference container: ${PG_CONTAINER}"
+    exit 0
+fi
+
+mkdir -p "${WAL_STAGE}" "${DATA_STAGE}"
+chmod 0700 "${DATA_STAGE}"
+
+if [[ -n "${BASE_BACKUP}" ]]; then
+    if [[ ! -f "${BASE_BACKUP}" ]]; then
+        echo "bay-pg-pitr-restore: base backup not found: ${BASE_BACKUP}" >&2
+        exit 1
+    fi
+    tar -xzf "${BASE_BACKUP}" -C "${DATA_STAGE}"
+fi
+
+aws "${AWS_ARGS[@]}" s3 sync "${SOURCE_URI}" "${WAL_STAGE}/" --only-show-errors
+
+cat > "${DATA_STAGE}/postgresql.auto.conf" <<EOF
+restore_command = 'gzip -dc ${WAL_STAGE}/%f.gz > %p'
+recovery_target_action = 'promote'
+EOF
+
+if [[ -n "${TARGET_TIME}" ]]; then
+    echo "recovery_target_time = '${TARGET_TIME}'" >> "${DATA_STAGE}/postgresql.auto.conf"
+fi
+
+touch "${DATA_STAGE}/recovery.signal"
+chmod 0600 "${DATA_STAGE}/postgresql.auto.conf" "${DATA_STAGE}/recovery.signal"
+
+echo "bay-pg-pitr-restore: recovery staged in ${DATA_STAGE}"
+echo "Next steps:"
+echo "  1. Verify contents of ${DATA_STAGE}/postgresql.auto.conf"
+echo "  2. Stop ${PG_CONTAINER} during maintenance window and swap or mount ${DATA_STAGE} to verify recovery"

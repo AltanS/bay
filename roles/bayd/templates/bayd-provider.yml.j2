@@ -1,0 +1,12 @@
+# {{ ansible_managed | default('Managed by Bay') }}
+# Traefik v3 HTTP provider configuration for Bay v3 dynamic routing (bayd).
+# Installed only when bayd_traefik_provider_enabled is true; removed on rollback.
+providers:
+  http:
+    endpoint: "http://{{ bayd_bind_ip }}:{{ bayd_port }}/v1/traefik/config"
+    pollInterval: "{{ bayd_traefik_poll_interval | default('5s') }}"
+    pollTimeout: "5s"
+{% if bayd_bearer_token | default('') | length > 0 %}
+    headers:
+      Authorization: "Bearer {{ bayd_bearer_token }}"
+{% endif %}

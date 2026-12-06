@@ -46,6 +46,7 @@ the topic you need below.
 | [plan.md](plan.md) | The daily verbs of Bay v2: `bay init`, `plan`, `approve`, `up`, `show` and `rollback`, the plan JSON and its verdicts (exit 0, 10, 20, 30), the risk table and the lockfile deploy record. |
 | [deploy-receipt.md](deploy-receipt.md) | The receipt each box writes after a deploy, the `bay status --json` document, and the missing-secret check. Both JSON formats are versioned and stable. |
 | [rollout-playbook.md](rollout-playbook.md) | Multi-host deploy playbook — deploy order, port-drift recreation, and the post-deploy audit checklist. |
+| [v3-migration.md](v3-migration.md) | Zero-downtime v2-to-v3 server migration: opt-in `bayd` rollout, zero-restart container adoption, box-by-box cutover, and instant rollback to v2. |
 
 ## Operations
 

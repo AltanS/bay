@@ -379,3 +379,4 @@
     - { role: docker_monitor, tags: [monitoring], when: _rig_mode | default(true) | bool }
     - { role: cronjobs, tags: [cronjobs], when: _rig_mode | default(true) | bool }
     - { role: boot_safety, tags: [boot_safety], when: _rig_mode | default(true) | bool }
+    - { role: bayd, tags: [bayd], when: (bayd_enabled | default(false) | bool) or ('bayd' in ansible_run_tags) }

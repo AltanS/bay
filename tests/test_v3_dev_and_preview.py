@@ -281,7 +281,7 @@ def test_dev_and_preview_cli_commands(tmp_path: Path) -> None:
         ],
     )
     assert res_dev.exit_code == 0, res_dev.output
-    dev_data = json.loads(res_dev.output)
+    dev_data = json.loads(res_dev.stdout)
     assert dev_data["ok"] is True
     assert (out_dir / "compose.bay-dev.yml").is_file()
 
@@ -304,7 +304,7 @@ def test_dev_and_preview_cli_commands(tmp_path: Path) -> None:
         ],
     )
     assert res_up.exit_code == 0, res_up.output
-    up_data = json.loads(res_up.output)
+    up_data = json.loads(res_up.stdout)
     assert up_data["ok"] is True
     assert up_data["domain"] == "pr-7.preview.example.com"
 
@@ -325,7 +325,7 @@ def test_dev_and_preview_cli_commands(tmp_path: Path) -> None:
         ],
     )
     assert res_down.exit_code == 0, res_down.output
-    down_data = json.loads(res_down.output)
+    down_data = json.loads(res_down.stdout)
     assert down_data["ok"] is True
     assert down_data["targets"]["container"] == "shop-pr-7"
     assert down_data["targets"]["database"] == "shop_pr_7"

@@ -751,7 +751,7 @@ def test_v3_cli_commands_and_fast_import(tmp_path: Path) -> None:
     # bay v3 keys init --json
     res_keys = runner.invoke(root_app, ["v3", "keys", "init", "--fleet", str(fleet_dir), "--json"])
     assert res_keys.exit_code == 0, res_keys.output
-    parsed_keys = json.loads(res_keys.output)
+    parsed_keys = json.loads(res_keys.stdout)
     assert parsed_keys["ok"] is True
     assert parsed_keys["boxes"] == ["eu1", "eu2"]
 
@@ -763,9 +763,9 @@ def test_v3_cli_commands_and_fast_import(tmp_path: Path) -> None:
     )
     assert res_acl.exit_code == 0, res_acl.output
     assert out_acl.is_file()
-    assert json.loads(res_acl.output)["ok"] is True
+    assert json.loads(res_acl.stdout)["ok"] is True
 
     # bay v3 acl audit --json
     res_audit = runner.invoke(root_app, ["v3", "acl", "audit", "--fleet", str(fleet_dir), "--json"])
     assert res_audit.exit_code == 0, res_audit.output
-    assert json.loads(res_audit.output)["ok"] is True
+    assert json.loads(res_audit.stdout)["ok"] is True

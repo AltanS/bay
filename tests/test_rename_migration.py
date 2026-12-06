@@ -90,6 +90,8 @@ _POST_RENAME_SCRIPTS = {
     "bay-reboot-alert.sh",  # 2.19.0 pending reboot alert
     "bay-cert-alert.sh",  # certificate expiry alert
     "bay-backup-freshness.sh",  # 2.24.0 backup freshness check
+    "bay-pg-wal-archive.sh",  # 3.0.0 bayd Postgres WAL PITR archiving
+    "bay-pg-pitr-restore.sh",  # 3.0.0 bayd Postgres PITR restore helper
 }
 
 

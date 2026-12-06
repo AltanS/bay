@@ -6,7 +6,7 @@ import typer
 
 from bay_cli import console, fleet_line
 from bay_cli.commands import fleet_sync_cmd
-from bay_cli.commands import compile_cmd, fleet_cmd, host_cmd, import_cmd, project_cmd, remove_cmd, route_cmd, self_cmd, skill_cmd, toml_cmd
+from bay_cli.commands import compile_cmd, fleet_cmd, host_cmd, import_cmd, migrate_cmd, project_cmd, remove_cmd, route_cmd, self_cmd, skill_cmd, toml_cmd, v3_cmd
 from bay_cli.commands import alerts, backup, build, doctor, framework, gateway, healthcheck as healthcheck_cmd, ops, prune as prune_cmd, region, secret, server, service, test, validate, vault
 from bay_cli.context import GlobalOptions, package_root
 from bay_cli.errors import BayError, FleetSelectionError
@@ -199,6 +199,13 @@ app.add_typer(secret.app, name="secret", rich_help_panel="Utilities")
 
 # Test (top-level)
 app.command(rich_help_panel="Utilities")(test.test)
+
+# Bay v3 direct control plane, developer workflow, MCP server & v2->v3 migration
+app.add_typer(v3_cmd.v3_app, name="v3", rich_help_panel="Bay v3")
+app.add_typer(migrate_cmd.app, name="migrate", rich_help_panel="Bay v3")
+app.command("dev", rich_help_panel="Bay v3")(v3_cmd.dev_cmd)
+app.add_typer(v3_cmd.preview_app, name="preview", rich_help_panel="Bay v3")
+app.command("mcp", rich_help_panel="Bay v3")(v3_cmd.mcp_cmd)
 
 # Last: every verb that changes a fleet or a box prints `fleet: <name> (<path>)`
 # on stderr before it starts. Register new commands above this line.

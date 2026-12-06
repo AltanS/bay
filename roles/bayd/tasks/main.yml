@@ -1,0 +1,223 @@
+---
+# Bay v3 host daemon (bayd) installation and instant v2 rollback.
+#
+# Coexistence guarantee: enabling or disabling bayd NEVER stops, recreates, or
+# restarts any existing application container, and leaves v2 deploy receipts
+# and rebuild.sh completely untouched.
+
+- name: Install and configure bayd host daemon
+  when: bayd_enabled | bool
+  become: true
+  block:
+    - name: Ensure bayd installation directory exists
+      ansible.builtin.file:
+        path: "{{ bayd_install_dir }}"
+        state: directory
+        owner: root
+        group: "{{ bayd_service_group }}"
+        mode: "0750"
+
+    - name: Ensure /etc/bay configuration directory exists
+      ansible.builtin.file:
+        path: /etc/bay
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Ensure bayd secret env and config directories exist
+      ansible.builtin.file:
+        path: "{{ _bayd_dir.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ _bayd_dir.mode }}"
+      loop:
+        - {path: "{{ bayd_env_dir }}", mode: "0700"}
+        - {path: "{{ bayd_config_dir }}", mode: "0750"}
+        - {path: "{{ bayd_state_dir }}", mode: "0700"}
+        - {path: "{{ bayd_forensics_dir }}", mode: "0750"}
+      loop_control:
+        loop_var: _bayd_dir
+        label: "{{ _bayd_dir.path }}"
+
+    - name: Compute bayd package bundle marker
+      vars:
+        _bayd_pkg_files: >-
+          {{
+            (
+              query('ansible.builtin.fileglob', playbook_dir ~ '/src/bay_spec/*')
+              + query('ansible.builtin.fileglob', playbook_dir ~ '/src/bayd/*')
+              + query('ansible.builtin.fileglob', playbook_dir ~ '/src/bay_reconcile/*')
+            ) | sort
+          }}
+      ansible.builtin.set_fact:
+        _bayd_pkg_marker: >-
+          {{ (bay_version | default('dev')) ~ ' ' ~
+             (((_bayd_pkg_files | map('basename') | list)
+               ~ query('ansible.builtin.file', *_bayd_pkg_files))
+              | string | hash('sha256')) }}
+
+    - name: Read shipped bayd version marker on host
+      ansible.builtin.command:
+        argv:
+          - cat
+          - "{{ bayd_install_dir }}/.version"
+      register: _bayd_marker_on_host
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Ship bay_spec, bayd, and bay_reconcile packages when marker changed
+      when: >-
+        (_bayd_marker_on_host.stdout | default('') | trim)
+        != (_bayd_pkg_marker | trim)
+      vars:
+        _bayd_pkg_cache: >-
+          {{ lookup('ansible.builtin.env', 'XDG_CACHE_HOME')
+             | default(lookup('ansible.builtin.env', 'HOME') ~ '/.cache', true) }}/bay
+        _bayd_pkg_tar: >-
+          {{ _bayd_pkg_cache }}/bayd-bundle-{{ _bayd_pkg_marker | hash('sha1') }}.tar.gz
+      block:
+        - name: Ensure controller-side bayd package cache exists
+          ansible.builtin.file:
+            path: "{{ _bayd_pkg_cache }}"
+            state: directory
+            mode: "0700"
+          delegate_to: localhost
+          become: false
+          check_mode: false
+          changed_when: false
+
+        - name: Pack bay_spec, bayd, and bay_reconcile without __pycache__
+          ansible.builtin.shell:
+            executable: /bin/bash
+            cmd: |
+              set -euo pipefail
+              tmp={{ (_bayd_pkg_tar ~ '.' ~ inventory_hostname ~ '.tmp') | quote }}
+              trap 'rm -f "$tmp"' EXIT
+              tar '--exclude=__pycache__' '--exclude=*.pyc' -czf "$tmp" \
+                -C {{ (playbook_dir ~ '/src') | quote }} bay_spec bayd bay_reconcile
+              mv -f "$tmp" {{ _bayd_pkg_tar | quote }}
+            creates: "{{ _bayd_pkg_tar }}"
+          delegate_to: localhost
+          become: false
+          check_mode: false
+          changed_when: false
+
+        - name: Unpack bayd package bundle on host
+          ansible.builtin.unarchive:
+            src: "{{ _bayd_pkg_tar }}"
+            dest: "{{ bayd_install_dir }}/"
+            owner: root
+            group: "{{ bayd_service_group }}"
+          notify: Restart bayd
+
+        - name: Record shipped bayd package version marker
+          ansible.builtin.copy:
+            content: "{{ _bayd_pkg_marker | trim }}\n"
+            dest: "{{ bayd_install_dir }}/.version"
+            owner: root
+            group: "{{ bayd_service_group }}"
+            mode: "0640"
+
+    - name: Render bayd configuration file
+      ansible.builtin.template:
+        src: bayd.toml.j2
+        dest: /etc/bay/bayd.toml
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: Restart bayd
+
+    - name: Render bayd secret environment file
+      ansible.builtin.template:
+        src: bayd.env.j2
+        dest: /etc/bay/bayd.env
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: Restart bayd
+
+    - name: Install bayd systemd service unit
+      ansible.builtin.template:
+        src: bayd.service.j2
+        dest: /etc/systemd/system/bayd.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd daemon for bayd
+        - Restart bayd
+
+    - name: Enable and start bayd service
+      ansible.builtin.systemd_service:
+        name: bayd.service
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Ensure Traefik dynamic directory exists for bayd provider
+      ansible.builtin.file:
+        path: "{{ bayd_traefik_dynamic_dir }}"
+        state: directory
+        mode: "0755"
+      when: bayd_traefik_provider_enabled | bool
+
+    - name: Render Traefik dynamic HTTP provider snippet for bayd
+      ansible.builtin.template:
+        src: bayd-provider.yml.j2
+        dest: "{{ bayd_traefik_dynamic_dir }}/bayd-provider.yml"
+        owner: root
+        group: root
+        mode: "0640"
+      no_log: true
+      when: bayd_traefik_provider_enabled | bool
+
+    - name: Remove Traefik dynamic HTTP provider snippet when disabled
+      ansible.builtin.file:
+        path: "{{ bayd_traefik_dynamic_dir }}/bayd-provider.yml"
+        state: absent
+      when: not (bayd_traefik_provider_enabled | bool)
+
+    - name: Install Postgres WAL archiving helper script
+      ansible.builtin.template:
+        src: bay-pg-wal-archive.sh.j2
+        dest: /usr/local/bin/bay-pg-wal-archive.sh
+        owner: root
+        group: root
+        mode: "0750"
+      when: bayd_pitr_wal_enabled | bool
+
+    - name: Install Postgres PITR restore helper script
+      ansible.builtin.template:
+        src: bay-pg-pitr-restore.sh.j2
+        dest: /usr/local/bin/bay-pg-pitr-restore.sh
+        owner: root
+        group: root
+        mode: "0750"
+      when: bayd_pitr_wal_enabled | bool
+
+- name: Roll back bayd daemon to pure Bay v2 mode
+  when: not (bayd_enabled | bool)
+  become: true
+  block:
+    - name: Check if bayd systemd unit is installed
+      ansible.builtin.stat:
+        path: /etc/systemd/system/bayd.service
+      register: _bayd_unit_file
+
+    - name: Stop and disable bayd service on rollback
+      ansible.builtin.systemd_service:
+        name: bayd.service
+        state: stopped
+        enabled: false
+      when: _bayd_unit_file.stat.exists | default(false)
+      failed_when: false
+
+    - name: Remove Traefik bayd HTTP provider snippet on rollback
+      ansible.builtin.file:
+        path: "{{ bayd_traefik_dynamic_dir }}/bayd-provider.yml"
+        state: absent

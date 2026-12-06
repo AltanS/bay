@@ -83,6 +83,17 @@ MUTATING_VERBS: frozenset[str] = frozenset(
         "gateway rename-node",
         "gateway rename-user",
         "gateway route-approve",
+        # v3 / migration / preview
+        "v3 up",
+        "v3 rollback",
+        "v3 keys init",
+        "v3 keys rotate",
+        "v3 acl compile",
+        "migrate prepare",
+        "migrate cutover",
+        "migrate rollback",
+        "preview up",
+        "preview down",
     }
 )
 
@@ -127,6 +138,17 @@ QUIET_VERBS: frozenset[str] = frozenset(
         "service list",
         "service show",
         "vault view",
+        # v3 / migration / dev / mcp
+        "v3 plan",
+        "v3 status",
+        "v3 top",
+        "v3 forensics",
+        "v3 acl audit",
+        "migrate preflight",
+        "migrate verify",
+        "migrate status",
+        "dev",
+        "mcp",
     }
 )
 

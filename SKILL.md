@@ -281,6 +281,34 @@ to reproduce it. The flags that change what a command *means*:
 - `bay toml validate [path]` — Check a bay.toml file against schema v3; print one line per violation.
 - `bay validate` — Validate configuration files before deploying.
 
+### Bay v3
+
+- `bay dev` — Render (and optionally write) a local-to-prod docker compose dev twin from bay.toml.
+- `bay mcp` — Start the native Bay v3 Model Context Protocol (MCP) JSON-RPC 2.0 stdio server.
+- `bay migrate` — Zero-downtime, reversible v2-to-v3 server migration workflow.
+- `bay migrate cutover <box_name>` — Apply signed manifest via bayd, verify v2 receipt, and switch box engine to bayd.
+- `bay migrate preflight` — Verify fleet readiness and classify boxes into v2 (ansible) vs v3 (bayd).
+- `bay migrate prepare <box_name>` — Provision signing/box keys and emit Ansible role vars for zero-downtime bayd install.
+- `bay migrate rollback <box_name>` — Revert a box's engine marker back to v2 Ansible without touching running containers.
+- `bay migrate status` — Show the v2/v3 engine status of every box in the fleet.
+- `bay migrate verify <box_name>` — Run read-only POST /v1/adopt to prove 100% zero-restart container adoption.
+- `bay preview` — Create and tear down ephemeral PR preview environments.
+- `bay preview down <pr_number>` — Build (and optionally apply) a teardown manifest for an ephemeral PR preview.
+- `bay preview up <pr_number>` — Build (and optionally apply) an isolated ephemeral PR preview manifest.
+- `bay v3` — Bay v3 direct-to-box control plane (plan, up, status, rollback, forensics, keys, acl, top).
+- `bay v3 acl` — Compile and bidirectionally audit declarative Headscale ACL policies.
+- `bay v3 acl audit` — Audit Headscale ACL rules bidirectionally for inbound/outbound half-listing bugs.
+- `bay v3 acl compile` — Compile a declarative least-privilege Headscale ACL from fleet + projects.
+- `bay v3 forensics <env>` — List or inspect crash forensic bundles captured by ``bayd``.
+- `bay v3 keys` — Manage Bay v3 Ed25519 fleet signing keys and per-box X25519 encryption keypairs.
+- `bay v3 keys init` — Generate Ed25519 fleet signing keys and per-box X25519 keypairs.
+- `bay v3 keys rotate <box>` — Rotate a box's X25519 keypair or a named secret with dual-window overlap.
+- `bay v3 plan <env>` — Fan out ``/v1/plan`` directly across boxes and evaluate PolicySpec guardrails.
+- `bay v3 rollback <env>` — Roll back boxes in ``env`` to their previous healthy manifest.
+- `bay v3 status <env>` — Fetch parallel live ``/v1/status`` and ``/metrics`` across boxes.
+- `bay v3 top <env>` — Live fleet health & Prometheus metrics dashboard across boxes.
+- `bay v3 up <env>` — Sign manifests, seal per-box secrets, and push directly to ``bayd``.
+
 ### Daily
 
 - `bay adopt <name>` — Deprecated: use `bay toml move <name> --to repo`. It works the same.
@@ -336,6 +364,7 @@ Paths are relative to the framework root (`~/.local/share/bay/framework`).
 - `docs/plan.md` — The daily verbs of Bay v2: `bay init`, `plan`, `approve`, `up`, `show` and `rollback`, the plan JSON and its verdicts (exit 0, 10, 20, 30), the risk table and the lockfile deploy record.
 - `docs/deploy-receipt.md` — The receipt each box writes after a deploy, the `bay status --json` document, and the missing-secret check. Both JSON formats are versioned and stable.
 - `docs/rollout-playbook.md` — Multi-host deploy playbook — deploy order, port-drift recreation, and the post-deploy audit checklist.
+- `docs/v3-migration.md` — Zero-downtime v2-to-v3 server migration: opt-in `bayd` rollout, zero-restart container adoption, box-by-box cutover, and instant rollback to v2.
 
 **Operations**
 
