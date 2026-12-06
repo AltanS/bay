@@ -7,6 +7,7 @@ no-op never contacts the registry.
 """
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -61,7 +62,13 @@ def _ports_to_sdk(ports: Sequence[str]) -> dict[str, object]:
 
 
 class SdkDockerClient:
-    """Concrete DockerClient backed by ``docker.from_env()``."""
+    """Concrete DockerClient backed by ``docker.from_env()``.
+
+    When no explicit ``client`` is injected, each thread lazily receives its
+    own ``docker.DockerClient`` via ``threading.local()``, so concurrent
+    ``ThreadPoolExecutor`` workers never share a ``requests.Session`` or
+    connection pool.
+    """
 
     def __init__(
         self,
@@ -69,11 +76,32 @@ class SdkDockerClient:
         managed_label: str = MANAGED_LABEL,
         stack_label: str = STACK_LABEL,
         stack: str = "bay",
+        client: Any | None = None,
     ) -> None:
-        self._c: Any = docker.from_env()
+        self._explicit_client: Any | None = client
+        self._local = threading.local()
         self._managed_label = managed_label
         self._stack_label = stack_label
         self._stack = stack
+
+    @property
+    def _c(self) -> Any:
+        explicit = getattr(self, "_explicit_client", None)
+        if explicit is not None:
+            return explicit
+        local: threading.local | None = getattr(self, "_local", None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        client = getattr(local, "client", None)
+        if client is None:
+            client = docker.from_env()
+            local.client = client
+        return client
+
+    @_c.setter
+    def _c(self, value: Any) -> None:
+        self._explicit_client = value
 
     def observe(self, managed_label: str) -> dict[str, ContainerState]:
         out: dict[str, ContainerState] = {}
@@ -237,18 +265,56 @@ class SdkDockerClient:
             kwargs["volumes"] = list(spec.volumes)
         if spec.user:
             kwargs["user"] = spec.user
+        if spec.mem_limit:
+            kwargs["mem_limit"] = spec.mem_limit
+        if spec.memswap_limit:
+            kwargs["memswap_limit"] = spec.memswap_limit
+        if spec.nano_cpus:
+            kwargs["nano_cpus"] = spec.nano_cpus
+        if spec.shm_size:
+            kwargs["shm_size"] = spec.shm_size
+        if spec.dns:
+            kwargs["dns"] = list(spec.dns)
+        if spec.cap_drop:
+            kwargs["cap_drop"] = list(spec.cap_drop)
+        if spec.security_opt:
+            kwargs["security_opt"] = list(spec.security_opt)
+        if spec.cap_add:
+            kwargs["cap_add"] = list(spec.cap_add)
+        if spec.read_only:
+            kwargs["read_only"] = True
+        if spec.tmpfs:
+            kwargs["tmpfs"] = tmpfs_to_sdk(spec.tmpfs)
+        if spec.wires_networks:
+            create_kwargs = {k: v for k, v in kwargs.items() if k != "detach"}
+            ctr = self._c.containers.create(**create_kwargs)
+            try:
+                # Secondary networks only (no pinned IPv4): the live container
+                # is still running and holds any fixed address.
+                for net_name in spec.networks[1:]:
+                    self._c.networks.get(net_name).connect(ctr)
+                ctr.start()
+                return self._wait_release(ctr, timeout=timeout)
+            finally:
+                try:
+                    ctr.remove(force=True)
+                except docker.errors.NotFound:
+                    pass
         ctr = self._c.containers.run(**kwargs)
         try:
-            try:
-                result = ctr.wait(timeout=timeout)
-            except Exception:  # noqa: BLE001 - the SDK raises the transport's read timeout
-                return None, self._tail(ctr)
-            return int((result or {}).get("StatusCode", 1)), self._tail(ctr)
+            return self._wait_release(ctr, timeout=timeout)
         finally:
             try:
                 ctr.remove(force=True)
             except docker.errors.NotFound:
                 pass
+
+    def _wait_release(self, ctr: Any, *, timeout: float) -> tuple[int | None, str]:
+        try:
+            result = ctr.wait(timeout=timeout)
+        except Exception:  # noqa: BLE001 - the SDK raises the transport's read timeout
+            return None, self._tail(ctr)
+        return int((result or {}).get("StatusCode", 1)), self._tail(ctr)
 
     @staticmethod
     def _tail(ctr: Any) -> str:
@@ -289,6 +355,9 @@ class SdkDockerClient:
             # container is going away, which is what this call wanted.
             if status != "removing" or getattr(err, "status_code", None) != 409:
                 raise
+
+    def start(self, name: str) -> None:
+        self._c.containers.get(name).start()
 
     def stop(self, name: str, *, timeout: int = 10) -> None:
         # Absent is as stopped as it gets; an exited container answers 304,

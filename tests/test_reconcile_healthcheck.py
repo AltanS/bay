@@ -229,6 +229,9 @@ class _RecordingClient:
     def remove(self, name: str) -> None:
         self.calls.append(f"remove:{name}")
 
+    def start(self, name: str) -> None:
+        self.calls.append(f"start:{name}")
+
     def stop(self, name: str, *, timeout: int = 10) -> None:
         self.calls.append(f"stop:{name}")
 
@@ -300,10 +303,10 @@ def test_the_same_bundle_with_a_good_duration_plans_and_creates(
     assert code == 0
     assert "observe" in recorder.calls
     # A stale hash on a running container plans a Recreate, so this path DOES
-    # remove and re-create. That is exactly why the bad bundle above has to be
-    # stopped before the plan is executed.
-    assert "remove:postgres" in recorder.calls
+    # stop, rename to rollback, re-create, and remove the rollback copy.
+    assert "rename:postgres" in recorder.calls
     assert "create:postgres" in recorder.calls
+    assert "remove:postgres-bay-rollback" in recorder.calls
 
 
 # ── the hash must not move, or this release recreates postgres again ───────

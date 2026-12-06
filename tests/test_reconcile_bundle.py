@@ -42,6 +42,10 @@ class _Fake:
                 managed=True,
             )
 
+    def start(self, name):
+        with self._lock:
+            self.calls.append(("start", name))
+
     def stop(self, name, *, timeout=10):
         with self._lock:
             self.calls.append(("stop", name))

@@ -8,8 +8,15 @@ captured, not raised, so one bad container doesn't abort the rest.
 
 CanarySwap runs the zero-downtime sequence: start a ``-new`` canary (identical
 Traefik labels => load-balanced), health-gate it, stop+remove the old, rename
-the canary into place. On any failure it rescues — tears down the canary and
-falls back to a standard recreate (brief downtime), mirroring deploy_service.yml.
+the canary into place. If the canary fails its health gate, it fails closed:
+only the canary is torn down, the live container stays untouched, and the
+action is recorded as ``failed``. Rescue fallback runs only if swap/rename
+mechanics fail after the canary passed health checks and the old container was
+already stopped.
+
+Recreate uses rename-to-rollback: the old container is stopped and renamed
+aside to ``<name>-bay-rollback`` instead of removed before ``create()``. If
+``create()`` fails, the previous container is renamed back and started.
 """
 from __future__ import annotations
 
@@ -34,6 +41,7 @@ from .models import (
 )
 
 _PHASE_ORDER = {"infra": 0, "accessory": 1, "service": 2}
+_ROLLBACK_SUFFIX = "-bay-rollback"
 
 
 class _CanaryUnhealthy(RuntimeError):
@@ -115,19 +123,6 @@ def _run_batch(
             try:
                 out.append(ActionResult(action, "done", future.result()))
             except Exception as exc:
-                # A Recreate removes the old container before it creates the new
-                # one, so a create that fails here leaves nothing running. On
-                # 2026-09-10 a healthcheck written in compose syntax was handed
-                # to the daemon unconverted, the create returned 400, and
-                # postgres was absent for about ten minutes; every service on
-                # that host went down with it. Healthcheck durations are now
-                # converted and validated in bundle.spec_from_dict, before this
-                # function is ever reached, but the ordering is still the real
-                # hazard: any other create the daemon rejects lands here with
-                # the old container already gone. The fix is
-                # to create the replacement first and remove the old one only
-                # after it exists, or at least to dry create against the daemon
-                # before the remove. Neither is done yet.
                 out.append(ActionResult(action, "failed", f"{type(exc).__name__}: {exc}"))
     return out
 
@@ -142,15 +137,7 @@ def _apply(action: Action, client: DockerClient, cfg: ReconcilerConfig) -> str:
     if isinstance(action, CanarySwap):
         return _canary_swap(action.spec, client, cfg)
     if isinstance(action, Recreate):
-        # Pull first: the old container keeps serving while the image downloads.
-        if not action.spec.build:
-            client.pull(action.spec.image)
-        # The release runs while the old container still serves. A failure
-        # raises here, before the stop, so the old container stays.
-        _release(client, action.spec, cfg)
-        _stop_then_remove(client, action.spec.name, cfg)
-        client.create(action.spec)
-        return f"recreated {action.spec.name}"
+        return _recreate(action.spec, client, cfg)
     if isinstance(action, Remove):
         _stop_then_remove(client, action.name, cfg)
         return f"removed {action.name}"
@@ -218,28 +205,115 @@ def _flush_logs(client: DockerClient, name: str, cfg: ReconcilerConfig) -> None:
         )
 
 
+def _recreate(spec: ContainerSpec, client: DockerClient, cfg: ReconcilerConfig) -> str:
+    """Replace ``spec.name`` using rename-to-rollback safety.
+
+    Pulls and runs ``release`` while the old container keeps serving, stops it
+    gracefully, flushes logs, and renames it to ``<name>-bay-rollback`` before
+    creating the replacement. Removes the rollback copy only after ``create``
+    succeeds; if ``create`` fails, renames the old container back and starts it
+    (best-effort) before re-raising the original error.
+    """
+    name = spec.name
+    rollback_name = f"{name}{_ROLLBACK_SUFFIX}"
+    if not spec.build:
+        client.pull(spec.image)
+    _release(client, spec, cfg)
+    client.stop(name, timeout=cfg.stop_timeout)
+    _flush_logs(client, name, cfg)
+
+    renamed = False
+    try:
+        client.rename(name, rollback_name)
+        renamed = True
+    except Exception:  # noqa: BLE001 - absent container or stale rollback
+        try:
+            client.remove(rollback_name)
+            client.rename(name, rollback_name)
+            renamed = True
+        except Exception:  # noqa: BLE001 - old container did not exist or cannot rename
+            try:
+                client.remove(name)
+            except Exception:  # noqa: BLE001
+                pass
+
+    try:
+        client.create(spec)
+    except Exception:
+        if renamed:
+            try:
+                client.rename(rollback_name, name)
+                client.start(name)
+            except Exception as restore_exc:  # noqa: BLE001 - never mask create error
+                print(
+                    f"bay_reconcile: failed to restore {rollback_name} to {name} "
+                    f"({type(restore_exc).__name__}: {restore_exc})",
+                    file=sys.stderr,
+                )
+        raise
+
+    if renamed:
+        try:
+            client.remove(rollback_name)
+        except Exception as remove_exc:  # noqa: BLE001 - new container is already live
+            print(
+                f"bay_reconcile: failed to remove rollback container {rollback_name} "
+                f"({type(remove_exc).__name__}: {remove_exc})",
+                file=sys.stderr,
+            )
+    return f"recreated {name}"
+
+
+def _canary_failure_summary(client: DockerClient, name: str) -> str:
+    """Summarize canary status/health/restarts before teardown."""
+    try:
+        state = client.inspect(name)
+    except Exception:  # noqa: BLE001 - diagnostic only
+        return ""
+    if not state.exists:
+        return " (container missing)"
+    parts: list[str] = []
+    if state.status:
+        parts.append(f"status={state.status}")
+    if state.health:
+        parts.append(f"health={state.health}")
+    if state.restart_count > 0:
+        parts.append(f"restarts={state.restart_count}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 def _canary_swap(spec: ContainerSpec, client: DockerClient, cfg: ReconcilerConfig) -> str:
     canary = f"{spec.name}{cfg.canary_suffix}"
     if not spec.build:
         client.pull(spec.image)
-    # Before the try: a failed release must not reach the rescue below, which
-    # would recreate the container without it.
+    # Before the try: a failed release must not touch the live container.
     _release(client, spec, cfg)
     client.create(spec, name_override=canary)
+    old_stopped = False
     try:
         if not _wait_healthy(client, canary, cfg):
-            raise _CanaryUnhealthy(f"{canary} did not become healthy")
-        _stop_then_remove(client, spec.name, cfg)
+            summary = _canary_failure_summary(client, canary)
+            raise _CanaryUnhealthy(f"{canary} did not become healthy{summary}")
+        client.stop(spec.name, timeout=cfg.stop_timeout)
+        old_stopped = True
+        _flush_logs(client, spec.name, cfg)
+        client.remove(spec.name)
         client.rename(canary, spec.name)
         return f"canary-swapped {spec.name}"
+    except _CanaryUnhealthy:
+        # Fail closed: tear down ONLY the unhealthy canary and keep the healthy
+        # live container running untouched.
+        _stop_then_remove(client, canary, cfg)
+        raise
     except Exception as exc:
-        # Rescue: tear down the canary, fall back to a standard recreate.
-        # Both containers get the graceful stop. The swap can fail after the
-        # old container was already stopped and removed (for example `rename`
-        # raised), and then the canary is the only live copy of the workload.
-        # A force remove would SIGKILL it. A canary that failed its health gate
-        # is stopped just the same, which costs nothing. Both calls tolerate a
-        # container that is already stopped or gone.
+        if not old_stopped:
+            # The live container was never stopped: clean up only the canary
+            # and fail closed.
+            _stop_then_remove(client, canary, cfg)
+            raise
+        # Rescue: swap/rename mechanics failed after the canary passed health
+        # checks and the old container was already stopped/removed. Stop the
+        # live canary gracefully and recreate so the service is not left absent.
         _stop_then_remove(client, canary, cfg)
         _stop_then_remove(client, spec.name, cfg)
         client.create(spec)
@@ -249,15 +323,17 @@ def _canary_swap(spec: ContainerSpec, client: DockerClient, cfg: ReconcilerConfi
 def _wait_healthy(client: DockerClient, name: str, cfg: ReconcilerConfig) -> bool:
     """Poll until the canary is healthy.
 
-    Fails fast on a crash loop (restart_count > 0). A container with no
-    healthcheck passes once running. A transient 'unhealthy'/'starting' is
-    tolerated — we keep polling rather than fail on a single bad read
-    (Docker 29 reports a brief unhealthy right after start).
+    Fails fast on an exited/dead container or crash loop (restart_count > 0).
+    A container with no healthcheck passes once running. A transient
+    'unhealthy'/'starting' is tolerated — we keep polling rather than fail on
+    a single bad read (Docker 29 reports a brief unhealthy right after start).
     """
     poll = max(cfg.healthcheck_poll, 0.001)
     attempts = max(1, int(cfg.healthcheck_timeout / poll))
     for attempt in range(attempts):
         state = client.inspect(name)
+        if not state.exists or state.status in ("exited", "dead"):
+            return False
         if state.restart_count > 0:
             return False
         if state.health is None or state.health == "healthy":

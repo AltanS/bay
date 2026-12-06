@@ -83,7 +83,9 @@ def test_flush_before_remove_reconciler_recreate() -> None:
     report = execute(Plan((Recreate(_spec("web", config_hash="new"), "changed"),)), client, config=cfg)
     assert report.ok
     ops = _ops(client)
-    assert ops.index("stop") < ops.index("flush") < ops.index("remove") < ops.index("create")
+    assert ops.index("stop") < ops.index("flush") < ops.index("rename") < ops.index("create")
+    assert ("remove", "web-bay-rollback") in client.calls
+    assert client.calls.index(("flush", "web")) < client.calls.index(("remove", "web-bay-rollback"))
 
 
 def test_flush_before_remove_reconciler_orphan_remove() -> None:
@@ -123,7 +125,8 @@ def test_flush_before_remove_reconciler_never_fails_the_deploy(
     cfg = ReconcilerConfig(log_flush=frozenset({"web"}))
     report = execute(Plan((Recreate(_spec("web", config_hash="new"), "changed"),)), client, config=cfg)
     assert report.ok, "a failed flush must not fail the recreate"
-    assert _ops(client) == ["stop", "flush", "remove", "create"]
+    assert _ops(client) == ["stop", "flush", "rename", "create"]
+    assert ("remove", "web-bay-rollback") in client.calls
     err = capsys.readouterr().err
     assert err.count("log flush for web failed") == 1
     assert "password is required" in err

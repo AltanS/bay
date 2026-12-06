@@ -31,12 +31,14 @@ Stdlib only, like the rest of the package: it runs on the box.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -277,6 +279,27 @@ def stamp_receipt(
     return out
 
 
+@contextmanager
+def _receipt_lock(path: Path) -> Iterator[None]:
+    """Hold an exclusive flock on ``<receipt_dir>/.<env>.lock``.
+
+    Serializes ``write_receipt`` (full deploys) and ``stamp_main`` (webhook
+    rebuilds) on the same env so concurrent read-modify-write passes never lose
+    stamps or race on ``.prev.json``.
+    """
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    lock_path = path.parent / f".{path.stem}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o664)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def write_receipt(receipt: Mapping[str, Any], path: Path) -> None:
     """Write ``receipt`` to ``path`` atomically, keeping the old one as ``.prev``.
 
@@ -286,11 +309,11 @@ def write_receipt(receipt: Mapping[str, Any], path: Path) -> None:
     same way before the rename. Mode 0644: a receipt holds no secret, and
     ``bay status`` reads it as whatever user SSH logs in as.
     """
-    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    if path.exists():
-        _atomic_write(previous_path(path), path.read_bytes())
-    payload = (json.dumps(receipt, indent=2, sort_keys=False) + "\n").encode("utf-8")
-    _atomic_write(path, payload)
+    with _receipt_lock(path):
+        if path.exists():
+            _atomic_write(previous_path(path), path.read_bytes())
+        payload = (json.dumps(receipt, indent=2, sort_keys=False) + "\n").encode("utf-8")
+        _atomic_write(path, payload)
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -333,16 +356,24 @@ def stamp_main(argv: Sequence[str]) -> int:
     parser.add_argument("--dir", default=str(RECEIPTS_DIR), help="receipts directory")
     args = parser.parse_args(list(argv))
     path = receipt_path(args.env, Path(args.dir))
+    if not path.parent.exists():
+        return 1
     try:
-        current = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with _receipt_lock(path):
+            try:
+                current = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return 1
+            if not isinstance(current, Mapping):
+                return 1
+            stamped = stamp_receipt(
+                current, name=args.name, commit=args.commit or None, image=args.image
+            )
+            if stamped is None:
+                return 1
+            _atomic_write(path, (json.dumps(stamped, indent=2) + "\n").encode("utf-8"))
+    except OSError:
         return 1
-    if not isinstance(current, Mapping):
-        return 1
-    stamped = stamp_receipt(current, name=args.name, commit=args.commit or None, image=args.image)
-    if stamped is None:
-        return 1
-    _atomic_write(path, (json.dumps(stamped, indent=2) + "\n").encode("utf-8"))
     return 0
 
 

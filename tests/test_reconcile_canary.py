@@ -1,8 +1,10 @@
 """Zero-downtime canary swap tests against an in-memory fake.
 
 Covers the success sequence (create canary -> health-gate -> stop/remove old ->
-rename), the no-healthcheck pass, the crash-loop rescue (fall back to standard
-recreate), and transient-unhealthy tolerance (Docker-29 brief unhealthy).
+rename), the no-healthcheck pass, fail-closed on unhealthy/crash-looping canary
+(leaving the live container untouched), swap/rename failure rescue after the
+old container was stopped, and transient-unhealthy tolerance (Docker-29 brief
+unhealthy).
 """
 from __future__ import annotations
 
@@ -50,6 +52,10 @@ class FakeDocker:
                 health=self._health,
                 managed=True,
             )
+
+    def start(self, name):
+        with self._lock:
+            self.calls.append(("start", name))
 
     def stop(self, name, *, timeout=10):
         with self._lock:
@@ -109,39 +115,83 @@ class TestCanary:
         _run(client)
         assert ("rename", "web-new", "web") in client.calls
 
-    def test_crash_loop_falls_back_to_recreate(self):
+    def test_crash_loop_fails_closed_leaving_old_untouched(self):
         class Crash(FakeDocker):
             def inspect(self, name):
                 return ContainerState(name=name, exists=True, status="running", restart_count=3)
 
         client = Crash({"web": ContainerState("web", exists=True, config_hash="old")})
         report = _run(client)
-        assert report.ok  # fallback recreate succeeds
-        assert "canary fallback" in report.results[0].detail
-        assert "rename" not in client.ops()  # never swapped
+        assert not report.ok
+        assert report.results[0].status == "failed"
+        detail = report.results[0].detail
+        assert detail.startswith("_CanaryUnhealthy:")
+        assert "status=running" in detail
+        assert "restarts=3" in detail
+        assert "rename" not in client.ops()
         state = client.observe("bay.managed")
         assert "web-new" not in state
-        assert state["web"].config_hash == "new"
+        assert state["web"].config_hash == "old"
 
-    def test_fallback_stops_old_before_removing_it(self):
+    def test_unhealthy_canary_stops_only_canary_never_old(self):
         class Crash(FakeDocker):
             def inspect(self, name):
                 return ContainerState(name=name, exists=True, status="running", restart_count=3)
 
         client = Crash({"web": ContainerState("web", exists=True, config_hash="old")})
-        _run(client)
-        # Both containers get a graceful stop before the remove. The canary may
-        # be the only live copy (see the rename test below), so it is never
-        # force-killed.
+        report = _run(client)
+        assert not report.ok
+        # Only the canary is stopped and removed; the live container is never touched.
         assert client.calls == [
             ("pull", "web:latest"),
             ("create", "web-new"),
             ("stop", "web-new", FAST.stop_timeout),
             ("remove", "web-new"),
-            ("stop", "web", FAST.stop_timeout),
-            ("remove", "web"),
-            ("create", "web"),
         ]
+
+    def test_unhealthy_timeout_fails_closed_with_health_summary(self):
+        client = FakeDocker(
+            {"web": ContainerState("web", exists=True, config_hash="old", status="running")},
+            health="unhealthy",
+        )
+        report = _run(client)
+        assert not report.ok
+        assert report.results[0].status == "failed"
+        detail = report.results[0].detail
+        assert "_CanaryUnhealthy" in detail
+        assert "health=unhealthy" in detail
+        assert client.observe("bay.managed")["web"].config_hash == "old"
+        assert ("stop", "web", FAST.stop_timeout) not in client.calls
+        assert ("remove", "web") not in client.calls
+
+    def test_exited_canary_without_healthcheck_fails_closed(self):
+        class Exited(FakeDocker):
+            def inspect(self, name):
+                return ContainerState(name=name, exists=True, status="exited", health=None)
+
+        client = Exited({"web": ContainerState("web", exists=True, config_hash="old")})
+        report = _run(client)
+        assert not report.ok
+        assert "status=exited" in report.results[0].detail
+        assert client.observe("bay.managed")["web"].config_hash == "old"
+
+    def test_inspect_error_before_old_stopped_fails_closed(self):
+        class InspectBoom(FakeDocker):
+            def inspect(self, name):
+                raise RuntimeError("daemon hiccup")
+
+        client = InspectBoom({"web": ContainerState("web", exists=True, config_hash="old")})
+        report = _run(client)
+        assert not report.ok
+        assert report.results[0].status == "failed"
+        assert "daemon hiccup" in report.results[0].detail
+        assert client.calls == [
+            ("pull", "web:latest"),
+            ("create", "web-new"),
+            ("stop", "web-new", FAST.stop_timeout),
+            ("remove", "web-new"),
+        ]
+        assert client.observe("bay.managed")["web"].config_hash == "old"
 
     def test_fallback_after_old_already_stopped_still_recreates(self):
         # The swap fails after the old container was stopped and removed. The

@@ -53,9 +53,37 @@ class FakeDockerClient:
                 port_bindings=desired_port_tuples(spec.ports),
             )
 
+    def start(self, name: str) -> None:
+        with self._lock:
+            self.calls.append(("start", name))
+            if name in self._state:
+                cur = self._state[name]
+                self._state[name] = ContainerState(
+                    name=name,
+                    exists=True,
+                    image=cur.image,
+                    config_hash=cur.config_hash,
+                    status="running",
+                    health=cur.health,
+                    managed=cur.managed,
+                    port_bindings=cur.port_bindings,
+                )
+
     def stop(self, name: str, *, timeout: int = 10) -> None:
         with self._lock:
             self.calls.append(("stop", name, timeout))
+            if name in self._state:
+                cur = self._state[name]
+                self._state[name] = ContainerState(
+                    name=name,
+                    exists=True,
+                    image=cur.image,
+                    config_hash=cur.config_hash,
+                    status="exited",
+                    health=cur.health,
+                    managed=cur.managed,
+                    port_bindings=cur.port_bindings,
+                )
 
     def remove(self, name: str) -> None:
         with self._lock:
@@ -66,7 +94,17 @@ class FakeDockerClient:
         with self._lock:
             self.calls.append(("rename", old, new))
             if old in self._state:
-                self._state[new] = self._state.pop(old)
+                cur = self._state.pop(old)
+                self._state[new] = ContainerState(
+                    name=new,
+                    exists=True,
+                    image=cur.image,
+                    config_hash=cur.config_hash,
+                    status=cur.status,
+                    health=cur.health,
+                    managed=cur.managed,
+                    port_bindings=cur.port_bindings,
+                )
 
     def inspect(self, name: str) -> ContainerState:
         with self._lock:
@@ -105,12 +143,16 @@ class TestExecute:
         assert client.calls == []
         assert report.results[0].status == "skipped"
 
-    def test_recreate_removes_then_creates(self) -> None:
+    def test_recreate_renames_creates_then_removes_rollback(self) -> None:
         client = FakeDockerClient({"web": ContainerState("web", exists=True, config_hash="old")})
         execute(Plan((Recreate(_spec("web", config_hash="new"), "changed"),)), client)
         ops = [c[0] for c in client.calls]
-        assert ops.index("remove") < ops.index("create")
-        assert client.observe(MANAGED)["web"].config_hash == "new"
+        assert ops.index("rename") < ops.index("create") < ops.index("remove")
+        assert ("rename", "web", "web-bay-rollback") in client.calls
+        assert ("remove", "web-bay-rollback") in client.calls
+        state = client.observe(MANAGED)
+        assert state["web"].config_hash == "new"
+        assert "web-bay-rollback" not in state
 
     def test_remove_orphan(self) -> None:
         client = FakeDockerClient({"old": ContainerState("old", exists=True, managed=True)})
@@ -128,18 +170,20 @@ class TestGracefulStop:
 
     CFG = ReconcilerConfig(stop_timeout=17)
 
-    def test_recreate_pulls_then_stops_old_then_removes_then_creates(self) -> None:
+    def test_recreate_pulls_stops_renames_creates_then_removes_rollback(self) -> None:
         client = FakeDockerClient({"web": ContainerState("web", exists=True, config_hash="old")})
         report = execute(
             Plan((Recreate(_spec("web", config_hash="new"), "changed"),)), client, config=self.CFG
         )
         assert report.ok
-        # The pull comes first so the download does not lengthen the downtime.
+        # Pull first while old still serves, stop gracefully, rename aside to
+        # rollback, create replacement, then remove the rollback copy.
         assert client.calls == [
             ("pull", "web:latest"),
             ("stop", "web", 17),
-            ("remove", "web"),
+            ("rename", "web", "web-bay-rollback"),
             ("create", "web"),
+            ("remove", "web-bay-rollback"),
         ]
 
     def test_remove_orphan_stops_then_removes(self) -> None:
@@ -237,8 +281,9 @@ class TestRelease:
             ("pull", "web:latest"),
             ("release", "web", "web:latest", "bin/migrate"),
             ("stop", "web", 5),
-            ("remove", "web"),
+            ("rename", "web", "web-bay-rollback"),
             ("create", "web"),
+            ("remove", "web-bay-rollback"),
         ]
         assert good.release_timeouts == [42]
 
@@ -305,3 +350,107 @@ class TestRelease:
 
         base = {"name": "web", "image": "w", "labels": {}}
         assert bay_spec_hash(base) == bay_spec_hash({**base, "release": "bin/migrate"})
+
+
+class TestRecreateRollback:
+    """Recreate renames the old container aside and restores it if create() fails."""
+
+    def test_create_failure_renames_rollback_back_and_starts_old_container(self) -> None:
+        class CreateBoom(FakeDockerClient):
+            def create(self, spec: ContainerSpec, *, name_override: str | None = None) -> None:
+                self.calls.append(("create", name_override or spec.name))
+                raise RuntimeError("400 bad healthcheck")
+
+        client = CreateBoom(
+            {
+                "postgres": ContainerState(
+                    "postgres", exists=True, config_hash="old", status="running", managed=True
+                )
+            }
+        )
+        cfg = ReconcilerConfig(stop_timeout=12)
+        report = execute(
+            Plan((Recreate(_spec("postgres", type="accessory", config_hash="new"), "changed"),)),
+            client,
+            config=cfg,
+        )
+        assert not report.ok
+        assert len(report.failed) == 1
+        assert "400 bad healthcheck" in report.failed[0].detail
+        assert client.calls == [
+            ("pull", "postgres:latest"),
+            ("stop", "postgres", 12),
+            ("rename", "postgres", "postgres-bay-rollback"),
+            ("create", "postgres"),
+            ("rename", "postgres-bay-rollback", "postgres"),
+            ("start", "postgres"),
+        ]
+        state = client.observe(MANAGED)
+        assert "postgres-bay-rollback" not in state
+        assert state["postgres"].config_hash == "old"
+        assert state["postgres"].status == "running"
+
+    def test_stale_rollback_container_is_cleared_before_rename(self) -> None:
+        class StrictRename(FakeDockerClient):
+            def rename(self, old: str, new: str) -> None:
+                with self._lock:
+                    self.calls.append(("rename", old, new))
+                    if old not in self._state:
+                        raise RuntimeError(f"no such container {old}")
+                    if new in self._state:
+                        raise RuntimeError(f"conflict: {new} already exists")
+                    self._state[new] = self._state.pop(old)
+
+        client = StrictRename(
+            {
+                "db": ContainerState("db", exists=True, config_hash="old", status="running"),
+                "db-bay-rollback": ContainerState(
+                    "db-bay-rollback", exists=True, config_hash="stale"
+                ),
+            }
+        )
+        report = execute(Plan((Recreate(_spec("db", config_hash="new"), "changed"),)), client)
+        assert report.ok
+        state = client.observe(MANAGED)
+        assert state["db"].config_hash == "new"
+        assert "db-bay-rollback" not in state
+
+    def test_missing_old_container_during_recreate_is_handled_gracefully(self) -> None:
+        class StrictRename(FakeDockerClient):
+            def rename(self, old: str, new: str) -> None:
+                with self._lock:
+                    self.calls.append(("rename", old, new))
+                    if old not in self._state:
+                        raise RuntimeError(f"no such container {old}")
+                    self._state[new] = self._state.pop(old)
+
+        client = StrictRename({})
+        report = execute(Plan((Recreate(_spec("db", config_hash="new"), "changed"),)), client)
+        assert report.ok
+        assert client.observe(MANAGED)["db"].config_hash == "new"
+        assert ("start", "db") not in client.calls
+
+    def test_rollback_remove_failure_is_best_effort(self, capsys: object) -> None:
+        class RemoveFails(FakeDockerClient):
+            def remove(self, name: str) -> None:
+                super().remove(name)
+                if name.endswith("-bay-rollback"):
+                    raise RuntimeError("busy")
+
+        client = RemoveFails({"db": ContainerState("db", exists=True, config_hash="old")})
+        report = execute(Plan((Recreate(_spec("db", config_hash="new"), "changed"),)), client)
+        assert report.ok
+        assert client.observe(MANAGED)["db"].config_hash == "new"
+
+    def test_restore_failure_does_not_mask_original_create_error(self) -> None:
+        class DoubleBoom(FakeDockerClient):
+            def create(self, spec: ContainerSpec, *, name_override: str | None = None) -> None:
+                raise RuntimeError("original create failure")
+
+            def start(self, name: str) -> None:
+                raise RuntimeError("restore start failure")
+
+        client = DoubleBoom({"db": ContainerState("db", exists=True, config_hash="old")})
+        report = execute(Plan((Recreate(_spec("db", config_hash="new"), "changed"),)), client)
+        assert not report.ok
+        assert "original create failure" in report.failed[0].detail

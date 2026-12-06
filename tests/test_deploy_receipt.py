@@ -190,7 +190,11 @@ def test_receipt_write_is_atomic_and_keeps_the_previous_one(tmp_path: Path) -> N
     assert json.loads(path.read_text())["result"] == "failed"
     assert json.loads(box_receipt.previous_path(path).read_text()) == first
     assert oct(path.stat().st_mode & 0o777) == "0o644"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["production.json", "production.prev.json"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        ".production.lock",
+        "production.json",
+        "production.prev.json",
+    ]
 
 
 def test_receipt_after_a_crash_is_failed_with_unknown_actions() -> None:
