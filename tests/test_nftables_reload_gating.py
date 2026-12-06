@@ -137,9 +137,17 @@ def test_missing_live_file_counts_as_a_change() -> None:
     )
 
 
-def test_reload_handler_still_restarts_docker() -> None:
-    """The gating must not have been 'fixed' by unhooking the Docker restart."""
+def test_reload_handler_applies_atomically_without_restarting_docker() -> None:
+    """Reload uses atomic `nft -f` so Docker chains stay intact (no Docker restart)."""
     with _NFT_HANDLERS.open() as f:
         handlers = yaml.safe_load(f)
-    reload_handler = next(h for h in handlers if h["name"] == _RELOAD)
-    assert reload_handler["notify"] == "Restart Docker after nftables reload"
+    assert len(handlers) == 1
+    reload_handler = handlers[0]
+    assert reload_handler["name"] == _RELOAD
+    cmd = reload_handler["ansible.builtin.command"]["cmd"]
+    assert "nft -f " in cmd
+    assert "notify" not in reload_handler
+    raw = _NFT_HANDLERS.read_text()
+    assert "systemctl restart docker" not in raw
+    assert "docker start" not in raw
+    assert "state: reloaded" not in raw

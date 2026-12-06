@@ -260,8 +260,8 @@
 - name: Reload nftables only when the ruleset changed semantically
   ansible.builtin.debug:
     msg: >-
-      nftables ruleset changed (comments ignored) — reloading nftables, which
-      restarts the Docker daemon and bounces every container on this host.
+      nftables ruleset changed (comments ignored) — atomically reloading
+      nftables via nft -f (Docker chains untouched).
   changed_when: true
   notify: Reload nftables
   when: _nftables_semantic_before.stdout != _nftables_semantic_after.stdout
@@ -271,12 +271,5 @@
     name: nftables
     enabled: true
     state: started
-  become: true
-  become_user: root
-
-- name: Check if Docker service exists
-  ansible.builtin.stat:
-    path: /usr/lib/systemd/system/docker.service
-  register: _nftables_docker_unit
   become: true
   become_user: root
