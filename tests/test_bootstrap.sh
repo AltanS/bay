@@ -75,12 +75,61 @@ else
   exit 1
 fi
 
+section "CLI flags & options"
+
+if bash "$FRAMEWORK/bootstrap.sh" --help >/dev/null 2>&1; then
+  pass "bootstrap.sh --help exits 0"
+else
+  fail "bootstrap.sh --help failed"
+fi
+
+if ! bash "$FRAMEWORK/bootstrap.sh" --version v1.0.0 --edge >/dev/null 2>&1; then
+  pass "bootstrap.sh rejects conflicting --version and --edge"
+else
+  fail "bootstrap.sh accepted conflicting --version and --edge"
+fi
+
 section "The installed command"
 
 if "$BAY" --version >/dev/null 2>&1; then
   pass "bay --version"
 else
   fail "bay --version failed"
+fi
+
+# Smoke check: import every bay_cli submodule inside the isolated uv tool env.
+# Catches missing runtime dependencies (e.g. a dev-only dep imported at runtime)
+# that `bay --version` alone does not trigger.
+TOOL_PYTHON="$UV_TOOL_DIR/bay/bin/python"
+if [[ ! -x "$TOOL_PYTHON" ]]; then
+  TOOL_PYTHON="$(head -n 1 "$BAY" | sed 's/^#![[:space:]]*//')"
+fi
+
+if "$TOOL_PYTHON" -c '
+import importlib, pkgutil, sys
+import bay_cli
+
+failed = []
+count = 0
+for mod in pkgutil.walk_packages(bay_cli.__path__, prefix=bay_cli.__name__ + "."):
+    count += 1
+    try:
+        importlib.import_module(mod.name)
+    except Exception as exc:
+        failed.append((mod.name, f"{type(exc).__name__}: {exc}"))
+
+if count == 0:
+    print("no bay_cli submodules found", file=sys.stderr)
+    sys.exit(1)
+if failed:
+    for name, err in failed:
+        print(f"FAIL import {name}: {err}", file=sys.stderr)
+    sys.exit(1)
+print(f"imported {count} bay_cli submodules cleanly")
+'; then
+  pass "all bay_cli submodules import cleanly in uv tool env"
+else
+  fail "one or more bay_cli submodules failed to import in uv tool env"
 fi
 
 if "$BAY" self version 2>&1 | grep -q "checkout: $FRAMEWORK"; then

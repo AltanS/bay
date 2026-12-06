@@ -1,0 +1,16 @@
+# Minimal Bay v2 app living inside the fleet (no separate app repo needed).
+# Validate with: bay toml validate example/projects/whoami/bay.toml
+# Reference: docs/bay-toml.md
+
+name = "whoami"
+fleet = "example"
+image = "traefik/whoami:latest"
+port = 80
+health = "/health"
+
+[access]
+mode = "public"
+
+[deploy.production]
+box = "main"
+domain = "whoami.example.com"

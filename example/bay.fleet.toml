@@ -1,0 +1,43 @@
+# Bay v2 fleet file — reference template.
+# Edit this file and projects/*/bay.toml, then run `bay compile` (or `bay up`).
+# Reference: docs/onboarding.md and docs/bay-toml.md.
+
+name = "example"
+format = 2
+default_box = "main"
+default_domain = "example.com"
+primary_env = "production"
+
+[boxes.main]
+env = "production"
+
+[resources.postgres]
+kind = "postgres"
+image = "postgres:17"
+port = 5432
+expose = "loopback"
+volumes = ["pg_data:/var/lib/postgresql/data"]
+
+[resources.postgres.env]
+POSTGRES_DB = "app"
+POSTGRES_USER = "app"
+
+[resources.postgres.secrets]
+POSTGRES_PASSWORD = "POSTGRES_PASSWORD"
+
+[resources.postgres.health]
+test = ["CMD", "pg_isready", "-U", "app"]
+interval = "5s"
+retries = 5
+
+[resources.postgres.backup]
+method = "pg_dump"
+schedule = "0 3 * * *"
+retain = 7
+
+[resources.redis]
+kind = "redis"
+image = "redis:7-alpine"
+port = 6379
+expose = "loopback"
+volumes = ["redis_data:/data"]

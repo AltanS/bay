@@ -54,7 +54,7 @@ the topic you need below.
 | [host-upgrade.md](host-upgrade.md) | `bay host upgrade`: OS package upgrades of one box, the deploy lock it holds, the firewall repair after an nftables upgrade, the checks and the reboot. |
 | [backups.md](backups.md) | restic backups — S3 config, per-accessory repos, retention, restore, and monitoring. |
 | [multi-region.md](multi-region.md) | Deploying one stack to multiple regional servers from a single fleet. |
-| [alerting.md](alerting.md) | Where alerts go — Telegram plus an optional generic webhook sink (Campfire/Slack/raw), and the fail-open guarantees. |
+| [alerting.md](alerting.md) | Where alerts go — `alert_recipients` (Telegram and declarative webhooks for Campfire/Slack/raw), per-recipient severity floors, muting, and fail-open guarantees. |
 | [debug-agent.md](debug-agent.md) | The `debugbot` limited-permission SSH user for AI-assisted read-only debugging. |
 | [performance.md](performance.md) | How fast a deploy is and why — Mitogen, SSH pipelining, and the `--profile` flag. |
 
@@ -106,6 +106,7 @@ for the current architecture.
   `tailnet-naming.md`.
 - **control region** — In a multi-region deploy with `access_gateway: headscale`, the one
   region that runs the actual Headscale coordination server; every other region runs only
-  the Tailscale daemon and registers against the control region's REST API. Set via
-  `headscale_control_region`. See `multi-region.md`'s "Headscale Access Gateway in
+  the Tailscale daemon and registers through the control host over SSH (running the
+  Headscale CLI in its container; opt-in REST API via `headscale_register_via_api: true`).
+  Set via `headscale_control_region`. See `multi-region.md`'s "Headscale Access Gateway in
   Multi-Region" section.

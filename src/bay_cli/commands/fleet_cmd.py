@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import subprocess
 import tomllib
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Annotated
 
 import typer
 
+from bay_cli import ansible as _ansible
 from bay_cli import console, runner
 from bay_cli.context import FLEET_ENV, FLEET_NAME_ENV, fleets_root
 from bay_cli.errors import BayError, ErrorCode
@@ -32,11 +34,99 @@ _FLEET_TEMPLATE = """\
 
 name = "{name}"
 default_box = "main"
-default_domain = "example.com"
+default_domain = "{domain}"
 
 [boxes.main]
 env = "production"
 """
+
+_SCAFFOLD_FLEET_TEMPLATE = """\
+# {file}: the fleet file. You edit it by hand; `bay compile` reads it.
+# Change the values below to match your boxes, then run `bay compile`.
+
+name = "{name}"
+format = 2
+default_box = "main"
+default_domain = "{domain}"
+primary_env = "production"
+
+[boxes.main]
+env = "production"
+"""
+
+_SCAFFOLD_HOSTS = """\
+[production]
+# Replace this documentation IP (RFC 5737) with your server's IP address.
+# `bay validate` warns until you replace it.
+203.0.113.10
+"""
+
+_SCAFFOLD_ALL_MAIN = """\
+---
+# Core fleet configuration (applies to all environments)
+
+# Default SSH user for provisioned servers.
+# On a fresh server where this user does not exist yet, `bay provision`
+# automatically falls back to root.
+ansible_user: bay-admin
+
+admin_user: bay-admin
+app_user: bay
+app_user_group: bay
+
+docker_users:
+  - "{{{{ admin_user }}}}"
+  - "{{{{ app_user }}}}"
+
+stack_name: {name}
+stack_dir: "/opt/{{{{ stack_name }}}}"
+docker_compose_file: "{{{{ stack_dir }}}}/docker-compose.yml"
+"""
+
+_SCAFFOLD_ACCESS_GATEWAY = """\
+---
+# Access gateway backend: none | wireguard | headscale
+# Start with `none` for a zero-friction first deploy (all services public).
+# Switch to `headscale` or `wireguard` when you need tailnet/VPN-only services.
+# See docs/access-gateways.md.
+access_gateway: none
+"""
+
+_SCAFFOLD_PROD_MAIN = """\
+---
+# Production-specific overrides.
+# Keep alert_recipients in group_vars/all/alerts.yml, not here.
+"""
+
+_SCAFFOLD_PROD_DOMAINS = """\
+---
+# Production domain configuration
+domain_base: {domain}
+
+# Let's Encrypt ACME email (required for automatic HTTPS certificates).
+# Replace the placeholder before deploying; `bay validate` checks this.
+letsencrypt_email: "{email}"
+"""
+
+_SCAFFOLD_PROD_SECRETS = """\
+---
+# Vault-encrypted secrets for production.
+# Manage with:
+#   bay vault edit production
+#   bay vault set production <KEY>
+secrets: {}
+"""
+
+_SCAFFOLD_PATHS = [
+    FLEET_FILE,
+    ".gitignore",
+    "hosts/production",
+    "group_vars/all/main.yml",
+    "group_vars/all/access_gateway.yml",
+    "group_vars/production/main.yml",
+    "group_vars/production/domains.yml",
+    "group_vars/production/secrets.yml",
+]
 
 
 _FIRST_COMMIT = "bay: fleet init"
@@ -58,21 +148,90 @@ def _check_name(name: str) -> None:
         )
 
 
-def _first_commit(dest: Path) -> None:
-    """``git init``, then commit the two files. A failure leaves the fleet and warns."""
+def _write_vault_pass(dest: Path) -> Path:
+    """Create a random ``.vault_pass`` with mode ``0600``."""
+    vault_pass = dest / ".vault_pass"
+    fd = os.open(vault_pass, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(secrets.token_urlsafe(32) + "\n")
+    finally:
+        os.chmod(vault_pass, 0o600)
+    return vault_pass
+
+
+def _encrypt_secrets(secrets_file: Path, vault_pass: Path) -> bool:
+    """Encrypt ``secrets_file`` in place with ``vault_pass``. Returns True on success."""
+    try:
+        proc = subprocess.run(
+            [
+                _ansible.tool("ansible-vault"),
+                "encrypt",
+                "--vault-password-file",
+                str(vault_pass),
+                str(secrets_file),
+            ],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _write_scaffold(dest: Path, *, name: str, domain: str, email: str) -> bool:
+    """Populate a ready-to-validate fleet skeleton under ``dest``.
+
+    Returns True when ``group_vars/production/secrets.yml`` was encrypted in place.
+    """
+    (dest / "hosts").mkdir(parents=True, exist_ok=True)
+    (dest / "group_vars" / "all").mkdir(parents=True, exist_ok=True)
+    (dest / "group_vars" / "production").mkdir(parents=True, exist_ok=True)
+
+    (dest / FLEET_FILE).write_text(
+        _SCAFFOLD_FLEET_TEMPLATE.format(file=FLEET_FILE, name=name, domain=domain)
+    )
+    (dest / ".gitignore").write_text(_GITIGNORE)
+    (dest / "hosts" / "production").write_text(_SCAFFOLD_HOSTS)
+    (dest / "group_vars" / "all" / "main.yml").write_text(_SCAFFOLD_ALL_MAIN.format(name=name))
+    (dest / "group_vars" / "all" / "access_gateway.yml").write_text(_SCAFFOLD_ACCESS_GATEWAY)
+    (dest / "group_vars" / "production" / "main.yml").write_text(_SCAFFOLD_PROD_MAIN)
+    (dest / "group_vars" / "production" / "domains.yml").write_text(
+        _SCAFFOLD_PROD_DOMAINS.format(domain=domain, email=email)
+    )
+    secrets_file = dest / "group_vars" / "production" / "secrets.yml"
+    secrets_file.write_text(_SCAFFOLD_PROD_SECRETS)
+
+    vault_pass = _write_vault_pass(dest)
+    encrypted = _encrypt_secrets(secrets_file, vault_pass)
+    if not encrypted:
+        console.warning(
+            "Could not encrypt group_vars/production/secrets.yml automatically. "
+            "Run: bay vault encrypt production"
+        )
+    return encrypted
+
+
+def _first_commit(dest: Path, paths: list[str] | None = None) -> None:
+    """``git init``, then commit the initial fleet files. A failure leaves the fleet and warns."""
+    to_add = paths if paths is not None else [FLEET_FILE, ".gitignore"]
     try:
         runner.run(["git", "init", "--quiet", str(dest)])
     except (BayError, OSError, subprocess.SubprocessError):
         console.warning("git init failed. The fleet is created, but it is not a git repo yet.")
         return
     try:
-        runner.run(["git", "-C", str(dest), "add", FLEET_FILE, ".gitignore"])
+        runner.run(["git", "-C", str(dest), "add", *to_add])
         runner.run(["git", "-C", str(dest), "commit", "--quiet", "-m", _FIRST_COMMIT])
     except (BayError, OSError, subprocess.SubprocessError):
+        joined = " ".join(to_add)
         console.warning(
             "The first commit failed (for example, git has no user name or email). "
             "The fleet is created. Run: "
-            f'git -C {dest} add {FLEET_FILE} .gitignore && git -C {dest} commit -m "{_FIRST_COMMIT}"'
+            f'git -C {dest} add {joined} && git -C {dest} commit -m "{_FIRST_COMMIT}"'
         )
 
 
@@ -109,18 +268,49 @@ def init(
         str | None,
         typer.Option("--from", help="Clone the fleet from this git URL instead of creating it."),
     ] = None,
+    scaffold: Annotated[
+        bool,
+        typer.Option(
+            "--scaffold",
+            help="Create a ready-to-validate fleet skeleton (hosts/, group_vars/, access_gateway: none, and a random .vault_pass).",
+        ),
+    ] = False,
+    domain: Annotated[
+        str,
+        typer.Option(
+            "--domain",
+            help="Default domain written into bay.fleet.toml (and domains.yml with --scaffold).",
+        ),
+    ] = "example.com",
+    email: Annotated[
+        str,
+        typer.Option(
+            "--email",
+            help="Let's Encrypt ACME email written into group_vars/production/domains.yml (used with --scaffold).",
+        ),
+    ] = "CHANGE-ME@example.com",
 ) -> None:
     """Create a fleet at ~/.config/bay/fleets/<name>, or clone one with --from.
 
     A new fleet gets a minimal bay.fleet.toml, a .gitignore that holds
     .vault_pass, and a git repo with the first commit ("bay: fleet init").
+    Pass --scaffold to also write hosts/production, group_vars/ (with
+    access_gateway: none for a zero-friction first deploy), an encrypted
+    secrets.yml, and a random 0600 .vault_pass.
 
     Examples:
 
         bay fleet init prod
+        bay fleet init prod --scaffold --domain example.com --email ops@example.com
         bay fleet init prod --from git@example.com:team/fleet.git
     """
     _check_name(name)
+    if from_url is not None and scaffold:
+        raise BayError(
+            "--scaffold cannot be combined with --from",
+            hint="Drop --scaffold when cloning an existing fleet.",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
     dest = fleets_root() / name
     if dest.exists():
         raise BayError(
@@ -130,23 +320,43 @@ def init(
         )
     dest.parent.mkdir(parents=True, exist_ok=True)
 
+    encrypted_secrets = False
     if from_url is not None:
         runner.run(["git", "clone", from_url, str(dest)], message=f"Cloning {from_url}...")
         if not (dest / FLEET_FILE).is_file():
             console.warning(f"{FLEET_FILE} is not in the clone. Check that this is a fleet repo.")
         _warn_vault_pass_not_ignored(dest)
+    elif scaffold:
+        dest.mkdir()
+        encrypted_secrets = _write_scaffold(dest, name=name, domain=domain, email=email)
+        _first_commit(dest, _SCAFFOLD_PATHS)
     else:
         dest.mkdir()
-        (dest / FLEET_FILE).write_text(_FLEET_TEMPLATE.format(file=FLEET_FILE, name=name))
+        (dest / FLEET_FILE).write_text(
+            _FLEET_TEMPLATE.format(file=FLEET_FILE, name=name, domain=domain)
+        )
         (dest / ".gitignore").write_text(_GITIGNORE)
         _first_commit(dest)
 
     if console.is_json_mode():
-        console.emit_result({"name": name, "path": str(dest), "cloned": from_url is not None}, command="fleet init")
+        payload: dict[str, object] = {
+            "name": name,
+            "path": str(dest),
+            "cloned": from_url is not None,
+            "scaffolded": scaffold,
+        }
+        if scaffold:
+            payload["encrypted_secrets"] = encrypted_secrets
+        console.emit_result(payload, command="fleet init")
         return
     console.success(f"Fleet '{name}' is ready: {dest}")
     for line in _how_to_pick(name, dest):
         console.info(line)
+    if scaffold:
+        console.info(
+            "Next: set your server IP in hosts/production, set letsencrypt_email in "
+            "group_vars/production/domains.yml, then run `bay validate`."
+        )
 
 
 def _fleet_name_in(path: Path) -> str:

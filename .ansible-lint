@@ -15,13 +15,14 @@ exclude_paths:
   - .ansible/
   - .claude/
   - vendor/
-  - example/webhook.yml
 
 # File type mappings
 kinds:
   - playbook: "provision.yml"
   - playbook: "deploy.yml"
   - playbook: "restore.yml"
+  - playbook: "host_upgrade.yml"
+  - playbook: "backup-status.yml"
   - tasks: "roles/*/tasks/*.yml"
   - handlers: "roles/*/handlers/*.yml"
   - vars: "roles/*/vars/*.yml"

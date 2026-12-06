@@ -145,6 +145,7 @@ def _run(ctx: typer.Context, env: str | None, *, no_remote: bool, as_json: bool)
         console.show_banner(cx, subtitle="Doctor")
     report.add("Fleet", status, detail)
     _check_cli(report)
+    _check_vendor(report, cx.framework_root if cx is not None else None)
     fleet_doc: dict[str, Any] = {}
     if cx is not None:
         fleet_doc = _check_format(cx, report)
@@ -276,6 +277,46 @@ def _check_cli(report: Report) -> None:
     version = framework_version(root)
     status = "warn" if version == "unknown" else "ok"
     report.add("CLI", status, f"bay {version} at {root}")
+
+
+def _visible_entries(path: Path) -> list[Path]:
+    """Non-hidden children of ``path`` (ignores ``.gitkeep`` and dotfiles)."""
+    if not path.is_dir():
+        return []
+    return [child for child in path.iterdir() if not child.name.startswith(".")]
+
+
+def _check_vendor(report: Report, framework_root: Path | None = None) -> None:
+    """Verify Ansible Galaxy dependencies (vendor/roles and vendor/collections) are installed."""
+    from bay_cli.context import package_root
+
+    root = framework_root if framework_root is not None else package_root()
+    roles_dir = root / "vendor" / "roles"
+    collections_dir = root / "vendor" / "collections"
+
+    roles_entries = _visible_entries(roles_dir)
+    ac_dir = collections_dir / "ansible_collections"
+    collections_entries = _visible_entries(ac_dir) if ac_dir.is_dir() else _visible_entries(collections_dir)
+
+    missing: list[str] = []
+    if not roles_entries:
+        missing.append("vendor/roles")
+    if not collections_entries:
+        missing.append("vendor/collections")
+
+    if missing:
+        what = " and ".join(missing)
+        report.add(
+            "Galaxy deps",
+            "warn",
+            f"{what} not populated in {root / 'vendor'}; run bootstrap.sh or `make install` in {root}",
+        )
+    else:
+        report.add(
+            "Galaxy deps",
+            "ok",
+            f"vendor/roles ({len(roles_entries)}) and vendor/collections populated",
+        )
 
 
 def _check_vault(cx: Context, env: str, report: Report) -> None:

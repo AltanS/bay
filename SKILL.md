@@ -244,7 +244,7 @@ to reproduce it. The flags that change what a command *means*:
 - `bay server remove <ip>` — Remove a server from the inventory.
 - `bay service` — List services, show the catalog, add or repair GitHub push hooks, and prune orphan ones.
 - `bay service add-webhook <project>` — Create or repair the GitHub push hook of each build container of a project.
-- `bay service catalog` — List available service/accessory definitions from the catalog.
+- `bay service catalog [entry_id]` — List available service/accessory definitions from the catalog.
 - `bay service list` — List all configured services and accessories.
 - `bay service prune-webhooks <repo>` — List and optionally delete orphan GitHub webhooks for a repository.
 - `bay service show <name>` — Show the full configuration for a service or accessory.
@@ -342,7 +342,7 @@ Paths are relative to the framework root (`~/.local/share/bay/framework`).
 - `docs/host-upgrade.md` — `bay host upgrade`: OS package upgrades of one box, the deploy lock it holds, the firewall repair after an nftables upgrade, the checks and the reboot.
 - `docs/backups.md` — restic backups — S3 config, per-accessory repos, retention, restore, and monitoring.
 - `docs/multi-region.md` — Deploying one stack to multiple regional servers from a single fleet.
-- `docs/alerting.md` — Where alerts go — Telegram plus an optional generic webhook sink (Campfire/Slack/raw), and the fail-open guarantees.
+- `docs/alerting.md` — Where alerts go — `alert_recipients` (Telegram and declarative webhooks for Campfire/Slack/raw), per-recipient severity floors, muting, and fail-open guarantees.
 - `docs/debug-agent.md` — The `debugbot` limited-permission SSH user for AI-assisted read-only debugging.
 - `docs/performance.md` — How fast a deploy is and why — Mitogen, SSH pipelining, and the `--profile` flag.
 

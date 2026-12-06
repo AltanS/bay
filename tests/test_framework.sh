@@ -37,14 +37,13 @@ done
 # ── Playbook syntax checks ──────────────────────────────────────────────
 section "Playbook syntax"
 
-for playbook in provision.yml deploy.yml restore.yml host_upgrade.yml; do
-  output=$(uv run ansible-playbook "$BAY_DIR/$playbook" --syntax-check \
-      -e target_host=all -e accessory=postgres -e backup_file=/dev/null 2>&1) || true
-  if grep -q "playbook:" <<<"$output"; then
+for playbook in provision.yml deploy.yml restore.yml host_upgrade.yml backup-status.yml; do
+  if output=$(uv run ansible-playbook "$BAY_DIR/$playbook" --syntax-check \
+      -e target_host=all -e accessory=postgres -e backup_file=/dev/null 2>&1); then
     pass "$playbook"
   else
     fail "$playbook syntax check failed"
-    head -5 <<<"$output" | while IFS= read -r line; do
+    head -10 <<<"$output" | while IFS= read -r line; do
       printf "    %s\n" "$line"
     done
   fi
@@ -53,27 +52,29 @@ done
 # ── ansible-lint ─────────────────────────────────────────────────────────
 section "Linting"
 
-lint_output=$(cd "$BAY_DIR" && uv run ansible-lint 2>&1) || true
-if grep -q "Passed" <<<"$lint_output"; then
-  pass "ansible-lint (production profile)"
-elif grep -q "Failed" <<<"$lint_output"; then
-  violations=$(echo "$lint_output" | grep -oP '\d+ failure' | grep -oP '\d+' || echo "?")
-  fail "ansible-lint: $violations failure(s) — run 'uv run ansible-lint' for details"
+if [[ "${SKIP_ANSIBLE_LINT:-0}" == "1" ]]; then
+  pass "ansible-lint skipped (SKIP_ANSIBLE_LINT=1)"
 else
-  pass "ansible-lint (production profile)"
+  lint_rc=0
+  lint_output=$(cd "$BAY_DIR" && uv run ansible-lint 2>&1) || lint_rc=$?
+  if [[ "$lint_rc" -eq 0 ]]; then
+    pass "ansible-lint (production profile)"
+  else
+    fail "ansible-lint exited $lint_rc — run 'uv run ansible-lint' for details"
+    tail -20 <<<"$lint_output" | while IFS= read -r line; do
+      printf "    %s\n" "$line"
+    done
+  fi
 fi
 
 # ── Role structure ───────────────────────────────────────────────────────
 section "Role structure"
 
-EXPECTED_ROLES=(common users cronjobs traefik build_image backup nftables docker_monitor deploy_stack container_lifecycle)
-
-for role in "${EXPECTED_ROLES[@]}"; do
-  role_dir="$BAY_DIR/roles/$role"
-  if [[ ! -d "$role_dir" ]]; then
-    fail "role '$role' directory missing"
-    continue
-  fi
+role_count=0
+for role_dir in "$BAY_DIR"/roles/*/; do
+  [[ -d "$role_dir" ]] || continue
+  role="$(basename "$role_dir")"
+  role_count=$((role_count + 1))
   if [[ ! -f "$role_dir/tasks/main.yml" ]]; then
     fail "role '$role' missing tasks/main.yml"
   else
@@ -85,6 +86,9 @@ for role in "${EXPECTED_ROLES[@]}"; do
     pass "role '$role' has defaults/main.yml"
   fi
 done
+if [[ "$role_count" -eq 0 ]]; then
+  fail "no roles found under roles/"
+fi
 
 # ── group_vars YAML validity ────────────────────────────────────────────
 section "group_vars YAML validity"

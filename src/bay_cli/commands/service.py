@@ -284,26 +284,112 @@ def show(ctx: typer.Context, name: str = typer.Argument(help="Service or accesso
             console.console.print(f"    LINKS_{prefix}_URL")
 
 
+def _fleet_toml_defaults(ctx: typer.Context) -> dict[str, str]:
+    """Read fleet name/box/domain/env from bay.fleet.toml if available, else defaults."""
+    import tomllib
+
+    defaults = {"fleet": "prod", "box": "main", "domain": "example.com", "env": "production"}
+    cx = context_or_cwd(ctx)
+    fleet_file = cx.fleet_root / "bay.fleet.toml"
+    if not fleet_file.is_file():
+        return defaults
+    try:
+        doc = tomllib.loads(fleet_file.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return defaults
+    if isinstance(doc.get("name"), str) and doc["name"]:
+        defaults["fleet"] = doc["name"]
+    if isinstance(doc.get("default_box"), str) and doc["default_box"]:
+        defaults["box"] = doc["default_box"]
+    if isinstance(doc.get("default_domain"), str) and doc["default_domain"]:
+        defaults["domain"] = doc["default_domain"]
+    if isinstance(doc.get("primary_env"), str) and doc["primary_env"]:
+        defaults["env"] = doc["primary_env"]
+    return defaults
+
+
 @app.command()
 def catalog(
     ctx: typer.Context,
+    entry_id: str | None = typer.Argument(
+        None,
+        help="Optional catalog entry ID to inspect or render with --toml.",
+    ),
     filter: str | None = typer.Option(
         None,
         "--filter",
         "-f",
         help="Filter by category: service or accessory",
     ),
+    as_toml: bool = typer.Option(
+        False,
+        "--toml",
+        help="Output ready-to-paste bay.toml (service) or bay.fleet.toml [resources.*] (accessory) TOML.",
+    ),
 ) -> None:
     """List available service/accessory definitions from the catalog.
 
-    To run a catalog app, write a bay.toml for it (see docs/bay-toml.md).
+    Pass an entry ID with --toml to emit a ready-to-paste bay.toml (for a
+    service) or [resources.<name>] bay.fleet.toml block (for an accessory).
 
     Examples:
 
         bay service catalog
         bay service catalog --filter accessory
+        bay service catalog postgres --toml
+        bay service catalog vaultwarden --toml > bay.toml
     """
+    from bay_cli.catalog import render_toml_snippet
+    from bay_cli.errors import ErrorCode
+
     entries = _get_catalog(ctx)
+
+    if as_toml and entry_id is None:
+        raise BayError(
+            "--toml requires a catalog entry ID",
+            hint="Example: bay service catalog postgres --toml",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
+
+    if entry_id is not None:
+        entry = entries.get(entry_id)
+        if entry is None:
+            available = ", ".join(sorted(entries))
+            raise BayError(
+                f"catalog entry '{entry_id}' not found",
+                code=ErrorCode.NOT_FOUND,
+                field="catalog entry",
+                hint=f"Available entries: {available}" if available else None,
+            )
+        defaults = _fleet_toml_defaults(ctx)
+        snippet = render_toml_snippet(entry, **defaults)
+        target_file = "bay.toml" if entry.category == "service" else "bay.fleet.toml"
+        if console.is_json_mode():
+            console.emit_result(
+                {
+                    "id": entry.id,
+                    "name": entry.name,
+                    "category": entry.category,
+                    "dependencies": entry.dependencies,
+                    "default_access": entry.default_access,
+                    "domain_prefix": entry.domain_prefix,
+                    "target_file": target_file,
+                    "toml": snippet,
+                },
+                command="service.catalog",
+            )
+            return
+        if as_toml:
+            typer.echo(snippet, nl=False)
+            return
+        console.console.print()
+        console.console.print(f"[bold]{entry.id}[/bold] — {entry.name} ({entry.category})")
+        if entry.dependencies:
+            console.console.print(f"Dependencies: {', '.join(entry.dependencies)}")
+        console.console.print()
+        typer.echo(snippet, nl=False)
+        console.console.print()
+        return
 
     if filter:
         entries = {k: v for k, v in entries.items() if v.category == filter}

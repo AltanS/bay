@@ -2,7 +2,8 @@
 # Core project configuration
 # Values here apply to all environments
 
-# Default SSH user for provisioned servers (override with -u root for first run)
+# Default SSH user for provisioned servers.
+# On a fresh box without this user yet, `bay provision` falls back to root automatically.
 ansible_user: bay-admin
 
 admin_user: bay-admin

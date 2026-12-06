@@ -160,8 +160,13 @@ bay/
   provision.yml                # Server hardening playbook
   deploy.yml                   # Service deployment playbook (two-phase)
   restore.yml                  # Backup restore playbook
+  host_upgrade.yml             # Single-box OS package upgrade playbook (`bay host upgrade`)
+  backup-status.yml            # Backup status probe playbook (`bay backup status`)
   requirements.yml             # External Galaxy role dependencies
   pyproject.toml               # Python deps (Typer, Rich, Ansible)
+  SKILL.md                     # Agent orientation doc (`bay --skill`, `bay skill install`)
+  alerts/                      # Alert registry (`registry.yml`, IDs and severities)
+  catalog/                     # Curated service and accessory definitions (`bay service catalog`)
   src/bay_cli/                 # The CLI (Typer + Rich)
     cli.py                     # Typer app, command registration, entry point
     bay_toml.py                # bay.toml validator
@@ -229,6 +234,8 @@ roles/
 | `provision.yml` | One-time server hardening: users, SSH, firewall, CrowdSec, Docker | `bay provision production` |
 | `deploy.yml` | Repeatable deployment: build/pull images, deploy containers, write rig state | `bay deploy production` |
 | `restore.yml` | Restore an accessory from backup | `bay backup restore production postgres` (low-level: `bay restore production -- -e accessory=postgres -e confirm=yes`) |
+| `host_upgrade.yml` | Upgrade OS packages on one box under deploy lock | `bay host upgrade production --box <box>` |
+| `backup-status.yml` | Probe expected vs active backup targets and timers | `bay backup status` |
 
 All playbooks require a target environment as the first argument.
 

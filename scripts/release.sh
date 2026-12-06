@@ -38,6 +38,17 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
   exit 1
 fi
 
+# Ensure local main is not behind origin/main (and fetch remote tags before checking TAG)
+echo "Fetching origin..."
+git fetch origin --tags --quiet
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  BEHIND=$(git rev-list --count HEAD..origin/main)
+  if [[ "$BEHIND" -gt 0 ]]; then
+    echo "error: local main is ${BEHIND} commit(s) behind origin/main — pull or rebase before releasing"
+    exit 1
+  fi
+fi
+
 # Tag must not already exist
 if git rev-parse "$TAG" >/dev/null 2>&1; then
   echo "error: tag $TAG already exists"
@@ -85,15 +96,20 @@ else
     exit 1
   fi
 
+  TMP_LOG=$(mktemp)
+  trap 'rm -f "$TMP_LOG"' EXIT
+
   echo "  → lint"
-  if ! make lint >/dev/null; then
-    echo "error: 'make lint' failed — run it to see the findings"
+  if ! make lint >"$TMP_LOG" 2>&1; then
+    cat "$TMP_LOG" >&2
+    echo "error: 'make lint' failed — see findings above" >&2
     exit 1
   fi
 
   echo "  → tests"
-  if ! make test >/dev/null; then
-    echo "error: 'make test' failed — run it to see the failures"
+  if ! make test >"$TMP_LOG" 2>&1; then
+    tail -n 100 "$TMP_LOG" >&2
+    echo "error: 'make test' failed — showing last 100 lines above" >&2
     exit 1
   fi
 
@@ -127,29 +143,50 @@ fi
 
 echo "Releasing $TAG..."
 
-# Bump version.yml
-sed -i "s/^bay_version: .*/bay_version: \"${VERSION}\"/" version.yml
+# Bump version.yml and pyproject.toml in lockstep using portable Python
+# (avoids GNU-only `sed -i` / `0,/pat/` syntax that fails on macOS/BSD).
+# tests/test_pyproject_metadata.py fails the build if these drift, and uv.lock
+# records the package version too — a stale lock breaks CI's `uv sync --locked`.
+if ! python3 - "$VERSION" <<'PY'
+import re
+import sys
+from pathlib import Path
 
-# Verify the bump worked
-if ! grep -q "bay_version: \"${VERSION}\"" version.yml; then
-  echo "error: failed to update version.yml"
-  git checkout version.yml
-  exit 1
-fi
+version = sys.argv[1]
 
-# Bump pyproject.toml in lockstep. tests/test_pyproject_metadata.py fails the
-# build if these drift, and uv.lock records the package version too — a stale
-# lock breaks CI's `uv sync --locked`.
-sed -i "0,/^version = .*/s//version = \"${VERSION}\"/" pyproject.toml
+ver_path = Path("version.yml")
+ver_text = ver_path.read_text()
+new_ver, n = re.subn(
+    r"^bay_version: .*",
+    f'bay_version: "{version}"',
+    ver_text,
+    count=1,
+    flags=re.MULTILINE,
+)
+if n != 1:
+    sys.exit("error: failed to update version.yml")
+ver_path.write_text(new_ver)
 
-if ! grep -q "^version = \"${VERSION}\"" pyproject.toml; then
-  echo "error: failed to update pyproject.toml"
+py_path = Path("pyproject.toml")
+py_text = py_path.read_text()
+new_py, n = re.subn(
+    r"^version = .*",
+    f'version = "{version}"',
+    py_text,
+    count=1,
+    flags=re.MULTILINE,
+)
+if n != 1:
+    sys.exit("error: failed to update pyproject.toml")
+py_path.write_text(new_py)
+PY
+then
   git checkout version.yml pyproject.toml
   exit 1
 fi
 
-if ! uv lock; then
-  echo "error: uv lock failed"
+if ! uv lock --no-upgrade; then
+  echo "error: uv lock --no-upgrade failed"
   git checkout version.yml pyproject.toml uv.lock
   exit 1
 fi

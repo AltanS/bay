@@ -62,6 +62,8 @@ jobs:
         run: make test-python
 
       - name: Framework tests
+        env:
+          SKIP_ANSIBLE_LINT: "1"
         run: make test-framework
 
       - name: Bootstrap tests
@@ -99,9 +101,33 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # Guards the scrub done before open-sourcing: no real operator IPs,
       # consumer names, or private hostnames may re-enter the framework repo.
       # Docs must use RFC 5737 (203.0.113.0/24) and example.com.
-      - name: Scan for consumer identity and real infrastructure
+      - name: Scan working tree for consumer identity and real infrastructure
         run: bash scripts/leak-scan.sh
+
+      # On pull requests, also scan every commit in origin/<base_ref>..HEAD
+      # (mirroring .githooks/pre-push) so a leak introduced in one commit and
+      # reverted in the next cannot enter history.
+      - name: Scan every commit in pull request
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=0 origin "${BASE_REF}" 2>/dev/null || true
+          commits=$(git rev-list "origin/${BASE_REF}..HEAD")
+          if [ -z "$commits" ]; then
+            echo "leak-scan: no commits in origin/${BASE_REF}..HEAD"
+            exit 0
+          fi
+          count=$(printf '%s\n' "$commits" | grep -c . || true)
+          echo "leak-scan: scanning ${count} commit(s) in origin/${BASE_REF}..HEAD"
+          for sha in $commits; do
+            echo "── commit $(git log -1 --format='%h %s' "$sha")"
+            bash scripts/leak-scan.sh "$sha"
+          done

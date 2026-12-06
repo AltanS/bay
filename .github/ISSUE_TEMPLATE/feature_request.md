@@ -12,8 +12,8 @@ situation before the solution.
 
 ## Proposed behaviour
 
-What should Bay do instead? Be concrete: the command, the variable, the
-`services.yml` field.
+What should Bay do instead? Be concrete: the command, the variable, or the
+`bay.toml` / `bay.fleet.toml` field.
 
 ## Alternatives considered
 
@@ -22,11 +22,11 @@ What did you try, and why was it not enough?
 ## Where does it belong?
 
 - [ ] The framework (a role, the CLI, a playbook)
-- [ ] A consumer's `services.yml` or `group_vars/`
+- [ ] A fleet's `bay.toml`, `bay.fleet.toml`, or `group_vars/`
 - [ ] Not sure
 
-Bay is deliberately small. Anything a consumer can already express in its own
-`services.yml` usually belongs there, not here.
+Bay is deliberately small. Anything a fleet can already express in its own
+`bay.toml`, `bay.fleet.toml`, or `group_vars/` usually belongs there, not here.
 
 ## Anything else
 

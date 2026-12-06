@@ -14,8 +14,8 @@ scrubbed of that data on purpose and a leak scan runs in CI.
 
 ## Version
 
-Output of `bay status` (from your consumer repo), or the framework tag you
-are on:
+Output of `bay self version` (and optionally `bay status` from your fleet), or
+the framework tag you are on:
 
 ```
 ```
