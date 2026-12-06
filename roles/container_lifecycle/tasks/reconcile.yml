@@ -186,6 +186,7 @@
         'network_mode': _spec.network_mode | default(None),
         'ports': _spec.ports | default([]),
         'command': _spec.command | default(None),
+        'entrypoint': _spec.entrypoint | default(None),
         'user': _spec.user | default(None),
         'restart_policy': _spec.restart_policy | default('unless-stopped'),
         'mem_limit': _spec.mem_limit | default(None),
@@ -356,6 +357,77 @@
             owner: "{{ app_user }}"
             group: docker
             mode: "0640"
+
+    # ── Persist non-secret service specs for webhook swaps (M114) ───────────
+    # rebuild.sh delegates container recreation / zero-downtime canary swaps to
+    # `python3 -m bay_reconcile.swap <stack_dir>/.reconcile-specs/<svc>.json`
+    # so webhook pushes keep 100% spec parity (cap_drop, read_only, user,
+    # entrypoint, healthcheck, log_rotation, tmpfs, zero_downtime) without
+    # duplicating decrypted env secrets here (swap reads `env_file` at runtime).
+    - name: Reset persisted service specs list
+      ansible.builtin.set_fact:
+        _reconcile_service_specs: []
+      when: not (bay_reconciler_plan_only | default(false) | bool)
+
+    - name: Build persisted non-secret service specs
+      ansible.builtin.set_fact:
+        _reconcile_service_specs: "{{ (_reconcile_service_specs | default([])) + [_persisted] }}"
+      loop: "{{ _reconcile_entries | default([]) | selectattr('type', 'equalto', 'service') | list }}"
+      loop_control:
+        loop_var: _svc_entry
+        label: "{{ _svc_entry.name }}"
+      vars:
+        _env_files_by_name: >-
+          {{
+            _reconcile_specs
+            | selectattr('env_file', 'defined')
+            | items2dict(key_name='name', value_name='env_file')
+          }}
+        _svc_env_file: >-
+          {{
+            _env_files_by_name[_svc_entry.name]
+            if (_env_files_by_name is mapping and _svc_entry.name in _env_files_by_name)
+            else ''
+          }}
+        _persisted: >-
+          {{
+            _svc_entry
+            | dict2items
+            | rejectattr('key', 'in', ['env', 'env_file_change'])
+            | items2dict
+            | combine({
+                'env': {},
+                'stack': stack_name | default('bay'),
+                'managed_label': container_lifecycle_managed_label | default('bay.managed')
+              })
+            | combine({'env_file': _svc_env_file} if _svc_env_file else {})
+          }}
+      when: not (bay_reconciler_plan_only | default(false) | bool)
+      no_log: true
+
+    - name: Ensure persisted service specs directory exists
+      ansible.builtin.file:
+        path: "{{ stack_dir }}/.reconcile-specs"
+        state: directory
+        owner: "{{ app_user }}"
+        group: docker
+        mode: "0750"
+      when:
+        - not (bay_reconciler_plan_only | default(false) | bool)
+        - (_reconcile_service_specs | default([]) | length) > 0
+
+    - name: Persist non-secret service specs for webhook swaps
+      ansible.builtin.copy:
+        dest: "{{ stack_dir }}/.reconcile-specs/{{ _svc_spec.name }}.json"
+        content: "{{ _svc_spec | to_nice_json }}\n"
+        owner: "{{ app_user }}"
+        group: docker
+        mode: "0640"
+      loop: "{{ _reconcile_service_specs | default([]) }}"
+      loop_control:
+        loop_var: _svc_spec
+        label: "{{ _svc_spec.name }}"
+      when: not (bay_reconciler_plan_only | default(false) | bool)
 
     # ── Code pin (track mode, bay rollback) ─────────────────────────────────
     # `bay up` and `bay rollback` pass `bay_code_targets`: per container, the

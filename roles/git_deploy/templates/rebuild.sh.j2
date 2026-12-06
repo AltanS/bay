@@ -1174,6 +1174,64 @@ _config_hash_of() {
   printf '%s' "${h}"
 }
 
+# ── Container swap via bay_reconcile.swap (M114) ──
+# When a deploy has persisted this service's non-secret desired spec
+# (.reconcile-specs/<svc>.json) and shipped bay_reconcile (.reconcile),
+# delegate container recreation / zero-downtime canary swap to
+# `python3 -m bay_reconcile.swap`. That preserves 100% of the deploy spec
+# (cap_drop, read_only, user, entrypoint, healthcheck, log_rotation, tmpfs,
+# zero_downtime) without duplicating secrets into rebuild.sh. Boxes that have
+# not run a deploy since M114 fall back gracefully to `_run_container`.
+_can_reconcile_swap() {
+  [[ -f "${STACK_DIR}/.reconcile-specs/${SERVICE}.json" && -d "${RECONCILE_PYTHONPATH}" ]]
+}
+
+_reconcile_swap() {
+  local target_image="$1"
+  local swap_args=(
+    "${STACK_DIR}/.reconcile-specs/${SERVICE}.json"
+    --image "${target_image}"
+    --canary-timeout "${HEALTH_CHECK_TIMEOUT}"
+    --stop-timeout "{{ container_lifecycle_stop_timeout | default(30) | int }}"
+    --release-timeout "{{ bay_release_timeout | default(600) | int }}"
+  )
+  if _has_log_archive "${SERVICE}"; then
+    swap_args+=(
+      --log-flush-unit "${LOG_ARCHIVE_UNIT}"
+      --log-flush-timeout "${LOG_FLUSH_LIMIT}"
+      --log-flush-systemctl "${LOG_ARCHIVE_SYSTEMCTL}"
+    )
+  fi
+  _LOG_OLD_ID=$(docker inspect --format '{% raw %}{{.Id}}{% endraw %}' "${SERVICE}" 2>/dev/null || true)
+  PYTHONPATH="${RECONCILE_PYTHONPATH}" python3 -m bay_reconcile.swap "${swap_args[@]}"
+}
+
+# Run bay_reconcile.swap and handle failure cleanly (keep old live container,
+# restore the moving tag to prev_image, forget the failed commit tag, record CB
+# failure, and exit 1). Shared by both the pull path and the local build path
+# so there is one documented exit path in the observability contract.
+_reconcile_swap_or_fail() {
+  local target_image="$1" prev_image="${2:-}" failed_tag="${3:-}"
+  local swap_out swap_tail
+  _log "Delegating ${SERVICE} deploy to bay_reconcile.swap (${target_image})"
+  swap_out=$(mktemp)
+  if ! _reconcile_swap "${target_image}" >"${swap_out}" 2>&1; then
+    swap_tail=$(tail -c 400 "${swap_out}")
+    cat "${swap_out}" >&2 || true
+    rm -f "${swap_out}"
+    if [[ -n "${prev_image}" ]] && docker image inspect "${prev_image}" &>/dev/null; then
+      docker tag "${prev_image}" "${target_image}" 2>/dev/null || true
+    fi
+    _forget_failed_build "${SERVICE}" "${failed_tag}"
+    _log "bay_reconcile.swap failed for ${SERVICE}; previous container kept"
+    _record_failure "${SHA}" "Container swap" "${swap_tail}"
+    trap - ERR
+    exit 1
+  fi
+  cat "${swap_out}"
+  rm -f "${swap_out}"
+}
+
 # Record in this env's receipt which commit and image the container runs now
 # (`bay status`, `bay plan`). A failure is a log line, never a failed deploy:
 # the container is already running.
@@ -1326,8 +1384,12 @@ _handle_rollback() {
   # Retag previous image as current
   docker tag "${prev_tag}" "${current_tag}"
 
-  # Restart with previous image (uses _run_container defined in per-service block)
+  # Restart with previous image (uses _run_container defined in per-service block;
+  # _IN_ROLLBACK=1 tells _run_container to return non-zero on swap failure so
+  # :latest is restored below instead of exiting inside _reconcile_swap_or_fail).
+  _IN_ROLLBACK=1
   if ! _run_container; then
+    _IN_ROLLBACK=0
     _record_failure "${SHA}" "Rollback" "Failed to start container with previous image"
     notify_build build.rollback_failed "$(printf '\U0001f6d1 <b>ROLLBACK FAILED</b> — container would not start\n\n\u25b8 Host:       <code>%s</code>\n\u25b8 Service:    <code>%s</code>\n\u25b8 Time:       %s\n\nManual intervention required.\nInvestigate: <code>docker logs %s --tail 50</code>' \
       "${HOSTNAME}" "${svc}" "$(format_timestamp)" "${svc}")"
@@ -1337,6 +1399,7 @@ _handle_rollback() {
     fi
     exit 1
   fi
+  _IN_ROLLBACK=0
 
   # Verify rollback health
   if ! _wait_healthy "${svc}" "${HEALTH_CHECK_TIMEOUT}"; then
@@ -1614,7 +1677,7 @@ _log "Starting rebuild for ${SERVICE} at $(date -Iseconds)"
 {% if build.args is defined %}
   BUILD_ARGS=(
 {% for key, value in build.args.items() %}
-    --build-arg {{ key }}={{ value }}
+    --build-arg {{ (key ~ '=' ~ value) | quote }}
 {% endfor %}
   )
 {% else %}
@@ -1623,7 +1686,7 @@ _log "Starting rebuild for ${SERVICE} at $(date -Iseconds)"
 {% if build.secrets is defined %}
   declare -A BUILD_SECRETS=(
 {% for key, value in build.secrets.items() %}
-    ["{{ key }}"]="{{ value }}"
+    ["{{ dq(key) }}"]={{ value | quote }}
 {% endfor %}
   )
 {% else %}
@@ -1837,20 +1900,25 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
     _log "Tagged running image as ${IMAGE_REPO}:previous for rollback"
   fi
 
-  # Release with the pulled image while the old container still serves. On a
-  # failure the local moving tag goes back to the running image.
+  # Preflight checks before touching the running container.
   _preflight_recreate
-  _release_or_fail "${IMAGE_REF}" "${IMAGE_REF}" "${_PREV_DIGEST}"
+  if ! _can_reconcile_swap; then
+    # Release with the pulled image while the old container still serves. On a
+    # failure the local moving tag goes back to the running image.
+    _release_or_fail "${IMAGE_REF}" "${IMAGE_REF}" "${_PREV_DIGEST}"
 
-  # Carry the deploy's config-hash label over to the recreated container.
-  EXTRA_LABELS=()
-  _CARRIED_HASH=$(_config_hash_of "${SERVICE}")
-  [[ -n "${_CARRIED_HASH}" ]] && EXTRA_LABELS+=(-l "com.bay.config-hash=${_CARRIED_HASH}")
+    # Carry the deploy's config-hash label over to the recreated container.
+    EXTRA_LABELS=()
+    _CARRIED_HASH=$(_config_hash_of "${SERVICE}")
+    [[ -n "${_CARRIED_HASH}" ]] && EXTRA_LABELS+=(-l "com.bay.config-hash=${_CARRIED_HASH}")
+  fi
 
   # Restart container with the new image
-  docker stop "${SERVICE}" 2>/dev/null || true
-  _flush_logs_before_rm "${SERVICE}"
-  docker rm "${SERVICE}"   2>/dev/null || true
+  if ! _can_reconcile_swap; then
+    docker stop "${SERVICE}" 2>/dev/null || true
+    _flush_logs_before_rm "${SERVICE}"
+    docker rm "${SERVICE}"   2>/dev/null || true
+  fi
 
 {% set _pull_ns = namespace(first=true) %}
 {% for svc_name in git_deploy_rebuild_services %}
@@ -1896,6 +1964,14 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
 {% else %}
 {% set _egress_nets = svc_name | bay_egress_client_networks(accessories | default({})) %}
   _run_container() {
+    if _can_reconcile_swap; then
+      if [[ "${_IN_ROLLBACK:-0}" -eq 1 ]]; then
+        _reconcile_swap "${IMAGE_REF}"
+        return $?
+      fi
+      _reconcile_swap_or_fail "${IMAGE_REF}" "${_PREV_DIGEST}" "${EXPECTED_REVISION:+${IMAGE_REPO}:${EXPECTED_REVISION}}"
+      return 0
+    fi
     docker {{ 'create' if _egress_nets else 'run -d' }} \
       --name "{{ svc_name }}" \
       --hostname "{{ svc_name }}" \
@@ -2431,10 +2507,13 @@ elif [[ -n "${PRIMARY_IMAGE}" ]] && docker image inspect "${PRIMARY_IMAGE}:${SHA
   _log "Re-tagging from primary ${PRIMARY_IMAGE}:${SHA} (build dedup)"
   docker tag "${PRIMARY_IMAGE}:${SHA}" "${IMAGE_NAME}:${SHA}"
 else
-  # Write build secrets to temp files
+  # Write build secrets to mode-0700 private directory
+  LOCAL_SECRETS_DIR="${BUILD_DIR}/.secrets"
+  mkdir -p "${LOCAL_SECRETS_DIR}"
+  chmod 700 "${LOCAL_SECRETS_DIR}"
   SECRET_FLAGS=""
   for key in "${!BUILD_SECRETS[@]}"; do
-    TMPFILE="/tmp/build-secret-${SERVICE}-${key}"
+    TMPFILE="${LOCAL_SECRETS_DIR}/${SERVICE}-${key}"
     printf '%s' "${BUILD_SECRETS[$key]}" > "${TMPFILE}"
     chmod 600 "${TMPFILE}"
     SECRET_FLAGS="${SECRET_FLAGS} --secret id=${key},src=${TMPFILE}"
@@ -2463,7 +2542,7 @@ else
     rm -f "${BUILD_OUTPUT}"
     # Clean up secret temp files on failure
     for key in "${!BUILD_SECRETS[@]}"; do
-      rm -f "/tmp/build-secret-${SERVICE}-${key}"
+      rm -f "${LOCAL_SECRETS_DIR}/${SERVICE}-${key}"
     done
     # Disable ERR trap to avoid duplicate notification
     trap - ERR
@@ -2473,7 +2552,7 @@ else
 
   # Clean up secret temp files
   for key in "${!BUILD_SECRETS[@]}"; do
-    rm -f "/tmp/build-secret-${SERVICE}-${key}"
+    rm -f "${LOCAL_SECRETS_DIR}/${SERVICE}-${key}"
   done
 fi
 # The image of the head exists: a full build is done.
@@ -2492,7 +2571,9 @@ fi
 
 # ── Release, with the new commit's image, before :latest moves ──
 _preflight_recreate
-_release_or_fail "${IMAGE_NAME}:${SHA}"
+if ! _can_reconcile_swap; then
+  _release_or_fail "${IMAGE_NAME}:${SHA}"
+fi
 
 # ── The push may deploy: move :latest to this commit ──
 _promote_latest "${IMAGE_NAME}" "${SHA}"
@@ -2501,15 +2582,17 @@ _PROMOTED_ID=$(docker image inspect --format '{% raw %}{{.Id}}{% endraw %}' "${I
 
 # ── Restart with new image ──
 # Stop and remove old container, then recreate directly.
-# Brief downtime is acceptable for developer-triggered rebuilds.
-# The next Ansible deploy will manage the container via container_lifecycle.
+# When bay_reconcile.swap is available (_can_reconcile_swap), skip stop/rm here
+# so _run_container delegates a zero-downtime canary swap instead.
 # Carry the deploy's config-hash label over, so that deploy plans a noop.
-EXTRA_LABELS=()
-_CARRIED_HASH=$(_config_hash_of "${SERVICE}")
-[[ -n "${_CARRIED_HASH}" ]] && EXTRA_LABELS+=(-l "com.bay.config-hash=${_CARRIED_HASH}")
-docker stop "${SERVICE}" 2>/dev/null || true
-_flush_logs_before_rm "${SERVICE}"
-docker rm "${SERVICE}"   2>/dev/null || true
+if ! _can_reconcile_swap; then
+  EXTRA_LABELS=()
+  _CARRIED_HASH=$(_config_hash_of "${SERVICE}")
+  [[ -n "${_CARRIED_HASH}" ]] && EXTRA_LABELS+=(-l "com.bay.config-hash=${_CARRIED_HASH}")
+  docker stop "${SERVICE}" 2>/dev/null || true
+  _flush_logs_before_rm "${SERVICE}"
+  docker rm "${SERVICE}"   2>/dev/null || true
+fi
 
 {% for svc_name in git_deploy_services %}
 {% set svc = services[svc_name] %}
@@ -2546,6 +2629,14 @@ docker rm "${SERVICE}"   2>/dev/null || true
 {% else %}
 {% set _egress_nets = svc_name | bay_egress_client_networks(accessories | default({})) %}
   _run_container() {
+    if _can_reconcile_swap; then
+      if [[ "${_IN_ROLLBACK:-0}" -eq 1 ]]; then
+        _reconcile_swap "${IMAGE_NAME}:latest"
+        return $?
+      fi
+      _reconcile_swap_or_fail "${IMAGE_NAME}:latest" "${IMAGE_NAME}:previous" "${IMAGE_NAME}:${SHA}"
+      return 0
+    fi
     docker {{ 'create' if _egress_nets else 'run -d' }} \
       --name "{{ svc_name }}" \
       --hostname "{{ svc_name }}" \

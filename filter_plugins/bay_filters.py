@@ -460,6 +460,7 @@ class FilterModule:
             "bay_shlex_split": bay_shlex_split,
             "parse_env_file": parse_env_file,
             "to_docker_networks": to_docker_networks,
+            "bay_log_rotation_spec": bay_log_rotation_spec,
             "bay_traefik_labels": bay_traefik_labels,
             "bay_split_dns_domains": bay_split_dns_domains,
             "bay_host_tailnet_services": bay_host_tailnet_services,
@@ -690,6 +691,54 @@ def to_docker_networks(names):
     ['services'] -> [{'name': 'services'}]
     """
     return [{"name": n} for n in (names or [])]
+
+
+def bay_log_rotation_spec(override, defaults):
+    """Resolve per-container log rotation into docker_container kwargs.
+
+    Mirrors the `logging_block` Jinja macro so the lifecycle role passes the
+    same config to the docker_container module that the compose template
+    renders. Returns a dict with keys {log_driver, log_options} — or an empty
+    dict when the container opts out (in which case the container inherits
+    the daemon's log-driver defaults).
+
+    Args:
+        override: Per-container `log_rotation` value. May be a dict, False
+            (explicit opt-out), or None/missing (fall back to defaults).
+        defaults: Global `log_rotation_defaults` — a dict, or False to opt
+            out globally.
+
+    Returns:
+        dict with docker_container-ready keys, or {} to skip logging config.
+    """
+    if override is False:
+        return {}
+
+    if override is None:
+        if not isinstance(defaults, dict):
+            return {}
+        merged = dict(defaults)
+    elif isinstance(override, dict):
+        merged = {}
+        if isinstance(defaults, dict):
+            merged.update(defaults)
+        merged.update(override)
+    else:
+        return {}
+
+    driver = merged.get("driver")
+    max_size = merged.get("max_size")
+    max_file = merged.get("max_file")
+    if driver is None or max_size is None or max_file is None:
+        return {}
+
+    return {
+        "log_driver": str(driver),
+        "log_options": {
+            "max-size": str(max_size),
+            "max-file": str(max_file),
+        },
+    }
 
 
 # ── Traefik label generation ────────────────────────────────────────────

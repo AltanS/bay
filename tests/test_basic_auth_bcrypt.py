@@ -151,7 +151,11 @@ def test_basic_auth_label_is_stable_across_renders(mod):
 def test_no_copy_shells_out_to_openssl(path):
     src = _COPIES[path].read_text()
     assert '"-apr1"' not in src, f"{path} still runs openssl passwd -apr1"
-    assert "bcrypt" in src
+    if path == "root":
+        assert "bcrypt" in src
+    else:
+        # Role-local file is a thin re-export shim of top-level bay_filters.py.
+        assert "filter_plugins" in src and "bay_filters.py" in src
 
 
 def test_bcrypt_is_a_declared_dependency():

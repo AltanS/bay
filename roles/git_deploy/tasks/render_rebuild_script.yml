@@ -50,6 +50,7 @@
         dest: "{{ stack_dir }}/bin/rebuild.sh"
         owner: "{{ app_user }}"
         mode: "0700"
+      no_log: true
 
     # The git credential helper of each remote-strategy build, on the build
     # server. rebuild.sh clones and fetches a remote build's repo with
