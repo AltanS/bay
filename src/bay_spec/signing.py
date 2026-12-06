@@ -1,0 +1,97 @@
+"""Ed25519 manifest signing and fail-closed verification.
+
+Canonical JSON serialization excludes only the ``signature`` field so every
+other field (including ``signer_key_id``, ``box_name``, ``containers``, and
+``policy``) is cryptographically bound to the signature.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+from dataclasses import replace
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+
+from .models import HostManifest
+
+_ED25519_KEY_LEN = 32
+_ED25519_SIG_LEN = 64
+
+
+def canonical_manifest_bytes(manifest: HostManifest) -> bytes:
+    """Return canonical UTF-8 JSON bytes for ``manifest``, ignoring ``signature``."""
+    payload = manifest.to_dict()
+    payload.pop("signature", None)
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def manifest_digest(manifest: HostManifest) -> str:
+    """Return ``sha256:<hex>`` digest of ``manifest`` (ignoring ``signature``)."""
+    digest = hashlib.sha256(canonical_manifest_bytes(manifest)).hexdigest()
+    return f"sha256:{digest}"
+
+
+def generate_signing_keypair() -> tuple[str, str]:
+    """Generate an Ed25519 keypair as ``(public_key_b64, private_key_b64)``."""
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key()
+    pub_bytes = public_key.public_bytes(Encoding.Raw, PublicFormat.Raw)
+    priv_bytes = private_key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+    return (
+        base64.b64encode(pub_bytes).decode("ascii"),
+        base64.b64encode(priv_bytes).decode("ascii"),
+    )
+
+
+def sign_manifest(
+    manifest: HostManifest,
+    private_key_b64: str,
+    key_id: str = "",
+) -> HostManifest:
+    """Return a copy of ``manifest`` signed with the Ed25519 private key."""
+    raw_priv = base64.b64decode(private_key_b64.encode("ascii"), validate=True)
+    if len(raw_priv) != _ED25519_KEY_LEN:
+        raise ValueError(f"Ed25519 private key must be {_ED25519_KEY_LEN} bytes")
+    private_key = Ed25519PrivateKey.from_private_bytes(raw_priv)
+
+    signer_id = key_id if key_id else manifest.signer_key_id
+    unsigned = replace(manifest, signature=None, signer_key_id=signer_id)
+    sig_bytes = private_key.sign(canonical_manifest_bytes(unsigned))
+    return replace(unsigned, signature=base64.b64encode(sig_bytes).decode("ascii"))
+
+
+def verify_manifest(manifest: HostManifest, public_key_b64: str) -> bool:
+    """Verify ``manifest.signature`` against ``public_key_b64`` (fail-closed).
+
+    Returns ``False`` on any missing signature, malformed key/signature, or
+    tampered manifest field. Never raises on verification failure.
+    """
+    if not manifest.signature or not public_key_b64:
+        return False
+    try:
+        raw_pub = base64.b64decode(public_key_b64.encode("ascii"), validate=True)
+        raw_sig = base64.b64decode(manifest.signature.encode("ascii"), validate=True)
+        if len(raw_pub) != _ED25519_KEY_LEN or len(raw_sig) != _ED25519_SIG_LEN:
+            return False
+        public_key = Ed25519PublicKey.from_public_bytes(raw_pub)
+        public_key.verify(raw_sig, canonical_manifest_bytes(manifest))
+        return True
+    except (InvalidSignature, ValueError, binascii.Error, UnicodeEncodeError):
+        return False

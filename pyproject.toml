@@ -45,6 +45,7 @@ build-backend = "setuptools.build_meta"
 
 [project.scripts]
 bay = "bay_cli.cli:_main"
+bayd = "bayd.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -52,6 +53,8 @@ where = ["src"]
 [tool.setuptools.package-data]
 "bay_cli.schemas" = ["*.json"]
 "bay_reconcile" = ["py.typed"]
+"bay_spec" = ["py.typed"]
+"bayd" = ["py.typed"]
 
 [dependency-groups]
 dev = [
@@ -78,11 +81,11 @@ exclude-newer = "7 days"
 markers = ["serial: run without xdist contention (wall-clock measurement)"]
 
 [tool.mypy]
-# Strict typing is enforced for the new server-side reconciler only; the
-# existing bay_cli package predates this work and is not yet --strict clean.
+# Strict typing is enforced for the server-side reconciler, Bay v3 IR, and bayd;
+# the existing bay_cli package predates this work and is not yet --strict clean.
 python_version = "3.12"
 strict = true
-files = ["src/bay_reconcile"]
+files = ["src/bay_reconcile", "src/bay_spec", "src/bayd"]
 
 [[tool.mypy.overrides]]
 # The docker SDK ships no type stubs; it is only touched by sdk_client.py.

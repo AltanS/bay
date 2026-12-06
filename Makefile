@@ -10,7 +10,7 @@ lint: typecheck
 
 typecheck:
 	uv run mypy
-	uv run ruff check src/bay_reconcile tests/test_reconcile_*.py
+	uv run ruff check src/bay_reconcile src/bay_spec src/bayd tests/test_reconcile_*.py tests/test_bay_spec_*.py tests/test_bayd_*.py tests/test_v3_*.py
 
 lint-cli:
 	uv run ruff check --select E9,F,B --ignore B008,B904 src/bay_cli
