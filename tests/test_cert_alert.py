@@ -259,8 +259,10 @@ def test_same_certificate_in_two_stores_counts_once(probe):
 
 def test_two_runs_on_the_same_day_send_one_alert(probe):
     probe.write_store(probe.acme, probe.cert("c", 5))
-    probe.run()
-    probe.run(now=probe.now + 3600)
+    # Start at noon UTC so +3600s stays on the same UTC date even around 23:xx UTC.
+    noon = probe.now - probe.now % _DAY + _DAY // 2
+    probe.run(now=noon)
+    probe.run(now=noon + 3600)
     assert len(probe.alerts()) == 1
 
 
