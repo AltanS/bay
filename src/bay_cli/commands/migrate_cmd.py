@@ -22,11 +22,14 @@ app = typer.Typer(
 def _resolve_fleet_dir(ctx: typer.Context, fleet: Path | None) -> Path:
     if fleet is not None:
         return fleet.expanduser().resolve()
-    obj = getattr(ctx, "obj", None)
-    if isinstance(obj, Context):
-        return obj.fleet_root
-    if isinstance(obj, Mapping) and obj.get("fleet_root"):
-        return Path(str(obj["fleet_root"])).expanduser().resolve()
+    for candidate_obj in (getattr(ctx, "obj", None), getattr(ctx.find_root(), "obj", None)):
+        if isinstance(candidate_obj, Context):
+            return candidate_obj.fleet_root
+        global_fleet = getattr(candidate_obj, "fleet", None)
+        if global_fleet is not None:
+            return Path(global_fleet).expanduser().resolve()
+        if isinstance(candidate_obj, Mapping) and candidate_obj.get("fleet_root"):
+            return Path(str(candidate_obj["fleet_root"])).expanduser().resolve()
     env_fleet = os.environ.get("BAY_FLEET")
     if env_fleet:
         return Path(env_fleet).expanduser().resolve()

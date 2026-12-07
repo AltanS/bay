@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import signal
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -76,7 +77,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     def _shutdown_handler(signum: int, _frame: object) -> None:
         del signum
-        server.shutdown()
+        # server.shutdown() blocks until serve_forever() exits, so calling it
+        # synchronously from the main-thread signal handler deadlocks.
+        threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown_handler)
     signal.signal(signal.SIGINT, _shutdown_handler)
