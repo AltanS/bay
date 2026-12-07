@@ -6,7 +6,7 @@ Three parts, each pinned here:
    `/swagger` and sends them through `vpn-chain` (the vpn-only ipAllowList).
    Its labels are built in container_lifecycle/tasks/build_specs.yml, the
    place the reconciler reads; the compose partial only documents them. The
-   tailscale protocol paths of Headscale 0.29.7 must never match the router.
+   tailscale protocol paths of Headscale 0.29.8 must never match the router.
    `headscale_admin_api_public: true` adds no label, so the spec stays as it
    was before.
 2. tailscale_register: a box outside the control region registers by tasks
@@ -177,7 +177,7 @@ def _matches(rule: str, host: str, path: str) -> bool:
     return bool(eval(expr))  # noqa: S307 - only True/False/and/or/() are left
 
 
-# Every route of headscale 0.29.7 outside /api and /swagger, from
+# Every route of headscale 0.29.8 outside /api and /swagger, from
 # hscontrol/app.go `createRouter` (chi). The noise routes (/machine/map,
 # /machine/register ...) run inside the /ts2021 connection and never reach
 # Traefik as separate requests. Recheck this list when headscale_version moves.
@@ -209,7 +209,7 @@ ADMIN_PATHS = ["/api/v1/node", "/api/v1/apikey", "/api/v1/user", "/api", "/swagg
 
 
 def test_pinned_headscale_version_is_the_one_the_route_list_was_read_from():
-    assert _yaml(GATEWAY_DEFAULTS)["headscale_version"] == "0.29.7", (
+    assert _yaml(GATEWAY_DEFAULTS)["headscale_version"] == "0.29.8", (
         "headscale moved: check PROTOCOL_PATHS against hscontrol/app.go createRouter"
     )
 
@@ -251,7 +251,7 @@ def _compose(**ctx: Any) -> str:
     env = make_ansible_env(COMPOSE_DIR)
     env.filters["bool"] = _ansible_bool
     env.globals["macros"] = type("M", (), {"logging_block": staticmethod(lambda _: "")})
-    base = {"access_gateway": "headscale", "headscale_server": True, "headscale_version": "0.29.7",
+    base = {"access_gateway": "headscale", "headscale_server": True, "headscale_version": "0.29.8",
             "traefik_docker_network": "services", "headscale_domain": DOMAIN}
     return env.get_template("_headscale.j2").render(**{**base, **ctx})
 

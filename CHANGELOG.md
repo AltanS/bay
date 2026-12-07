@@ -8,6 +8,14 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [2.29.2] - 2026-12-07
+
+### Fixed
+- Headscale moves from 0.29.7 to 0.29.8. Headscale 0.29.7 sent every peer in a node's map with the capability version of the receiving node, not the peer's own. Tailscale 1.106 and newer use that version to pick a hybrid WireGuard handshake, so a 1.106 client (seen on Android) could not open a tunnel to any older peer: disco pings answered, no WireGuard handshake completed, and no traffic passed. 0.29.8 sends each peer its own version (headscale PR 3724). No config, route or database change.
+
+### Upgrade notes
+- Run `bay --fleet <path> deploy production --tags headscale` on the fleet that hosts Headscale. It recreates only the headscale container. Then reconnect affected 1.106 clients.
+
 ## [2.29.1] - 2026-12-02
 
 ### Fixed

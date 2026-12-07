@@ -21,7 +21,7 @@ Four changes, each pinned here:
 
 The container behaviour itself (that Headscale starts and its CLI works with
 these flags) needs a Docker daemon and was proven by hand against
-headscale/headscale:0.29.7; see the CHANGELOG entry.
+headscale/headscale:0.29.8; see the CHANGELOG entry.
 """
 
 from __future__ import annotations
@@ -285,7 +285,7 @@ def test_only_the_headscale_spec_hash_moves():
 
 
 def _entry(**over: Any) -> dict[str, Any]:
-    return {"name": "headscale", "image": "headscale/headscale:0.29.7", "type": "infra",
+    return {"name": "headscale", "image": "headscale/headscale:0.29.8", "type": "infra",
             "config_hash": "abc", **over}
 
 
@@ -352,7 +352,7 @@ def _client() -> tuple[SdkDockerClient, _Fake]:
 def test_sdk_create_passes_the_hardening():
     client, fake = _client()
     client.create(ContainerSpec(
-        name="headscale", image="headscale/headscale:0.29.7", type="infra", config_hash="h",
+        name="headscale", image="headscale/headscale:0.29.8", type="infra", config_hash="h",
         networks=("services",), volumes=("/opt/headscale/config:/etc/headscale:ro",),
         read_only=True, tmpfs=("/var/run/headscale",), cap_drop=("ALL",),
         cap_add=("DAC_OVERRIDE",), security_opt=("no-new-privileges:true",),

@@ -779,7 +779,7 @@ The tailscale protocol paths stay on the main router and stay public. Clients
 need them to join and to stay connected: `/ts2021`, `/key`, `/register/...`,
 `/auth/...`, `/oidc/callback`, `/verify`, `/derp`, `/bootstrap-dns`,
 `/machine/ping-response`, `/apple`, `/windows`, `/health`, `/version`.
-`tests/test_headscale_admin_api.py` checks this list against Headscale 0.29.7.
+`tests/test_headscale_admin_api.py` checks this list against Headscale 0.29.8.
 Check it again when the pinned version moves.
 
 Bay does not call the API itself. `bay gateway` runs the Headscale CLI in the
