@@ -8,6 +8,32 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [2.30.0] - 2026-12-07
+
+Hardens container swaps, secret rendering, firewall reloads, webhook deploy parity, CLI `--json`/performance consistency, and open-source onboarding.
+
+### Fixed
+- **Fail-closed canary swaps (`bay_reconcile`):** `_canary_swap` no longer catches `_CanaryUnhealthy` in its rescue fallback to replace the healthy live container with an unhealthy image. A failed canary now tears down only the canary, keeps the live container serving, and fails the action with status/health diagnostics.
+- **Safe `Recreate` with rename-to-rollback (`bay_reconcile`):** Non-canary recreates now stop the running container, rename it to `<name>-bay-rollback`, and restore + start it automatically if `docker create` fails, eliminating the remove-before-create outage window.
+- **Locked deploy receipts (`bay_reconcile.receipt`):** Serialized `write_receipt` and `stamp_main` with an exclusive `flock` on `<receipt_dir>/.<env>.lock` to prevent concurrent webhook builds and deploys from losing stamps.
+- **Full `run_release` wiring & thread-safe Docker client (`bay_reconcile`):** Release/migration containers now inherit secondary egress networks, DNS, resource limits, and hardening flags; `SdkDockerClient` uses thread-local Docker clients across parallel workers.
+- **Webhook rebuild container parity & zero-downtime swaps (`git_deploy`, `container_lifecycle`):** Deploys now persist non-secret service specs to `<stack_dir>/.reconcile-specs/<svc>.json` (`0640`), and `rebuild.sh` delegates both pull and local swaps to `python3 -m bay_reconcile.swap`. Webhook deploys now preserve `cap_drop`, `read_only`, `user`, `entrypoint`, `healthcheck`, `log_driver`/`log_options`, and honor `zero_downtime: true` canary swaps with graceful fallback.
+- **Secret exposure & backup hygiene:** Added `no_log: true` to `deploy_stack` service/accessory `.env` renders, `backup` script/repo tasks, and `rebuild.sh` renders; moved Restic/S3 credentials out of `backup.sh`/`maintenance.sh` into shell-quoted `0600` `restic.env`; shell-quoted `BUILD_SECRETS`/`BUILD_ARGS` and moved build secret temp files into `0700` `.secrets/`; added `--single-transaction --quick --routines --triggers` to `mysqldump`.
+- **Atomic `nftables` reload:** Replaced `systemd reload nftables` + `systemctl restart docker` + blanket `docker start` of exited containers with atomic `nft -f /etc/nftables.conf`, preserving Docker chains without host-wide container restarts.
+- **Exclusive SSH keys (`users`):** `authorized_key` now manages each user's key set exclusively so removed SSH keys are revoked on reprovision.
+- **Filter deduplication:** Moved `bay_log_rotation_spec` into top-level `filter_plugins/bay_filters.py` and replaced the 901-line drifted role-local duplicate under `roles/container_lifecycle/filter_plugins/bay_filters.py` with a re-export shim.
+- **`bay doctor` webhook probe:** Fixed the 5-argument call to `_probe_webhook_health` (which dropped `services_data` in 2.28.0) so `bay doctor` runs webhook checks cleanly.
+- **CI & release hardening:** Fixed `test_framework.sh` silent-pass bug on `ansible-lint` crashes and expanded role checks dynamically to all roles; added full `bay_cli` submodule import check to `test_bootstrap.sh`; updated CI `leak-scan` to scan full PR commit ranges; added `git fetch` behind-check, portable version bumping, and `uv lock --no-upgrade` to `scripts/release.sh`.
+
+### Added
+- **Unified `--json` contract:** `bay --json <cmd>` and `bay <cmd> --json` now behave consistently across all verbs; added `--json` to `bay approve`, `bay compile`, `bay import`, and `bay validate`, and standardized `ok: false` on JSON error envelopes.
+- **Control-plane speedups & multi-machine improvements:** Eliminated double fleet compilation in `bay up`, cached JSON Schema validators, consolidated `fleetsync.state()` git calls, parallelized multi-env `bay status`, added `mkstemp`+`fsync` atomic file writes, scoped `env_busy` per box while preserving `take_over`, added cross-platform dead-claim detection, fixed `_mitogen_env()` lookup for `uv tool` installs, and added fleet sync checks to `bay vault`.
+- **Open-source onboarding improvements:** Added `bay fleet init --scaffold`, a schema-valid v2 `example/bay.fleet.toml` + `example/projects/whoami/bay.toml`, `bay service catalog <id> --toml`, `bay init --local` for local git repos without `origin`, `bay doctor` Galaxy `vendor/` check, and `--version`/`--edge` + `--no-dev --locked` in `bootstrap.sh`.
+
+### Upgrade notes
+- Run `bay --fleet <path> deploy <env>` on existing boxes to ship the updated `bay_reconcile` package, `.reconcile-specs/<svc>.json`, and `rebuild.sh` swap delegation. No containers are restarted by this upgrade.
+- Boxes with `backup_enabled: true` should run `bay --fleet <path> deploy --rig <env> --tags backup` so `restic.env` is tightened to `0600` and `backup.sh`/`maintenance.sh` drop embedded credentials.
+
 ## [2.29.2] - 2026-12-07
 
 ### Fixed
