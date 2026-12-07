@@ -8,6 +8,19 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [3.1.0] - 2026-12-07
+
+Adds per-operator multi-signer support (`authorized_signers`) for Bay v3 so each operator workstation keeps its own local Ed25519 signing key without copying private keys across machines.
+
+### Added
+- **Multi-signer manifest verification (`bay_spec.signing.verify_manifest_any`):** Verifies signed `HostManifest` payloads against an `authorized_signers` map (`signer_id -> ed25519_public_key_b64`) with automatic fallback to legacy single-key `signing_public_key_b64`.
+- **`bayd` multi-signer config & audit trail:** `bayd` loads `[auth.authorized_signers]` from `/etc/bay/bayd.toml`, verifies manifests against all authorized signers, and records `verified_signer` in `plan`, `apply`, `adopt`, and state history. `roles/bayd` renders `bayd_authorized_signers` cleanly into `bayd.toml`.
+- **Operator signer key CLI:** Added `bay v3 keys add-signer <name> [--pub <b64> | --generate]`, `bay v3 keys revoke-signer <name>`, and `bay v3 keys list`. Local per-operator private keys live under `.bay-keys/signers/<name>.ed25519.key` (`0600`, automatically added to `.gitignore`), while only public keys are stored in `bay.v3.keys.json`.
+
+### Upgrade notes
+- Fully backward-compatible with `v3.0.0` single-key `bayd` installations.
+- To enroll a second workstation (e.g. `minibuch`), generate its key locally on that host, register its public key via `bay v3 keys add-signer minibuch --pub <b64>`, and redeploy `--tags bayd` (zero container restarts).
+
 ## [3.0.0] - 2026-12-07
 
 Introduces the opt-in **Bay v3** direct-to-box architecture (`bay_spec` typed IR, `bayd` host reconciliation daemon, Ed25519 manifest signing, per-box X25519+AES-256-GCM secrets, declarative Headscale ACL compilation, `bay dev`/`bay preview`, native `bay mcp` server, and a zero-downtime reversible v2-to-v3 box-by-box migration path). Existing Bay v2 fleets remain 100% compatible with zero breaking changes.
