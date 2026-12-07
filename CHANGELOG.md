@@ -8,6 +8,33 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [3.0.0] - 2026-12-07
+
+Introduces the opt-in **Bay v3** direct-to-box architecture (`bay_spec` typed IR, `bayd` host reconciliation daemon, Ed25519 manifest signing, per-box X25519+AES-256-GCM secrets, declarative Headscale ACL compilation, `bay dev`/`bay preview`, native `bay mcp` server, and a zero-downtime reversible v2-to-v3 box-by-box migration path). Existing Bay v2 fleets remain 100% compatible with zero breaking changes.
+
+### Added
+- **Typed IR, Signing, Per-Box Secrets, HA Traefik & Declarative ACLs (`src/bay_spec/`, `mypy --strict`):**
+  - Frozen `HostManifest` IR with canonical JSON digests and Ed25519 signing/verification (`bay_spec.signing`).
+  - Per-box sealed secret envelopes using X25519 + HKDF-SHA256 + AES-256-GCM bound to box AAD, plus `DualWindowRotation` (`bay_spec.secrets`).
+  - Multi-box HA Traefik v3 HTTP dynamic provider compiler supporting `boxes = [...]` and `replicas >= 2` (`bay_spec.traefik`).
+  - Declarative Headscale HuJSON ACL compiler and bidirectional half-listing auditor (`bay_spec.acl`).
+  - `compile_spec_hash` matching v2 `bay_spec_hash` so running v2 containers adopt with `NoOp` (zero restarts).
+- **Host Reconciliation Daemon (`src/bayd/`, `bayd` entrypoint, `mypy --strict`):**
+  - Serves `/v1/health`, `/v1/status`, `/v1/plan` (sub-second live dry-run), `/v1/apply` (JSON & NDJSON streaming), `/v1/rollback`, `/v1/adopt`, `/v1/traefik/config`, `/v1/webhook/github`, `/v1/webhook/pull-image` (solving the held-build race via build epochs + circuit breakers + `bay_reconcile.swap`), `/v1/forensics`, `/v1/logs/<service>?scrub=1`, and Prometheus `/metrics` with fail-closed Tailnet/bearer auth.
+  - Captures crash `ForensicBundle` diagnostics automatically on failed actions and writes v2-compatible `/var/lib/bay/receipts/<env>.json`.
+- **Direct Control Plane, Developer Tooling & Native MCP Server:**
+  - `bay v3 plan|up|status|top|rollback|forensics|keys|acl` talking directly to `bayd` (with multiplexed SSH `ControlMaster` fallback).
+  - `bay dev` (local compose twin generated from `bay.toml`) and `bay preview up|down <pr>` (ephemeral PR preview manifests with isolated DB/schema and TTL teardown).
+  - `bay mcp` — zero-dependency Model Context Protocol JSON-RPC 2.0 stdio server exposing read-only diagnostics and strictly policy-gated `bay_apply`.
+- **Zero-Downtime Reversible v2-to-v3 Server Migration (`roles/bayd/`, `bay migrate`, `docs/v3-migration.md`):**
+  - Opt-in `roles/bayd` (`bayd_enabled: false` by default) wired into `deploy.yml` with optional Phase-2 Traefik HTTP provider and Postgres continuous WAL PITR scripts; setting `bayd_enabled: false` stops/disables `bayd` cleanly with zero container restarts.
+  - `bay migrate preflight|prepare|verify|cutover|rollback|status` proving 100% zero-restart container adoption via read-only `POST /v1/adopt` before allowing box-by-box cutover.
+
+### Upgrade notes
+- **Zero breaking changes for existing Bay v2 fleets:** `bayd_enabled` defaults to `false`, so normal `bay up` / `bay deploy` runs behave identically to `v2.30.0`.
+- To migrate an existing box to Bay v3 without container downtime, follow `docs/v3-migration.md` (`bay migrate preflight` -> `prepare` -> `bay deploy <env> --tags bayd` -> `bay migrate verify` -> `cutover`).
+- After releasing from a local `main` checkout, run `bay skill update` on operator machines so installed agent `SKILL.md` files include the new `bay v3`, `bay migrate`, `bay dev`, `bay preview`, and `bay mcp` verbs.
+
 ## [2.30.0] - 2026-12-07
 
 Hardens container swaps, secret rendering, firewall reloads, webhook deploy parity, CLI `--json`/performance consistency, and open-source onboarding.
