@@ -11,7 +11,13 @@ from .forensics import (
     scrub_logs,
     should_auto_rollback,
 )
-from .reconciler import BAYD_VERSION, HostHooks, HostReconciler, SignatureVerificationError
+from .reconciler import (
+    BAYD_VERSION,
+    HostHooks,
+    HostReconciler,
+    ManifestVerificationError,
+    SignatureVerificationError,
+)
 from .server import BaydHTTPServer, create_server
 from .state import BaydState, StateStore, atomic_write_bytes, atomic_write_json
 from .telemetry import TelemetryRegistry
@@ -26,6 +32,7 @@ __all__ = [
     "HostBuilder",
     "HostHooks",
     "HostReconciler",
+    "ManifestVerificationError",
     "SignatureVerificationError",
     "StateStore",
     "TelemetryRegistry",

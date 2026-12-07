@@ -417,6 +417,104 @@ def v3_keys_rotate(
         console.success(f"Rotated {result['mode']} for box {box}")
 
 
+@keys_app.command("add-signer")
+def v3_keys_add_signer(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Signer name (e.g. operator hostname or 'ci').")],
+    pub: Annotated[
+        str | None,
+        typer.Option("--pub", help="Base64-encoded Ed25519 public key for the signer."),
+    ] = None,
+    generate: Annotated[
+        bool,
+        typer.Option(
+            "--generate",
+            help="Generate a new Ed25519 keypair under .bay-keys/signers/<name>.ed25519.key.",
+        ),
+    ] = False,
+    fleet: _FleetOpt = None,
+    as_json: _JsonOpt = False,
+) -> None:
+    """Authorize an operator Ed25519 signer key in bay.v3.keys.json."""
+    from bay_cli.errors import BayError
+    from bay_cli.v3_control import add_signer_key
+
+    fleet_dir = _resolve_fleet_dir(ctx, fleet)
+    try:
+        result = add_signer_key(fleet_dir, name, public_key_b64=pub, generate=generate)
+    except BayError as exc:
+        if console.want_json(as_json):
+            _emit_json({"ok": False, "error": str(exc)})
+        else:
+            console.error(str(exc))
+        raise typer.Exit(code=exc.exit_code) from exc
+
+    if console.want_json(as_json):
+        _emit_json(result)
+    else:
+        console.success(f"Authorized signer '{result['signer']}' in {result['public_keys_path']}")
+        if result.get("private_key_path"):
+            console.info(f"Private key written to {result['private_key_path']} (mode 0600)")
+        console.info(f"Public key: {result['public_key_b64']}")
+
+
+@keys_app.command("revoke-signer")
+def v3_keys_revoke_signer(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Signer name to revoke from authorized_signers.")],
+    fleet: _FleetOpt = None,
+    as_json: _JsonOpt = False,
+) -> None:
+    """Revoke an authorized operator Ed25519 signer key from bay.v3.keys.json."""
+    from bay_cli.errors import BayError
+    from bay_cli.v3_control import revoke_signer_key
+
+    fleet_dir = _resolve_fleet_dir(ctx, fleet)
+    try:
+        result = revoke_signer_key(fleet_dir, name)
+    except BayError as exc:
+        if console.want_json(as_json):
+            _emit_json({"ok": False, "error": str(exc)})
+        else:
+            console.error(str(exc))
+        raise typer.Exit(code=exc.exit_code) from exc
+
+    if console.want_json(as_json):
+        _emit_json(result)
+    else:
+        console.success(
+            f"Revoked signer '{result['revoked_signer']}' from {result['public_keys_path']}"
+        )
+        remaining = ", ".join(result.get("remaining_signers") or ()) or "(none)"
+        console.info(f"Remaining signers: {remaining}")
+
+
+@keys_app.command("list")
+def v3_keys_list(
+    ctx: typer.Context,
+    fleet: _FleetOpt = None,
+    as_json: _JsonOpt = False,
+) -> None:
+    """List authorized Ed25519 operator signers and legacy signing key status."""
+    from bay_cli.v3_control import list_signer_keys
+
+    fleet_dir = _resolve_fleet_dir(ctx, fleet)
+    result = list_signer_keys(fleet_dir)
+    if console.want_json(as_json):
+        _emit_json(result)
+    else:
+        console.header(f"Authorized Signers — {result['fleet_dir']}")
+        signers = result.get("signers") or ()
+        if not signers:
+            console.info("No per-operator authorized_signers configured.")
+        for entry in signers:
+            local_tag = " [local private key]" if entry.get("has_local_private_key") else ""
+            console.info(f"  {entry['name']}: {entry['public_key_b64']}{local_tag}")
+        if result.get("legacy_signing_public_key_b64"):
+            kid = result.get("legacy_signing_key_id") or "default"
+            console.info(f"Legacy fallback key ({kid}): {result['legacy_signing_public_key_b64']}")
+
+
 # ── bay v3 acl compile / audit ──────────────────────────────────────────────
 
 

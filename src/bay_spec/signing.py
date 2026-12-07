@@ -10,6 +10,7 @@ import base64
 import binascii
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import replace
 
 from cryptography.exceptions import InvalidSignature
@@ -95,3 +96,42 @@ def verify_manifest(manifest: HostManifest, public_key_b64: str) -> bool:
         return True
     except (InvalidSignature, ValueError, binascii.Error, UnicodeEncodeError):
         return False
+
+
+def verify_manifest_any(
+    manifest: HostManifest,
+    authorized_signers: Mapping[str, str],
+    *,
+    fallback_public_key_b64: str = "",
+) -> tuple[bool, str]:
+    """Verify ``manifest`` against ``authorized_signers`` or a legacy fallback key.
+
+    Fail-closed: returns ``(False, "")`` whenever ``manifest.signature`` is empty or
+    no configured public key verifies the canonical manifest bytes.
+
+    Resolution order:
+    1. If ``manifest.signer_key_id`` is present in ``authorized_signers``, verify
+       against that signer's public key and return ``(True, manifest.signer_key_id)``.
+    2. Otherwise iterate ``authorized_signers.items()`` and return
+       ``(True, signer_name)`` on the first valid verification.
+    3. If ``fallback_public_key_b64`` is non-empty and verifies, return
+       ``(True, manifest.signer_key_id or "default")``.
+    """
+    if not manifest.signature:
+        return False, ""
+
+    key_id = manifest.signer_key_id or ""
+    if key_id and key_id in authorized_signers:
+        if verify_manifest(manifest, authorized_signers[key_id]):
+            return True, key_id
+
+    for signer_name, public_key_b64 in authorized_signers.items():
+        if signer_name == key_id:
+            continue
+        if verify_manifest(manifest, public_key_b64):
+            return True, signer_name
+
+    if fallback_public_key_b64 and verify_manifest(manifest, fallback_public_key_b64):
+        return True, key_id or "default"
+
+    return False, ""

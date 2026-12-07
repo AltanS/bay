@@ -17,6 +17,7 @@ import typer
 from typer.testing import CliRunner
 
 from bay_cli.commands import v3_cmd
+from bay_cli.errors import BayError
 from bay_cli.v3_client import (
     AutoFallbackClient,
     BaydClient,
@@ -28,6 +29,7 @@ from bay_cli.v3_client import (
 from bay_cli.v3_control import (
     KEYS_PRIVATE_DIR,
     KEYS_PUBLIC_FILE,
+    add_signer_key,
     audit_fleet_acl,
     compile_fleet_acl,
     compile_fleet_manifests,
@@ -39,6 +41,9 @@ from bay_cli.v3_control import (
     direct_status,
     direct_up,
     init_v3_keys,
+    list_signer_keys,
+    load_local_signing_key,
+    revoke_signer_key,
     rotate_box_secret,
     verify_approval,
 )
@@ -48,7 +53,9 @@ from bay_spec import (
     PolicySpec,
     compile_box_manifest,
     decrypt_secrets_for_box,
+    generate_signing_keypair,
     verify_manifest,
+    verify_manifest_any,
 )
 from bayd import BaydConfig, create_server
 
@@ -178,6 +185,7 @@ def running_bayd(
     box_name: str = "eu1",
     env: str = "prod",
     signing_public_key_b64: str | None = None,
+    authorized_signers: dict[str, str] | None = None,
     require_signed_manifests: bool = False,
     box_private_key_b64: str | None = None,
     bearer_token: str | None = "test-bearer-token",
@@ -197,6 +205,7 @@ def running_bayd(
         env_dir=base_dir / "env",
         config_dir=base_dir / "config",
         signing_public_key_b64=signing_public_key_b64,
+        authorized_signers=dict(authorized_signers or {}),
         require_signed_manifests=require_signed_manifests,
         box_private_key_b64=box_private_key_b64,
         bearer_token=bearer_token,
@@ -769,3 +778,185 @@ def test_v3_cli_commands_and_fast_import(tmp_path: Path) -> None:
     res_audit = runner.invoke(root_app, ["v3", "acl", "audit", "--fleet", str(fleet_dir), "--json"])
     assert res_audit.exit_code == 0, res_audit.output
     assert json.loads(res_audit.stdout)["ok"] is True
+
+
+def test_multisigner_keys_lifecycle_cli_and_live_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet_dir = tmp_path / "fleet"
+    _write_ha_fleet(fleet_dir)
+    init_res = init_v3_keys(fleet_dir)
+    legacy_pub = init_res["signing_public_key_b64"]
+
+    # 1. Generate per-operator key for alice -> 0600 private key + .gitignore + authorized_signers
+    alice_res = add_signer_key(fleet_dir, "alice-laptop", generate=True)
+    assert alice_res["ok"] is True
+    assert alice_res["generated"] is True
+    alice_key_path = Path(alice_res["private_key_path"])
+    assert alice_key_path == fleet_dir / ".bay-keys" / "signers" / "alice-laptop.ed25519.key"
+    assert stat.S_IMODE(alice_key_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(alice_key_path.parent.stat().st_mode) == 0o700
+    assert ".bay-keys/" in (fleet_dir / ".gitignore").read_text(encoding="utf-8")
+
+    # Public keys file retains legacy key AND never leaks private key
+    pub_doc = json.loads((fleet_dir / KEYS_PUBLIC_FILE).read_text(encoding="utf-8"))
+    assert pub_doc["signing_public_key_b64"] == legacy_pub
+    assert pub_doc["authorized_signers"]["alice-laptop"] == alice_res["public_key_b64"]
+    alice_priv = json.loads(alice_key_path.read_text(encoding="utf-8"))["private_key_b64"]
+    assert alice_priv not in json.dumps(pub_doc)
+
+    # 2. Register external public key for bob (no local private key written)
+    bob_pub, bob_priv = generate_signing_keypair()
+    bob_res = add_signer_key(fleet_dir, "bob-ci", public_key_b64=bob_pub)
+    assert bob_res["ok"] is True
+    assert bob_res["private_key_path"] is None
+
+    # Invalid signer names & bad public keys are rejected
+    with pytest.raises(BayError):
+        add_signer_key(fleet_dir, "../escape", generate=True)
+    with pytest.raises(BayError):
+        add_signer_key(fleet_dir, "badpub", public_key_b64="not-base64!!!")
+    with pytest.raises(BayError):
+        add_signer_key(fleet_dir, "missing-opt")
+
+    # 3. load_local_signing_key checks explicit signer, then hostname, then signing.ed25519.key
+    loaded_alice = load_local_signing_key(fleet_dir, signer_name="alice-laptop")
+    assert loaded_alice == (alice_priv, "alice-laptop")
+
+    monkeypatch.setattr("bay_cli.v3_control.socket.gethostname", lambda: "alice-laptop.example.com")
+    assert load_local_signing_key(fleet_dir) == (alice_priv, "alice-laptop")
+
+    monkeypatch.setattr("bay_cli.v3_control.socket.gethostname", lambda: "unknown-host")
+    fallback_loaded = load_local_signing_key(fleet_dir)
+    assert fallback_loaded is not None
+    assert fallback_loaded[1] == init_res["signing_key_id"]
+
+    # When signing.ed25519.key is present, it takes precedence over legacy signing.key
+    ed_pub, ed_priv = generate_signing_keypair()
+    del ed_pub
+    (fleet_dir / ".bay-keys" / "signing.ed25519.key").write_text(
+        json.dumps({"key_id": "fleet-ed", "private_key_b64": ed_priv}) + "\n",
+        encoding="utf-8",
+    )
+    assert load_local_signing_key(fleet_dir) == (ed_priv, "fleet-ed")
+
+    # 4. list_signer_keys reflects both signers + local private key flags + legacy key
+    listed = list_signer_keys(fleet_dir)
+    assert listed["ok"] is True
+    assert set(listed["authorized_signers"]) == {"alice-laptop", "bob-ci"}
+    by_name = {entry["name"]: entry for entry in listed["signers"]}
+    assert by_name["alice-laptop"]["has_local_private_key"] is True
+    assert by_name["bob-ci"]["has_local_private_key"] is False
+    assert listed["legacy_signing_public_key_b64"] == legacy_pub
+
+    # 5. Live BaydHTTPServer multi-signer apply + revocation enforcement
+    manifests_alice = compile_fleet_manifests(
+        fleet_dir, "prod", box="eu1", signer_key_id="alice-laptop"
+    )
+    assert verify_manifest_any(manifests_alice["eu1"], listed["authorized_signers"]) == (
+        True,
+        "alice-laptop",
+    )
+    manifests_bob = compile_fleet_manifests(
+        fleet_dir,
+        "prod",
+        box="eu1",
+        signing_private_key_b64=bob_priv,
+        signer_key_id="bob-ci",
+    )
+
+    eu1_priv = (fleet_dir / KEYS_PRIVATE_DIR / "box-eu1.key").read_text(encoding="utf-8").strip()
+
+    with running_bayd(
+        tmp_path / "before-revoke",
+        box_name="eu1",
+        authorized_signers=listed["authorized_signers"],
+        require_signed_manifests=True,
+        box_private_key_b64=eu1_priv,
+        bearer_token="tok-multi",
+    ) as (url, _docker, _srv):
+        client = BaydClient(url, box_name="eu1", bearer_token="tok-multi")
+        plan_a = client.plan(manifests_alice["eu1"])
+        assert plan_a["verified_signer"] == "alice-laptop"
+        apply_a = client.apply(manifests_alice["eu1"])
+        assert apply_a["ok"] is True
+        assert apply_a["verified_signer"] == "alice-laptop"
+        plan_b = client.plan(manifests_bob["eu1"])
+        assert plan_b["verified_signer"] == "bob-ci"
+
+    # Revoke bob-ci -> bob gets HTTP 403 while alice stays valid
+    revoked = revoke_signer_key(fleet_dir, "bob-ci")
+    assert revoked["ok"] is True
+    assert revoked["remaining_signers"] == ["alice-laptop"]
+
+    with running_bayd(
+        tmp_path / "after-revoke",
+        box_name="eu1",
+        authorized_signers=revoked["authorized_signers"],
+        require_signed_manifests=True,
+        box_private_key_b64=eu1_priv,
+        bearer_token="tok-multi",
+    ) as (url2, _docker2, _srv2):
+        client2 = BaydClient(url2, box_name="eu1", bearer_token="tok-multi")
+        assert client2.plan(manifests_alice["eu1"])["verified_signer"] == "alice-laptop"
+        with pytest.raises(BaydClientError) as exc_info:
+            client2.plan(manifests_bob["eu1"])
+        assert exc_info.value.status_code == 403
+
+    # 6. CLI commands: bay v3 keys add-signer / list / revoke-signer
+    cli_fleet = tmp_path / "cli-fleet"
+    _write_ha_fleet(cli_fleet)
+    runner = CliRunner()
+    root_app = typer.Typer()
+    root_app.add_typer(v3_cmd.v3_app, name="v3")
+
+    r_add_gen = runner.invoke(
+        root_app,
+        ["v3", "keys", "add-signer", "op1", "--generate", "--fleet", str(cli_fleet), "--json"],
+    )
+    assert r_add_gen.exit_code == 0, r_add_gen.output
+    add_gen_doc = json.loads(r_add_gen.stdout)
+    assert add_gen_doc["ok"] is True
+    assert add_gen_doc["signer"] == "op1"
+    assert Path(add_gen_doc["private_key_path"]).is_file()
+    assert ".bay-keys/" in (cli_fleet / ".gitignore").read_text(encoding="utf-8")
+
+    op2_pub, _ = generate_signing_keypair()
+    r_add_pub = runner.invoke(
+        root_app,
+        [
+            "v3",
+            "keys",
+            "add-signer",
+            "op2",
+            "--pub",
+            op2_pub,
+            "--fleet",
+            str(cli_fleet),
+            "--json",
+        ],
+    )
+    assert r_add_pub.exit_code == 0, r_add_pub.output
+    assert json.loads(r_add_pub.stdout)["signer"] == "op2"
+
+    r_list = runner.invoke(
+        root_app,
+        ["v3", "keys", "list", "--fleet", str(cli_fleet), "--json"],
+    )
+    assert r_list.exit_code == 0, r_list.output
+    list_doc = json.loads(r_list.stdout)
+    assert sorted(list_doc["authorized_signers"].keys()) == ["op1", "op2"]
+
+    r_revoke = runner.invoke(
+        root_app,
+        ["v3", "keys", "revoke-signer", "op2", "--fleet", str(cli_fleet), "--json"],
+    )
+    assert r_revoke.exit_code == 0, r_revoke.output
+    assert json.loads(r_revoke.stdout)["remaining_signers"] == ["op1"]
+
+    r_revoke_missing = runner.invoke(
+        root_app,
+        ["v3", "keys", "revoke-signer", "does-not-exist", "--fleet", str(cli_fleet), "--json"],
+    )
+    assert r_revoke_missing.exit_code != 0
+    assert json.loads(r_revoke_missing.stdout)["ok"] is False

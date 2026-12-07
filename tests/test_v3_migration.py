@@ -23,7 +23,7 @@ from bay_cli import v3_migrate
 from bay_cli.commands import migrate_cmd
 from bay_reconcile.models import ContainerSpec, ContainerState, ReconcilerConfig
 from bay_reconcile.observe import HASH_LABEL, MANAGED_LABEL, STACK_LABEL
-from bay_spec import compile_box_manifest, sign_manifest
+from bay_spec import compile_box_manifest, generate_signing_keypair, sign_manifest
 from bayd import BaydConfig, create_server
 from bayd.config import config_from_dict
 
@@ -376,6 +376,8 @@ def test_end_to_end_zero_downtime_migration_and_rollback(tmp_path: Path) -> None
     assert stat.S_IMODE(signing_priv_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(box_priv_file.stat().st_mode) == 0o600
     assert (priv_dir / ".gitignore").read_text(encoding="utf-8").strip() == "*"
+    assert ".bay-keys/" in (fleet_dir / ".gitignore").read_text(encoding="utf-8")
+    assert prep["ansible_role_vars"]["bayd_authorized_signers"] == {}
     pub_doc = json.loads(pub_keys_file.read_text(encoding="utf-8"))
     assert "private_key_b64" not in json.dumps(pub_doc)
     assert pub_doc["signing_public_key_b64"] == prep["signing_public_key_b64"]
@@ -717,6 +719,7 @@ def test_bayd_role_structure_and_defaults() -> None:
     assert defaults["bayd_pitr_wal_bucket"] == ""
     assert defaults["bayd_auth_mode"] == "bearer"
     assert defaults["bayd_allowed_devices"] == []
+    assert defaults["bayd_authorized_signers"] == {}
 
     tasks = yaml.safe_load((ROLE_DIR / "tasks" / "main.yml").read_text(encoding="utf-8"))
     assert isinstance(tasks, list) and len(tasks) == 2
@@ -790,8 +793,16 @@ def test_bayd_role_templates_render_and_validate(tmp_path: Path) -> None:
         "bayd_pitr_wal_pg_data_dir": "/var/lib/postgresql/data",
     }
 
+    alice_pub, _ = generate_signing_keypair()
+    ci_pub, _ = generate_signing_keypair()
+    ctx["bayd_authorized_signers"] = {
+        "alice-laptop": alice_pub,
+        "ci.github": ci_pub,
+    }
+
     # bayd.toml.j2 parses via tomllib AND bayd.config.config_from_dict
     toml_text = jenv.get_template("bayd.toml.j2").render(**ctx)
+    assert "[auth.authorized_signers]" in toml_text
     parsed_toml = tomllib.loads(toml_text)
     bayd_cfg = config_from_dict(parsed_toml)
     assert bayd_cfg.listen_host == "100.64.0.22"
@@ -802,6 +813,16 @@ def test_bayd_role_templates_render_and_validate(tmp_path: Path) -> None:
     assert bayd_cfg.bearer_token == "test-bearer-token"
     assert bayd_cfg.allowed_tailnet_devices == ("ops-laptop.tailnet.internal",)
     assert bayd_cfg.github_webhook_secrets == {"example/api": "hook-secret"}
+    assert bayd_cfg.authorized_signers == {
+        "alice-laptop": alice_pub,
+        "ci.github": ci_pub,
+    }
+
+    # When bayd_authorized_signers is empty, [auth.authorized_signers] is omitted
+    ctx_no_signers = {**ctx, "bayd_authorized_signers": {}}
+    toml_empty = jenv.get_template("bayd.toml.j2").render(**ctx_no_signers)
+    assert "[auth.authorized_signers]" not in toml_empty
+    assert config_from_dict(tomllib.loads(toml_empty)).authorized_signers == {}
 
     # bayd.env.j2
     env_text = jenv.get_template("bayd.env.j2").render(**ctx)
@@ -933,4 +954,25 @@ def test_migration_modules_never_import_requests_or_ruamel_at_top_level() -> Non
         assert "import requests" not in src
         assert "from requests" not in src
         assert "ruamel" not in src
+
+
+def test_prepare_box_migration_preserves_authorized_signers_and_updates_gitignore(
+    tmp_path: Path,
+) -> None:
+    from bay_cli.v3_control import add_signer_key
+
+    fleet_dir = _make_sample_fleet(tmp_path)
+    alice_pub, _ = generate_signing_keypair()
+    add_signer_key(fleet_dir, "alice-laptop", public_key_b64=alice_pub)
+
+    # Remove .gitignore to confirm prepare_box_migration guarantees .bay-keys/ is present
+    (fleet_dir / ".gitignore").unlink()
+    prep = v3_migrate.prepare_box_migration(fleet_dir, "eu2")
+    assert prep["ok"] is True
+    assert ".bay-keys/" in (fleet_dir / ".gitignore").read_text(encoding="utf-8")
+    assert prep["ansible_role_vars"]["bayd_authorized_signers"] == {"alice-laptop": alice_pub}
+    assert prep["ansible_role_vars"]["bayd_require_signed_manifests"] is True
+
+    pub_doc = json.loads((fleet_dir / "bay.v3.keys.json").read_text(encoding="utf-8"))
+    assert pub_doc["authorized_signers"] == {"alice-laptop": alice_pub}
 

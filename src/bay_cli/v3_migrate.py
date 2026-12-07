@@ -397,16 +397,31 @@ def load_public_keys(fleet_dir: str | Path) -> dict[str, Any]:
             "schema_version": KEYS_SCHEMA_VERSION,
             "signing_key_id": "",
             "signing_public_key_b64": "",
+            "authorized_signers": {},
             "boxes": {},
         }
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping):
         raise ValueError(f"{path} must contain a JSON object")
     raw_boxes = raw.get("boxes")
+    raw_signers = raw.get("authorized_signers")
+    authorized_signers: dict[str, str] = {}
+    if isinstance(raw_signers, Mapping):
+        for k, v in raw_signers.items():
+            name = str(k).strip()
+            if not name:
+                continue
+            if isinstance(v, str) and v.strip():
+                authorized_signers[name] = v.strip()
+            elif isinstance(v, Mapping) and isinstance(v.get("public_key_b64"), str):
+                pub = v["public_key_b64"].strip()
+                if pub:
+                    authorized_signers[name] = pub
     return {
         "schema_version": int(raw.get("schema_version", KEYS_SCHEMA_VERSION)),
         "signing_key_id": str(raw.get("signing_key_id") or ""),
         "signing_public_key_b64": str(raw.get("signing_public_key_b64") or ""),
+        "authorized_signers": dict(sorted(authorized_signers.items())),
         "boxes": {str(k): dict(v) for k, v in raw_boxes.items() if isinstance(v, Mapping)}
         if isinstance(raw_boxes, Mapping)
         else {},
@@ -452,6 +467,19 @@ def _box_rollout_rank(box_name: str, box_cfg: Mapping[str, Any]) -> tuple[int, s
     return (1, box_name)
 
 
+def _ensure_fleet_gitignore_entry(fleet_root: Path, entry: str) -> bool:
+    gitignore = fleet_root / ".gitignore"
+    existing_lines: list[str] = []
+    if gitignore.is_file():
+        existing_lines = gitignore.read_text(encoding="utf-8").splitlines()
+    normalized = {line.strip().rstrip("/") for line in existing_lines if line.strip()}
+    if entry.strip().rstrip("/") in normalized:
+        return False
+    new_text = "\n".join(existing_lines) + ("\n" if existing_lines else "") + f"{entry}\n"
+    atomic_write_text(gitignore, new_text, mode=0o644)
+    return True
+
+
 def _ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     os.chmod(path, 0o700)
@@ -461,17 +489,9 @@ def _ensure_private_dir(path: Path) -> None:
 
 
 def _load_signing_private_key(fleet_root: Path) -> tuple[str, str] | None:
-    key_file = keys_private_dir(fleet_root) / SIGNING_KEY_FILENAME
-    if not key_file.is_file():
-        return None
-    raw = json.loads(key_file.read_text(encoding="utf-8"))
-    if not isinstance(raw, Mapping):
-        return None
-    priv = str(raw.get("private_key_b64") or "")
-    key_id = str(raw.get("key_id") or "")
-    if not priv:
-        return None
-    return priv, key_id
+    from bay_cli.v3_control import load_local_signing_key
+
+    return load_local_signing_key(fleet_root)
 
 
 def _is_valid_v2_receipt(receipt: object, expected_env: str) -> bool:
@@ -559,7 +579,9 @@ def preflight_fleet(
         issues.append(f"{KEYS_PUBLIC_FILE}: {exc}")
         pub_keys = {"signing_public_key_b64": "", "boxes": {}}
 
-    has_signing_key = bool(pub_keys.get("signing_public_key_b64"))
+    has_signing_key = bool(
+        pub_keys.get("signing_public_key_b64") or pub_keys.get("authorized_signers")
+    )
 
     # Inspect projects/*/bay.lock
     projects_by_box: dict[str, list[str]] = {}
@@ -691,8 +713,10 @@ def prepare_box_migration(
 
     signing_key_created = False
     box_key_created = False
+    gitignore_updated = False
     signing_pub = str(pub_doc.get("signing_public_key_b64") or "")
     signing_key_id = str(pub_doc.get("signing_key_id") or "")
+    authorized_signers: dict[str, str] = dict(pub_doc.get("authorized_signers") or {})
 
     box_entries = dict(pub_doc.get("boxes") or {})
     existing_box_entry = box_entries.get(box_name)
@@ -707,6 +731,7 @@ def prepare_box_migration(
     box_priv_path = box_priv_dir / f"{box_name}.x25519.key"
 
     if generate_keys:
+        gitignore_updated = _ensure_fleet_gitignore_entry(fleet_root, f"{KEYS_PRIVATE_DIR}/")
         _ensure_private_dir(priv_dir)
         box_priv_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(box_priv_dir, 0o700)
@@ -762,6 +787,7 @@ def prepare_box_migration(
             "schema_version": KEYS_SCHEMA_VERSION,
             "signing_key_id": signing_key_id,
             "signing_public_key_b64": signing_pub,
+            "authorized_signers": dict(sorted(authorized_signers.items())),
             "boxes": box_entries,
         }
         atomic_write_text(
@@ -776,7 +802,8 @@ def prepare_box_migration(
         "bayd_box_name": box_name,
         "bayd_port": 9443,
         "bayd_signing_public_key_b64": signing_pub,
-        "bayd_require_signed_manifests": bool(signing_pub),
+        "bayd_authorized_signers": dict(sorted(authorized_signers.items())),
+        "bayd_require_signed_manifests": bool(signing_pub or authorized_signers),
         "bayd_traefik_provider_enabled": False,
         "bayd_auth_mode": "bearer",
     }
@@ -802,10 +829,12 @@ def prepare_box_migration(
         "box_name": box_name,
         "keys_public_path": str(pub_path),
         "keys_private_dir": str(priv_dir),
+        "gitignore_updated": gitignore_updated,
         "signing_private_key_path": str(signing_priv_path),
         "box_private_key_path": str(box_priv_path),
         "signing_key_id": signing_key_id,
         "signing_public_key_b64": signing_pub,
+        "authorized_signers": dict(sorted(authorized_signers.items())),
         "box_public_key_b64": box_pub,
         "signing_key_created": signing_key_created,
         "box_key_created": box_key_created,
@@ -1251,7 +1280,9 @@ def migration_status(
         "ok": True,
         "fleet_dir": str(fleet_root),
         "fleet_name": fleet_name,
-        "has_signing_key": bool(pub_keys.get("signing_public_key_b64")),
+        "has_signing_key": bool(
+            pub_keys.get("signing_public_key_b64") or pub_keys.get("authorized_signers")
+        ),
         "total_boxes": len(rows),
         "v2_count": v2_count,
         "v3_count": v3_count,

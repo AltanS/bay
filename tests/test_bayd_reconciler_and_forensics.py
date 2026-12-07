@@ -26,6 +26,7 @@ from bay_spec import (
 from bayd import (
     BaydConfig,
     HostReconciler,
+    ManifestVerificationError,
     SignatureVerificationError,
     StateStore,
     TelemetryRegistry,
@@ -512,3 +513,98 @@ def test_sign_manifest_roundtrip_on_reconciler_plan(tmp_path: Path) -> None:
     out = reconciler.plan(manifest)
     assert out["ok"] is True
     assert out["is_noop"] is True
+    assert out["verified_signer"] == "k1"
+
+
+def test_config_loads_authorized_signers_from_toml_and_json(tmp_path: Path) -> None:
+    alice_pub, _ = generate_signing_keypair()
+    bob_pub, _ = generate_signing_keypair()
+
+    toml_path = tmp_path / "bayd-signers.toml"
+    toml_path.write_text(
+        'box_name = "eu1"\n'
+        "require_signed_manifests = true\n"
+        "\n"
+        "[auth.authorized_signers]\n"
+        f'"alice-laptop" = "{alice_pub}"\n'
+        f'"bob-ci" = "{bob_pub}"\n',
+        encoding="utf-8",
+    )
+    tcfg = load_config(toml_path)
+    assert tcfg.authorized_signers == {"alice-laptop": alice_pub, "bob-ci": bob_pub}
+
+    json_nested = tmp_path / "bayd-nested.json"
+    json_nested.write_text(
+        json.dumps({"box_name": "eu1", "auth": {"authorized_signers": {"alice": alice_pub}}}),
+        encoding="utf-8",
+    )
+    assert load_config(json_nested).authorized_signers == {"alice": alice_pub}
+
+    json_top = tmp_path / "bayd-top.json"
+    json_top.write_text(
+        json.dumps({"box_name": "eu1", "authorized_signers": {"bob": bob_pub}}),
+        encoding="utf-8",
+    )
+    assert load_config(json_top).authorized_signers == {"bob": bob_pub}
+
+
+def test_reconciler_multisigner_audit_revocation_and_legacy_compat(tmp_path: Path) -> None:
+    alice_pub, alice_priv = generate_signing_keypair()
+    bob_pub, bob_priv = generate_signing_keypair()
+    legacy_pub, legacy_priv = generate_signing_keypair()
+
+    cfg = _make_config(
+        tmp_path,
+        authorized_signers={"alice": alice_pub, "bob": bob_pub},
+        signing_public_key_b64=legacy_pub,
+        require_signed_manifests=True,
+    )
+    client = FakeDockerClient()
+    state = StateStore(cfg.state_dir)
+    telemetry = TelemetryRegistry()
+    reconciler = HostReconciler(cfg, client, state, telemetry)
+
+    base = HostManifest(manifest_id="mf-multi-1", box_name="eu1")
+    alice_mf = sign_manifest(base, alice_priv, key_id="alice")
+    bob_mf = sign_manifest(replace(base, manifest_id="mf-multi-2"), bob_priv, key_id="bob")
+    legacy_mf = sign_manifest(replace(base, manifest_id="mf-legacy"), legacy_priv, key_id="")
+
+    # Plan and apply record verified_signer in responses and persisted history
+    plan_alice = reconciler.plan(alice_mf)
+    assert plan_alice["verified_signer"] == "alice"
+    apply_alice = reconciler.apply(alice_mf)
+    assert apply_alice["verified_signer"] == "alice"
+
+    apply_bob = reconciler.apply(bob_mf)
+    assert apply_bob["verified_signer"] == "bob"
+
+    apply_legacy = reconciler.apply(legacy_mf)
+    assert apply_legacy["verified_signer"] == "default"
+
+    history = state.load().applied_history
+    assert [entry["verified_signer"] for entry in history[-3:]] == ["alice", "bob", "default"]
+
+    # Revoking bob rejects bob-signed manifests while keeping alice valid
+    revoked_cfg = replace(cfg, authorized_signers={"alice": alice_pub})
+    reconciler_revoked = HostReconciler(revoked_cfg, client, state, telemetry)
+    with pytest.raises(ManifestVerificationError):
+        reconciler_revoked.plan(bob_mf)
+    with pytest.raises(SignatureVerificationError):
+        reconciler_revoked.apply(bob_mf)
+    assert reconciler_revoked.plan(alice_mf)["verified_signer"] == "alice"
+
+    # Optional signing mode: unsigned passes, valid signature verifies, invalid signature fails
+    opt_cfg = replace(revoked_cfg, require_signed_manifests=False)
+    opt_reconciler = HostReconciler(opt_cfg, client, state, telemetry)
+    assert opt_reconciler.plan(base)["verified_signer"] == ""
+    assert opt_reconciler.plan(alice_mf)["verified_signer"] == "alice"
+    with pytest.raises(ManifestVerificationError):
+        opt_reconciler.plan(bob_mf)
+
+    # Required signing with zero keys configured fails closed
+    no_key_cfg = _make_config(tmp_path / "nokey", require_signed_manifests=True)
+    no_key_rec = HostReconciler(
+        no_key_cfg, FakeDockerClient(), StateStore(no_key_cfg.state_dir), TelemetryRegistry()
+    )
+    with pytest.raises(ManifestVerificationError):
+        no_key_rec.plan(alice_mf)

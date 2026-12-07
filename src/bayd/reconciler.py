@@ -46,7 +46,7 @@ from bay_spec.models import (
     render_env_file,
 )
 from bay_spec.secrets import SecretDecryptionError, decrypt_secrets_for_box
-from bay_spec.signing import verify_manifest
+from bay_spec.signing import verify_manifest_any
 from bay_spec.traefik import compile_traefik_dynamic_config
 
 from .config import BaydConfig
@@ -61,6 +61,9 @@ StreamCallback = Callable[[dict[str, Any]], None]
 
 class SignatureVerificationError(PermissionError):
     """Raised when a manifest fails Ed25519 signature verification."""
+
+
+ManifestVerificationError = SignatureVerificationError
 
 
 class HostHooks(Protocol):
@@ -123,17 +126,30 @@ class HostReconciler:
         """Return the current Traefik v3 HTTP provider dynamic configuration."""
         return dict(self._traefik_config)
 
-    def _verify_signature(self, manifest: HostManifest) -> None:
-        if not self.config.require_signed_manifests and not self.config.signing_public_key_b64:
-            return
-        if not self.config.signing_public_key_b64:
-            raise SignatureVerificationError(
-                "signed manifests required but signing_public_key_b64 is not configured"
+    def _verify_signature(self, manifest: HostManifest) -> str:
+        signers = self.config.authorized_signers
+        fallback = self.config.signing_public_key_b64 or ""
+        has_keys = bool(signers) or bool(fallback)
+
+        if not self.config.require_signed_manifests and not has_keys:
+            return ""
+        if not has_keys:
+            raise ManifestVerificationError(
+                "signed manifests required but no signing keys are configured "
+                "(authorized_signers and signing_public_key_b64 are empty)"
             )
-        if not verify_manifest(manifest, self.config.signing_public_key_b64):
-            raise SignatureVerificationError(
+        if not self.config.require_signed_manifests and not manifest.signature:
+            return ""
+        ok, verified_signer = verify_manifest_any(
+            manifest,
+            signers,
+            fallback_public_key_b64=fallback,
+        )
+        if not ok:
+            raise ManifestVerificationError(
                 f"manifest {manifest.manifest_id!r} failed Ed25519 signature verification"
             )
+        return verified_signer
 
     def _resolve_env_files(self, manifest: HostManifest) -> dict[str, dict[str, str]]:
         """Decrypt per-box encrypted env payloads (or read plaintext) in memory only."""
@@ -327,7 +343,7 @@ class HostReconciler:
     ) -> dict[str, Any]:
         """Verify signature, validate secrets in memory, and compute live reconcile plan."""
         started = time.monotonic()
-        self._verify_signature(manifest)
+        verified_signer = self._verify_signature(manifest)
         resolved_envs = self._resolve_env_files(manifest)
         desired = self._merge_runtime_env(manifest.containers, resolved_envs)
 
@@ -349,6 +365,7 @@ class HostReconciler:
             "ok": True,
             "manifest_id": manifest.manifest_id,
             "fleet_commit": manifest.fleet_commit,
+            "verified_signer": verified_signer,
             "box": manifest.box_name or self.config.box_name,
             "env": manifest.env or self.config.env,
             "is_noop": the_plan.is_noop,
@@ -404,7 +421,7 @@ class HostReconciler:
         started = time.monotonic()
         with self.state.host_lock():
             _emit(stream_cb, "verify", manifest_id=manifest.manifest_id)
-            self._verify_signature(manifest)
+            verified_signer = self._verify_signature(manifest)
 
             _emit(stream_cb, "secrets", count=len(manifest.env_files))
             resolved_envs = self._resolve_env_files(manifest)
@@ -518,6 +535,7 @@ class HostReconciler:
                     {
                         "manifest_id": manifest.manifest_id,
                         "fleet_commit": manifest.fleet_commit,
+                        "verified_signer": verified_signer,
                         "applied_at": _now_rfc3339(),
                         "ok": overall_ok,
                         "changed": changed,
@@ -534,6 +552,7 @@ class HostReconciler:
                 "changed": changed,
                 "manifest_id": manifest.manifest_id,
                 "fleet_commit": manifest.fleet_commit,
+                "verified_signer": verified_signer,
                 "plan": the_plan.summary(),
                 "results": report_dict["results"],
                 "written_env_files": written_env,
@@ -549,7 +568,7 @@ class HostReconciler:
 
     def adopt_v2(self, manifest: HostManifest) -> dict[str, Any]:
         """Non-destructive v2 adoption verifier: reports exact NoOp vs would-recreate diff."""
-        self._verify_signature(manifest)
+        verified_signer = self._verify_signature(manifest)
         resolved_envs = self._resolve_env_files(manifest)
         desired = self._merge_runtime_env(manifest.containers, resolved_envs)
 
@@ -592,6 +611,7 @@ class HostReconciler:
         report: dict[str, Any] = {
             "ok": True,
             "manifest_id": manifest.manifest_id,
+            "verified_signer": verified_signer,
             "checked_at": _now_rfc3339(),
             "all_zero_restart": len(would_recreate) == 0,
             "zero_restart_adopted": sorted(zero_restart_adopted),

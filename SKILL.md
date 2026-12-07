@@ -301,7 +301,10 @@ to reproduce it. The flags that change what a command *means*:
 - `bay v3 acl compile` — Compile a declarative least-privilege Headscale ACL from fleet + projects.
 - `bay v3 forensics <env>` — List or inspect crash forensic bundles captured by ``bayd``.
 - `bay v3 keys` — Manage Bay v3 Ed25519 fleet signing keys and per-box X25519 encryption keypairs.
+- `bay v3 keys add-signer <name>` — Authorize an operator Ed25519 signer key in bay.v3.keys.json.
 - `bay v3 keys init` — Generate Ed25519 fleet signing keys and per-box X25519 keypairs.
+- `bay v3 keys list` — List authorized Ed25519 operator signers and legacy signing key status.
+- `bay v3 keys revoke-signer <name>` — Revoke an authorized operator Ed25519 signer key from bay.v3.keys.json.
 - `bay v3 keys rotate <box>` — Rotate a box's X25519 keypair or a named secret with dual-window overlap.
 - `bay v3 plan <env>` — Fan out ``/v1/plan`` directly across boxes and evaluate PolicySpec guardrails.
 - `bay v3 rollback <env>` — Roll back boxes in ``env`` to their previous healthy manifest.

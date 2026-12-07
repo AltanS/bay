@@ -28,6 +28,7 @@ from bay_spec import (
     manifest_digest,
     sign_manifest,
     verify_manifest,
+    verify_manifest_any,
 )
 
 
@@ -244,6 +245,66 @@ def test_ed25519_sign_verify_and_tamper_rejection() -> None:
     # Malformed signature / key never raises — returns False
     assert verify_manifest(replace(signed, signature="not-valid-base64!!!"), pub_b64) is False
     assert verify_manifest(signed, "not-valid-key!!!") is False
+
+
+def test_verify_manifest_any_multisigner_revocation_and_legacy_fallback() -> None:
+    alice_pub, alice_priv = generate_signing_keypair()
+    bob_pub, bob_priv = generate_signing_keypair()
+    legacy_pub, legacy_priv = generate_signing_keypair()
+    rogue_pub, rogue_priv = generate_signing_keypair()
+    del rogue_pub
+
+    base = _sample_manifest()
+    signers = {
+        "malformed": "not-valid-base64!!!",
+        "alice-laptop": alice_pub,
+        "bob-workstation": bob_pub,
+    }
+
+    # Fail-closed on empty/missing signature even with keys configured
+    assert verify_manifest_any(base, signers, fallback_public_key_b64=legacy_pub) == (False, "")
+
+    # Direct signer_key_id lookup in authorized_signers
+    alice_signed = sign_manifest(base, alice_priv, key_id="alice-laptop")
+    assert verify_manifest_any(alice_signed, signers, fallback_public_key_b64=legacy_pub) == (
+        True,
+        "alice-laptop",
+    )
+
+    # Iteration match when signer_key_id is omitted or does not match the map key
+    bob_no_kid = sign_manifest(base, bob_priv, key_id="")
+    assert verify_manifest_any(bob_no_kid, signers) == (True, "bob-workstation")
+
+    bob_alias_kid = sign_manifest(base, bob_priv, key_id="different-hint")
+    assert verify_manifest_any(bob_alias_kid, signers) == (True, "bob-workstation")
+
+    # Legacy fallback key when signer is not in authorized_signers
+    legacy_with_kid = sign_manifest(base, legacy_priv, key_id="fleet-legacy")
+    assert verify_manifest_any(legacy_with_kid, signers, fallback_public_key_b64=legacy_pub) == (
+        True,
+        "fleet-legacy",
+    )
+    legacy_without_kid = sign_manifest(base, legacy_priv, key_id="")
+    assert verify_manifest_any(legacy_without_kid, {}, fallback_public_key_b64=legacy_pub) == (
+        True,
+        "default",
+    )
+
+    # Unknown signer fails closed
+    rogue_signed = sign_manifest(base, rogue_priv, key_id="alice-laptop")
+    assert verify_manifest_any(rogue_signed, signers, fallback_public_key_b64=legacy_pub) == (
+        False,
+        "",
+    )
+
+    # Tampered manifest fails closed
+    tampered = replace(alice_signed, box_name="eu9")
+    assert verify_manifest_any(tampered, signers, fallback_public_key_b64=legacy_pub) == (False, "")
+
+    # Revoking bob blocks bob while keeping alice valid
+    after_revoke = {"alice-laptop": alice_pub}
+    assert verify_manifest_any(bob_no_kid, after_revoke) == (False, "")
+    assert verify_manifest_any(alice_signed, after_revoke) == (True, "alice-laptop")
 
 
 def test_compile_spec_hash_matches_v2_bay_spec_hash() -> None:

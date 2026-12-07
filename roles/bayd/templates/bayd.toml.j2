@@ -43,3 +43,10 @@ max_log_lines = {{ bayd_max_log_lines | default(200) | int }}
 {{ repo_key | tojson }} = {{ secret_val | tojson }}
 {% endfor %}
 {% endif %}
+{% if bayd_authorized_signers | default({}) | length > 0 %}
+
+[auth.authorized_signers]
+{% for signer_name, signer_pub in (bayd_authorized_signers | dictsort) %}
+{{ signer_name | tojson }} = {{ signer_pub | tojson }}
+{% endfor %}
+{% endif %}

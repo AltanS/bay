@@ -17,7 +17,9 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets as py_secrets
+import socket
 import subprocess
 import threading
 import tomllib
@@ -57,6 +59,9 @@ from bay_spec.signing import generate_signing_keypair
 KEYS_PUBLIC_FILE = "bay.v3.keys.json"
 KEYS_PRIVATE_DIR = ".bay-keys"
 SIGNING_KEY_FILE = "signing.key"
+SIGNING_ED25519_KEY_FILE = "signing.ed25519.key"
+SIGNERS_SUBDIR = "signers"
+_SAFE_SIGNER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 ClientFactory = Callable[[str, Mapping[str, Any]], Any]
 
@@ -142,6 +147,58 @@ def load_v3_keys(fleet_dir: Path) -> dict[str, Any]:
     return dict(raw) if isinstance(raw, dict) else {}
 
 
+def _validate_signer_name(signer_name: str) -> str:
+    name = signer_name.strip()
+    if not name or ".." in name or not _SAFE_SIGNER_NAME_RE.match(name):
+        raise BayError(
+            f"invalid signer name {signer_name!r} "
+            "(must start with alphanumeric and use only [A-Za-z0-9._-])",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
+    return name
+
+
+def _extract_authorized_signers(pub_doc: Mapping[str, Any]) -> dict[str, str]:
+    raw = pub_doc.get("authorized_signers")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        name = str(k).strip()
+        if not name:
+            continue
+        if isinstance(v, str) and v.strip():
+            out[name] = v.strip()
+        elif isinstance(v, Mapping) and isinstance(v.get("public_key_b64"), str):
+            pub = v["public_key_b64"].strip()
+            if pub:
+                out[name] = pub
+    return out
+
+
+def _read_ed25519_private_key_file(
+    key_path: Path,
+    *,
+    default_key_id: str = "",
+) -> tuple[str, str] | None:
+    if not key_path.is_file():
+        return None
+    text = key_path.read_text(encoding="utf-8").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(parsed, Mapping):
+            return None
+        priv = str(parsed.get("private_key_b64") or "").strip()
+        key_id = str(parsed.get("key_id") or default_key_id).strip()
+        return (priv, key_id) if priv else None
+    return text, default_key_id
+
+
 def load_signing_private_key(fleet_dir: Path) -> str | None:
     """Read the Ed25519 fleet signing private key from ``.bay-keys/signing.key`` if present."""
     key_path = fleet_dir / KEYS_PRIVATE_DIR / SIGNING_KEY_FILE
@@ -149,6 +206,231 @@ def load_signing_private_key(fleet_dir: Path) -> str | None:
         return None
     val = key_path.read_text(encoding="utf-8").strip()
     return val or None
+
+
+def load_local_signing_key(
+    fleet_dir: Path | str,
+    signer_name: str | None = None,
+) -> tuple[str, str] | None:
+    """Load the local Ed25519 signing private key and its key ID.
+
+    Lookup order:
+    1. ``.bay-keys/signers/<signer_name or hostname>.ed25519.key``
+    2. ``.bay-keys/signing.ed25519.key``
+    3. Legacy ``.bay-keys/signing.key``
+    """
+    root = Path(fleet_dir)
+    priv_dir = root / KEYS_PRIVATE_DIR
+    signers_dir = priv_dir / SIGNERS_SUBDIR
+
+    candidates: list[str] = []
+    if signer_name is not None and signer_name.strip():
+        candidates.append(signer_name.strip())
+    else:
+        hostname = socket.gethostname().strip()
+        if hostname:
+            candidates.append(hostname)
+            short_host = hostname.split(".")[0]
+            if short_host and short_host not in candidates:
+                candidates.append(short_host)
+
+    for candidate in candidates:
+        if ".." in candidate or "/" in candidate or "\\" in candidate:
+            continue
+        signer_key_file = signers_dir / f"{candidate}.ed25519.key"
+        loaded = _read_ed25519_private_key_file(signer_key_file, default_key_id=candidate)
+        if loaded is not None:
+            return loaded
+
+    pub_doc = load_v3_keys(root)
+    fallback_key_id = str(pub_doc.get("signing_key_id") or "")
+
+    ed25519_key_file = priv_dir / SIGNING_ED25519_KEY_FILE
+    loaded = _read_ed25519_private_key_file(ed25519_key_file, default_key_id=fallback_key_id)
+    if loaded is not None:
+        return loaded
+
+    legacy_key_file = priv_dir / SIGNING_KEY_FILE
+    return _read_ed25519_private_key_file(legacy_key_file, default_key_id=fallback_key_id)
+
+
+def add_signer_key(
+    fleet_dir: Path | str,
+    signer_name: str,
+    *,
+    public_key_b64: str | None = None,
+    generate: bool = False,
+) -> dict[str, Any]:
+    """Register a per-operator Ed25519 public key in ``bay.v3.keys.json``.
+
+    When ``generate=True``, creates an Ed25519 keypair and stores the private key
+    under ``<fleet_dir>/.bay-keys/signers/<signer_name>.ed25519.key`` (mode ``0600``).
+    Always ensures ``.bay-keys/`` is listed in ``<fleet_dir>/.gitignore``.
+    """
+    name = _validate_signer_name(signer_name)
+    pub_arg = public_key_b64.strip() if isinstance(public_key_b64, str) else ""
+    if generate and pub_arg:
+        raise BayError(
+            "specify either public_key_b64 or generate=True, not both",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
+    if not generate and not pub_arg:
+        raise BayError(
+            "either --pub <base64-public-key> or --generate is required",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
+
+    root = Path(fleet_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    gitignore_updated = _ensure_gitignore_entry(root, f"{KEYS_PRIVATE_DIR}/")
+    now = _now_rfc3339()
+
+    private_key_path: str | None = None
+    if generate:
+        pub_b64, priv_b64 = generate_signing_keypair()
+        private_dir = root / KEYS_PRIVATE_DIR
+        private_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(private_dir, 0o700)
+        inner_gitignore = private_dir / ".gitignore"
+        if not inner_gitignore.is_file():
+            _atomic_write_text(inner_gitignore, "*\n", mode=0o600)
+        signers_dir = private_dir / SIGNERS_SUBDIR
+        signers_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(signers_dir, 0o700)
+        key_file = signers_dir / f"{name}.ed25519.key"
+        _atomic_write_text(
+            key_file,
+            json.dumps(
+                {
+                    "alg": "ed25519",
+                    "created_at": now,
+                    "key_id": name,
+                    "private_key_b64": priv_b64,
+                    "public_key_b64": pub_b64,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            mode=0o600,
+        )
+        private_key_path = str(key_file)
+    else:
+        pub_b64 = pub_arg
+        try:
+            raw_pub = base64.b64decode(pub_b64.encode("ascii"), validate=True)
+            if len(raw_pub) != 32:
+                raise ValueError("Ed25519 public key must be 32 bytes")
+            Ed25519PublicKey.from_public_bytes(raw_pub)
+        except (ValueError, binascii.Error, UnicodeEncodeError) as exc:
+            raise BayError(
+                f"invalid Ed25519 public key for signer {name!r}: {exc}",
+                code=ErrorCode.VALIDATION_ERROR,
+            ) from exc
+
+    existing_pub = load_v3_keys(root)
+    authorized_signers = _extract_authorized_signers(existing_pub)
+    existed = name in authorized_signers
+    authorized_signers[name] = pub_b64
+
+    pub_doc: dict[str, Any] = dict(existing_pub)
+    pub_doc.setdefault("schema_version", 3)
+    pub_doc["updated_at"] = now
+    pub_doc.setdefault("signing_key_id", "")
+    pub_doc.setdefault("signing_public_key_b64", "")
+    pub_doc.setdefault("boxes", {})
+    pub_doc["authorized_signers"] = dict(sorted(authorized_signers.items()))
+
+    pub_path = root / KEYS_PUBLIC_FILE
+    _atomic_write_text(
+        pub_path,
+        json.dumps(pub_doc, indent=2, sort_keys=True) + "\n",
+        mode=0o644,
+    )
+
+    return {
+        "ok": True,
+        "fleet_dir": str(root),
+        "signer": name,
+        "public_key_b64": pub_b64,
+        "generated": bool(generate),
+        "replaced": existed,
+        "private_key_path": private_key_path,
+        "public_keys_path": str(pub_path),
+        "gitignore_updated": gitignore_updated,
+        "authorized_signers": dict(sorted(authorized_signers.items())),
+    }
+
+
+def revoke_signer_key(fleet_dir: Path | str, signer_name: str) -> dict[str, Any]:
+    """Remove ``signer_name`` from ``authorized_signers`` in ``bay.v3.keys.json``."""
+    name = _validate_signer_name(signer_name)
+    root = Path(fleet_dir)
+    existing_pub = load_v3_keys(root)
+    authorized_signers = _extract_authorized_signers(existing_pub)
+    if name not in authorized_signers:
+        raise BayError(
+            f"signer {name!r} not found in authorized_signers",
+            code=ErrorCode.NOT_FOUND,
+        )
+
+    removed_pub = authorized_signers.pop(name)
+    pub_doc: dict[str, Any] = dict(existing_pub)
+    pub_doc.setdefault("schema_version", 3)
+    pub_doc["updated_at"] = _now_rfc3339()
+    pub_doc.setdefault("signing_key_id", "")
+    pub_doc.setdefault("signing_public_key_b64", "")
+    pub_doc.setdefault("boxes", {})
+    pub_doc["authorized_signers"] = dict(sorted(authorized_signers.items()))
+
+    pub_path = root / KEYS_PUBLIC_FILE
+    _atomic_write_text(
+        pub_path,
+        json.dumps(pub_doc, indent=2, sort_keys=True) + "\n",
+        mode=0o644,
+    )
+
+    return {
+        "ok": True,
+        "fleet_dir": str(root),
+        "revoked_signer": name,
+        "revoked_public_key_b64": removed_pub,
+        "remaining_signers": sorted(authorized_signers.keys()),
+        "authorized_signers": dict(sorted(authorized_signers.items())),
+        "public_keys_path": str(pub_path),
+    }
+
+
+def list_signer_keys(fleet_dir: Path | str) -> dict[str, Any]:
+    """List all authorized operator signers and legacy signing key status for a fleet."""
+    root = Path(fleet_dir)
+    pub_doc = load_v3_keys(root)
+    authorized_signers = _extract_authorized_signers(pub_doc)
+    priv_dir = root / KEYS_PRIVATE_DIR
+    signers_dir = priv_dir / SIGNERS_SUBDIR
+
+    signers_detail = [
+        {
+            "name": name,
+            "public_key_b64": pub_b64,
+            "has_local_private_key": (signers_dir / f"{name}.ed25519.key").is_file(),
+        }
+        for name, pub_b64 in sorted(authorized_signers.items())
+    ]
+
+    return {
+        "ok": True,
+        "fleet_dir": str(root),
+        "public_keys_path": str(root / KEYS_PUBLIC_FILE),
+        "authorized_signers": dict(sorted(authorized_signers.items())),
+        "signers": signers_detail,
+        "legacy_signing_key_id": str(pub_doc.get("signing_key_id") or ""),
+        "legacy_signing_public_key_b64": str(pub_doc.get("signing_public_key_b64") or ""),
+        "has_legacy_private_key": (
+            (priv_dir / SIGNING_ED25519_KEY_FILE).is_file()
+            or (priv_dir / SIGNING_KEY_FILE).is_file()
+        ),
+    }
 
 
 def init_v3_keys(
@@ -218,11 +500,13 @@ def init_v3_keys(
             }
             created_boxes.append(box_name)
 
+    existing_authorized_signers = _extract_authorized_signers(existing_pub)
     public_doc: dict[str, Any] = {
         "schema_version": 3,
         "updated_at": now,
         "signing_key_id": key_id,
         "signing_public_key_b64": sign_pub,
+        "authorized_signers": dict(sorted(existing_authorized_signers.items())),
         "boxes": dict(sorted(box_pub_map.items())),
     }
     pub_path = root / KEYS_PUBLIC_FILE
@@ -772,16 +1056,16 @@ def compile_fleet_manifests(
 
     # Resolve keys and secrets
     pub_keys_doc = load_v3_keys(root)
-    eff_signing_key = (
-        signing_private_key_b64
-        if signing_private_key_b64 is not None
-        else load_signing_private_key(root)
-    )
-    eff_key_id = (
-        signer_key_id
-        if signer_key_id is not None
-        else str(pub_keys_doc.get("signing_key_id") or "")
-    )
+    eff_signing_key = signing_private_key_b64
+    eff_key_id = signer_key_id
+    if eff_signing_key is None:
+        loaded_key = load_local_signing_key(root, signer_name=signer_key_id)
+        if loaded_key is not None:
+            eff_signing_key, loaded_key_id = loaded_key
+            if eff_key_id is None:
+                eff_key_id = loaded_key_id
+    if eff_key_id is None:
+        eff_key_id = str(pub_keys_doc.get("signing_key_id") or "")
     eff_box_pubs: dict[str, str] = {}
     raw_box_pubs = pub_keys_doc.get("boxes")
     if isinstance(raw_box_pubs, Mapping):

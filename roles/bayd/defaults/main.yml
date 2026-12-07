@@ -34,6 +34,7 @@ bayd_auth_mode: "bearer"
 bayd_bearer_token: ""
 bayd_allowed_devices: []
 bayd_signing_public_key_b64: ""
+bayd_authorized_signers: {}
 bayd_require_signed_manifests: false
 bayd_box_private_key_b64: ""
 bayd_github_webhook_secrets: {}

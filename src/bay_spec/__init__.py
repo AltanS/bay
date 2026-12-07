@@ -37,6 +37,7 @@ from .signing import (
     manifest_digest,
     sign_manifest,
     verify_manifest,
+    verify_manifest_any,
 )
 from .traefik import compile_traefik_dynamic_config
 
@@ -75,4 +76,5 @@ __all__ = [
     "render_env_file",
     "sign_manifest",
     "verify_manifest",
+    "verify_manifest_any",
 ]

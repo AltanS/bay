@@ -34,6 +34,7 @@ class BaydConfig:
     managed_label: str = MANAGED_LABEL
     stack: str = "bay"
     signing_public_key_b64: str | None = None
+    authorized_signers: dict[str, str] = field(default_factory=dict)
     require_signed_manifests: bool = False
     box_private_key_b64: str | None = None
     bearer_token: str | None = None
@@ -82,6 +83,23 @@ def config_from_dict(data: Mapping[str, Any]) -> BaydConfig:
         if isinstance(raw_webhooks, Mapping)
         else {}
     )
+    authorized_signers: dict[str, str] = {}
+    raw_top_signers = data.get("authorized_signers")
+    if isinstance(raw_top_signers, Mapping):
+        for k, v in raw_top_signers.items():
+            name = str(k).strip()
+            pub = str(v).strip()
+            if name and pub:
+                authorized_signers[name] = pub
+    raw_auth = data.get("auth")
+    if isinstance(raw_auth, Mapping):
+        raw_auth_signers = raw_auth.get("authorized_signers")
+        if isinstance(raw_auth_signers, Mapping):
+            for k, v in raw_auth_signers.items():
+                name = str(k).strip()
+                pub = str(v).strip()
+                if name and pub:
+                    authorized_signers[name] = pub
     pub_key = data.get("signing_public_key_b64")
     priv_key = data.get("box_private_key_b64")
     token = data.get("bearer_token")
@@ -98,6 +116,7 @@ def config_from_dict(data: Mapping[str, Any]) -> BaydConfig:
         managed_label=str(data.get("managed_label") or MANAGED_LABEL),
         stack=str(data.get("stack") or "bay"),
         signing_public_key_b64=str(pub_key) if pub_key else None,
+        authorized_signers=authorized_signers,
         require_signed_manifests=bool(data.get("require_signed_manifests", False)),
         box_private_key_b64=str(priv_key) if priv_key else None,
         bearer_token=str(token) if token else None,
