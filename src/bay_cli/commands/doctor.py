@@ -609,10 +609,9 @@ def _environment_checks(cx: Context, env: str, report: Report) -> None:
                 _validate_yaml_files,
             )
 
-            services_data = yaml.safe_load(services_file.read_text()) or {}
             wh_result = ValidationResult()
             parsed_files = _validate_yaml_files(root, env, wh_result)
-            _probe_webhook_health(root, env, services_data, parsed_files, wh_result)
+            _probe_webhook_health(root, env, parsed_files, wh_result)
             if wh_result.total_issues:
                 report.add(
                     "Webhook health", "fail", f"{wh_result.total_issues} problem(s), see above"
