@@ -8,6 +8,26 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [3.2.0] - 2026-12-08
+
+### Added
+- bay.toml: new optional key `egress_ports = [80, 443, 8080, 8443]` on a `[services.<name>]` with `egress = "public"`. The container may then open new connections only to those tcp ports on public addresses, plus udp and tcp port 53 to the addresses in its own `dns` list. Every other connection from it is logged with the prefix `bay-egress-port: ` (10 a minute). A new tcp connection gets a reset at once, so a page resource on an unlisted port fails fast instead of waiting for a timeout. All other udp (QUIC on 443 too) and icmp are dropped and counted. Do not list port 53: it opens tcp 53 to every public address, and DNS needs no entry. Established traffic stays accepted. The blocked ranges and the `egress_fleet` accepts come first, so private, tailnet and box addresses stay closed. The key is refused without `egress = "public"`, and it is never inherited. The list must hold at least one unique port from 1 to 65535.
+- `bay plan`: adding, changing or removing `egress_ports` gives its own `container` step with risk `shared`, so the verdict is `approve`. The step says that `bay up` changes only the box firewall.
+- Docs: the egress part of `docs/bay-toml.md` has a new subsection `egress_ports` with the key, the DNS exception, the QUIC note and a probe recipe (with a DNS check) to verify the firewall from inside the container. `docs/plan.md` and `docs/services.md` list the new plan step and the compiled `ports` key.
+
+### Docs
+- **Deep reference docs are back.** The docs overhaul that followed the 3.1.0 release deleted long pages and cut the rest to short summaries. These 18 are restored from the 3.1.0 tree under their old paths: `docs/services.md`, `docs/plan.md`, `docs/tailnet-ingress.md`, `docs/tailnet-naming.md`, `docs/access-gateways.md`, `docs/build-pipeline.md`, `docs/build-strategies.md`, `docs/deploy-receipt.md`, `docs/reconciler.md`, `docs/rollout-playbook.md`, `docs/multi-region.md`, `docs/host-upgrade.md`, `docs/crowdsec.md`, `docs/forward-auth.md`, `docs/debug-agent.md`, `docs/performance.md`, `docs/layout-scenarios.md` and `docs/v3-migration.md`.
+- The pages that the overhaul shrank (restored from the same tree) (`bay-toml.md` with its full key reference, `backups.md`, `alerting.md`, `install.md`, `onboarding.md`, `features.md`, `design-decisions.md` and both ADRs) have their full text again. The Bay v3 facts that only the short versions held are merged in: `bayd`, multi-signer keys (DD-3 and DD-4), the Postgres WAL PITR helpers, `bay dev`, `bay preview` and `bay mcp`, and the v3 fleet files.
+- The new short overview pages (`architecture.md`, `security.md`, `networking.md`, `operations.md`, `builds.md`, `deploy-workflow.md`) and the GitHub Pages site from the overhaul stay. `docs/README.md` lists the short pages first, then a "Deep reference" section with every restored page, then the ADRs. `SKILL.md` is regenerated from it.
+- Still removed on purpose: the external Tailscale research and plan (in git history), the rename map, the blind-reader report, and the observability contract page (its exit-path map is `tests/fixtures/rebuild_exit_paths.md`).
+- The docs workflow (`.github/workflows/docs.yml`) now runs `scripts/leak-scan.sh` before the site is built, so a leak can never publish to GitHub Pages.
+
+### Upgrade notes
+- A box with no `egress_ports` renders the same `bay-egress.conf` as before, byte for byte. Nothing changes for it.
+- To turn it on, set `egress_ports` on the egress service, run `bay plan`, approve the step, then run `bay up`. Only the box firewall changes. Bay does not recreate the container, because the key stays out of the container config hash.
+- Run the probe from `docs/bay-toml.md` once after the first `bay up`. It includes a DNS check.
+- Every machine that runs `bay up` for a project with `egress_ports` needs this release. An older CLI refuses the key as unknown, and it cannot read the compiled `egress.ports`.
+
 ## [3.1.0] - 2026-12-07
 
 Adds per-operator multi-signer support (`authorized_signers`) for Bay v3 so each operator workstation keeps its own local Ed25519 signing key without copying private keys across machines.

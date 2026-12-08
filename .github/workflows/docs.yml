@@ -7,6 +7,7 @@ on:
     paths:
       - "docs/**"
       - "scripts/build_docs_site.py"
+      - "scripts/leak-scan.sh"
       - "version.yml"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
@@ -25,6 +26,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The same scan as the Identity leak scan job in ci.yml. It runs before
+      # anything is built or uploaded, so a leak in the docs, or anywhere in
+      # the tree, can never reach GitHub Pages.
+      - name: Scan working tree for consumer identity and real infrastructure
+        run: bash scripts/leak-scan.sh
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
