@@ -43,6 +43,7 @@ DEFAULT_PANEL = "Other"
 # are still discoverable in `--help`.
 SKIP_COMMANDS = {
     "gateway migrate-namespace",  # one-shot migration
+    "migrate",                    # transitional v2->v3 migration group
 }
 
 # Docs the map omits. Superseded research is worse than absent in an
@@ -51,9 +52,6 @@ SKIP_COMMANDS = {
 # hard error, so a new doc cannot be silently dropped.
 SKIP_DOCS = {
     "docs/README.md",  # the source of the map
-    "docs/external-tailscale-research.md",  # superseded research
-    "docs/external-tailscale-implementation-plan.md",  # never built
-    "docs/rename-map.md",  # kept-argo: rename working doc, dies when the transition shim is finally removed (a future major release, not v1.1)
 }
 
 

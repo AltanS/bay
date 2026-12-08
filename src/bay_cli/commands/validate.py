@@ -2187,7 +2187,7 @@ def _validate_headscale_oidc(
             "node and port, including every 'access: vpn' service. Bay ships no "
             "default ACL on purpose (a policy flips the tailnet to default-deny "
             "and every required flow must be enumerated first). See "
-            "docs/tailnet-ingress.md."
+            "docs/networking.md."
         )
 
 
@@ -2243,7 +2243,7 @@ def _validate_acl_tag_owners(
             f"ACL tag owners      {tag}: {'; '.join(problems)}. Every owner can "
             f"enrol a node with that tag and so gets every grant of the tag. "
             "Name one user in tagOwners unless this is on purpose. "
-            "See docs/tailnet-naming.md."
+            "See docs/networking.md."
         )
     if not wide:
         result.ok(f"ACL tag owners      {len(tag_owners)} tag(s), one user each")

@@ -105,8 +105,7 @@ _AllBoxesOpt = Annotated[
     typer.Option(
         "--all-boxes",
         help="With --project: run on every box of the box environment, as before 2.13. "
-        "Without it, a project run deploys only the boxes it needs (docs/plan.md, "
-        '"Which boxes a run touches").',
+        "Without it, a project run deploys only the boxes it needs (docs/deploy-workflow.md).",
     ),
 ]
 _ForceCodeOpt = Annotated[
@@ -359,7 +358,7 @@ def init(
             raise BayError(
                 f"this is a fleet folder ({here}); bay init drafts a bay.toml in an app repo",
                 hint="For an app that lives in the fleet, write projects/<name>/bay.toml "
-                "(see docs/layout-scenarios.md).",
+                "(see docs/onboarding.md).",
             )
         identity = existing_identity(Path.cwd(), toml_path)
         # The verb's --fleet wins over the fleet line of bay.toml.

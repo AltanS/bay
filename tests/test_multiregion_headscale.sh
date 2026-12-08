@@ -160,28 +160,28 @@ fi
 # ── Documentation ─────────────────────────────────────────────────────
 section "Documentation"
 
-if grep -q "Multi-region Headscale" "$BAY_DIR/docs/access-gateways.md"; then
-  pass "access-gateways.md has multi-region section"
+if grep -q "Multi-region Headscale" "$BAY_DIR/docs/networking.md"; then
+  pass "networking.md has multi-region section"
 else
-  fail "access-gateways.md missing multi-region section"
+  fail "networking.md missing multi-region section"
 fi
 
-if grep -q "headscale_control_region" "$BAY_DIR/docs/access-gateways.md"; then
-  pass "access-gateways.md documents headscale_control_region"
+if grep -q "headscale_control_region" "$BAY_DIR/docs/networking.md"; then
+  pass "networking.md documents headscale_control_region"
 else
-  fail "access-gateways.md missing headscale_control_region documentation"
+  fail "networking.md missing headscale_control_region documentation"
 fi
 
-if grep -q "Headscale Access Gateway in Multi-Region" "$BAY_DIR/docs/multi-region.md"; then
-  pass "multi-region.md has Headscale section"
+if grep -q "Headscale Access Gateway in Multi-Region" "$BAY_DIR/docs/operations.md"; then
+  pass "operations.md has Headscale section"
 else
-  fail "multi-region.md missing Headscale section"
+  fail "operations.md missing Headscale section"
 fi
 
-if grep -q "headscale_control_region" "$BAY_DIR/docs/multi-region.md"; then
-  pass "multi-region.md documents headscale_control_region"
+if grep -q "headscale_control_region" "$BAY_DIR/docs/operations.md"; then
+  pass "operations.md documents headscale_control_region"
 else
-  fail "multi-region.md missing headscale_control_region documentation"
+  fail "operations.md missing headscale_control_region documentation"
 fi
 
 # ── Summary ──────────────────────────────────────────────────────────

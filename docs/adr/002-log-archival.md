@@ -1,4 +1,3 @@
----
 # ADR-002: Host-Side Per-Service Log Archival via Cursor-Based `docker logs --since`
 
 - **Status:** Accepted
@@ -13,6 +12,7 @@ Docker's default log storage (`/var/lib/docker/containers/<id>-json.log`) is tie
 A signup-forensics investigation found that a request to a signup endpoint on a production service was not in the retained logs; the gap was about five hours, and the logs had evaporated after a container recreation. This ADR adds an operator-controlled durable archive so logs survive recreation and are accessible via standard Unix tools (`grep`, `zgrep`, `less`) without requiring a running container or knowledge of Docker's internal paths.
 
 Target behaviour:
+
 - Logs for a service with `log_retention:` configured land under `/opt/<stack>/logs/services/<svc>/` with day-granularity archives and a time-based retention window.
 - Container recreation leaves a boundary sentinel in the archive, not a gap.
 - `debugbot` read-only SSH does **not** automatically grant access to archived logs (PII concern).
@@ -32,6 +32,7 @@ bay-logarchive@<svc>.service   # ExecStart=/opt/<stack>/bin/archive-logs.sh <svc
 ```
 
 Script flow per tick:
+
 1. Read `/opt/<stack>/logs/services/<svc>/.cursor` (RFC 3339 timestamp of the last line appended; empty on first run).
 2. `docker logs --since <cursor> --timestamps <container-name>`, piped through a line classifier that routes malformed/non-UTF-8 input to `.malformed/YYYY-MM-DD.log` and complete lines to `live.log`.
 3. On success, atomically write the new cursor: `printf '%s\n' "$LAST_TS" > .cursor.tmp && mv -f .cursor.tmp .cursor`.
@@ -40,6 +41,7 @@ Script flow per tick:
 A separate daily timer at **00:00 UTC** (not 04:15) rotates `live.log` into `YYYY-MM-DD.log.gz` named after the UTC date it covers, writes `.sha256` sidecars, and enforces retention (`days:` and `max_total_size:`) with an alert-before-prune step.
 
 Permissions:
+
 - Dirs: `0750 bay:argo-logreaders`  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
 - Files: `0640 bay:argo-logreaders`  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
 - `mode: sensitive` → `0600 root:root` on both, `argo-logreaders` cannot read  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
@@ -105,6 +107,7 @@ The sum of `max_total_size:` across all services on a host is checked at `bay va
 Mechanism: a `logrotate` config with `copytruncate` rotates `/var/lib/docker/containers/<id>-json.log` in place. Symlinks from `/opt/<stack>/logs/services/<svc>/` point into the Docker log path. A `deploy_stack` task refreshes symlinks on container recreation.
 
 Why rejected:
+
 - **Symlink refresh is a silent-failure trap.** If the refresh task misses (tag skip, handler never fires, permission error), the symlink points at a deleted container's log file and the archive goes dark with no log line indicating so. Counsel flagged this as the primary risk.
 - **Rotated archives are JSON-wrapped.** Docker's daemon writes `{"log":"...","stream":"stdout","time":"..."}\n` — grep requires `jq` or a wrapper, defeating the "logs are accessible via standard Unix tools" success criterion.
 - **`maxsize` is less precise than cursor-based size accounting.** logrotate rotates when the file exceeds `maxsize` at the next check interval; real pruning still has to be done separately.
@@ -115,6 +118,7 @@ Why rejected:
 Mechanism: a `deploy_stack` pre-recreation hook captures `docker logs <old-id> --timestamps` to a date-stamped archive before the old container is removed. A systemd service runs `docker logs -f --timestamps <name>` with `Restart=on-failure` to write `live.log` during normal operation.
 
 Why rejected:
+
 - **The `docker logs -f` anti-pattern is still in the hot path.** On crash-restart (unplanned, no Ansible hook fires), the tailer errors on the old container ID, restarts, and starts the new container's stream from the beginning of its buffer. Counsel trap #1 applies: gaps **and** duplicates at every unplanned restart.
 - **The snapshot hook only covers Ansible-driven recreations.** Manual `docker rm`, watchtower-driven updates, and OOM-kill-then-restart all bypass the hook and go through the tailer's broken path.
 - **Doubles the moving parts for a partial fix.** Both the Ansible hook and the steady-state tailer must work correctly; any bug in either introduces a log durability hole. Counsel explicitly described this as "doubles the complexity with a partial fix".

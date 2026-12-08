@@ -24,7 +24,7 @@
 #   headscale  — self-hosted Tailscale control plane: managed tunnels,
 #                split-DNS, ACLs, and the `bay gateway` CLI.
 #
-# See docs/access-gateways.md — "The adapter contract" — to add a backend.
+# See docs/networking.md for access gateway options and Headscale setup.
 access_gateway: wireguard
 
 # ── WireGuard config (used when access_gateway: wireguard) ──────────

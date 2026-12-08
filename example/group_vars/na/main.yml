@@ -1,7 +1,7 @@
 ---
 # Region-specific overrides for the NA server
 # These override values from all/ and production/
-# See docs/multi-region.md for the full pattern.
+# See docs/operations.md for the multi-region pattern.
 
 domain_base: na.example.com
 letsencrypt_email: admin@na.example.com

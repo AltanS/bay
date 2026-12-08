@@ -2623,7 +2623,7 @@ DATA_KEEP = "keep"
 DATA_MOVE = "move"
 DATA_MOVE_REFUSED = (
     "--data move is deferred: Bay does not copy volumes or databases between boxes yet; "
-    "see docs/plan.md (Box move)"
+    "see docs/deploy-workflow.md"
 )
 
 

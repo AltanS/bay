@@ -43,3 +43,6 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .ansible/
+
+# Local static docs site build output
+site/

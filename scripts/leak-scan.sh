@@ -152,7 +152,7 @@ pattern=$(IFS='|'; echo "${TERMS[*]}")
 # the identifier check. Naming the repo that hosts the project is not a leak
 # — it is the clone URL every adopter needs — but a bare `SPRQVNTRS` or a
 # bare account name ANYWHERE ELSE still fails, which is the point.
-REPO_SLUG_RE='(github\.com[:/])?(SPRQVNTRS|AltanS)/(argo|bay)(\.git)?'  # kept-argo: old slug still a leak vector
+REPO_SLUG_RE='(github\.com[:/])?(SPRQVNTRS|AltanS)/(argo|bay)(\.git)?|altans\.github\.io/bay'  # kept-argo: old slug still a leak vector
 hits=$(ggrep -IinE "$pattern" -- "${EXCLUDES[@]}" 2>/dev/null \
         | strip_ref \
         | sed -E "s#${REPO_SLUG_RE}##g" \
@@ -427,7 +427,7 @@ fi
 # reference SSRF/oast canary domains by name — those are also public,
 # not leaks.
 ALLOWED_DOMAINS='example\.(com|de|org|net)'
-ALLOWED_DOMAINS+='|github\.com|docker\.com|google\.com|slack\.com|telegram\.org'
+ALLOWED_DOMAINS+='|github\.com|github\.io|docker\.com|google\.com|slack\.com|telegram\.org'
 ALLOWED_DOMAINS+='|tailscale\.com|ts\.net|astral\.sh|readthedocs\.io'
 ALLOWED_DOMAINS+='|amazonaws\.com|backblazeb2\.com|digitaloceanspaces\.com'
 ALLOWED_DOMAINS+='|wasabisys\.com|your-objectstorage\.com'
@@ -449,7 +449,7 @@ ALLOWED_DOMAINS+='|canarytokens\.com|requestbin\.net|oastify\.com|cypex\.ai'  # 
 ALLOWED_DOMAINS+='|bitbucket\.org|gitlab\.com|ghcr\.io|docker\.io|packagecloud\.io'  # vendor/registry
 ALLOWED_DOMAINS+='|json-schema\.org|restic\.net|non-github\.com'
 ALLOWED_DOMAINS+='|githubusercontent\.com|raw\.githubusercontent\.com'  # public GitHub raw host (bootstrap.sh install one-liner)
-ALLOWED_DOMAINS+='|gatus\.io|networkgenomics\.com'  # Gatus docs / Mitogen docs (public project sites)
+ALLOWED_DOMAINS+='|gatus\.io|networkgenomics\.com|jsdelivr\.net'  # Gatus/Mitogen docs, Mermaid CDN for static docs site
 ALLOWED_DOMAINS+='|a\.com|app\.com|b\.com|y\.com|z\.com|test\.com'          # test fixtures
 ALLOWED_DOMAINS+='|blogco\.de|wrong-domain\.com|yourdomain\.com'           # test fixtures / wizard prompt example
 

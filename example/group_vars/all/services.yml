@@ -2,12 +2,12 @@
 # Compiled service definitions — reference example of the schema `bay compile` writes.
 # In Bay v2, edit bay.fleet.toml and projects/<name>/bay.toml (or your app repo's
 # bay.toml) and run `bay compile` / `bay up`; never hand-edit the generated file.
-# Schema reference: docs/services.md
+# Schema reference: src/bay_cli/schemas/services.schema.json (see docs/bay-toml.md)
 
 # Multi-region tip: replace hardcoded domains with {{ domain_base }}
 # e.g., domain: "gatus.{{ domain_base }}"
 # Set domain_base per-region in group_vars/eu/main.yml etc.
-# See docs/multi-region.md for the full pattern.
+# See docs/operations.md for the multi-region pattern.
 
 services:
   gatus:
@@ -131,7 +131,7 @@ accessories:
 
 # ── Webhook Receiver (optional) ──────────────────────────────────────
 # Uncomment to enable automatic deployments from GitHub webhooks.
-# See docs/services.md for the full webhook schema and setup instructions.
+# See docs/builds.md for build strategies and webhook setup.
 #
 # webhook:
 #   domain: deploy.example.com

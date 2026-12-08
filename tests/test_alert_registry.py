@@ -140,7 +140,7 @@ def test_every_level_is_on_the_ladder(registry):
     }
     assert not bad, (
         f"Registry levels outside the ladder {_LADDER}: {bad}. "
-        "The ladder is defined in docs/build-pipeline-observability-contract.md."
+        "The ladder is defined in docs/alerting.md and docs/builds.md."
     )
 
 

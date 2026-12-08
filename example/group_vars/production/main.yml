@@ -2,7 +2,7 @@
 # Production-specific configuration
 
 # Docker registry credentials live in the docker_registries list in
-# group_vars/all/registry.yml — see docs/services.md.
+# group_vars/all/registry.yml — see docs/builds.md.
 
 # Alerts are configured in group_vars/all/alerts.yml — see `bay alerts`
 # and docs/alerting.md. Do not add alert sinks here: env-level group_vars

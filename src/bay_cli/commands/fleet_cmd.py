@@ -88,7 +88,7 @@ _SCAFFOLD_ACCESS_GATEWAY = """\
 # Access gateway backend: none | wireguard | headscale
 # Start with `none` for a zero-friction first deploy (all services public).
 # Switch to `headscale` or `wireguard` when you need tailnet/VPN-only services.
-# See docs/access-gateways.md.
+# See docs/networking.md.
 access_gateway: none
 """
 

@@ -1,4 +1,3 @@
----
 # ADR-001: Docker Run Over Docker Compose for Container Lifecycle
 
 - **Status:** Accepted

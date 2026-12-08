@@ -4,7 +4,7 @@
 # bay deploy production               → targets all regions
 # (`bay deploy eu` also runs, but writes the receipt as eu.json, which
 #  bay status, bay plan and bay rollback do not read.)
-# See docs/multi-region.md for the full pattern.
+# See docs/operations.md for the multi-region pattern.
 
 [eu]
 eu-server ansible_host=10.0.1.1

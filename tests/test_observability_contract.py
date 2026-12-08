@@ -1,6 +1,6 @@
 """Enforce the build pipeline observability contract.
 
-The contract (docs/build-pipeline-observability-contract.md) is the
+The exit-path map (tests/fixtures/rebuild_exit_paths.md) is the
 authoritative reference for every terminal state in rebuild.sh.j2. This
 test enforces that the contract's exit-path map stays in sync with the
 template — any new exit path MUST be documented before the test passes.
@@ -22,7 +22,7 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _TEMPLATE = _REPO_ROOT / "roles" / "git_deploy" / "templates" / "rebuild.sh.j2"
-_CONTRACT = _REPO_ROOT / "docs" / "build-pipeline-observability-contract.md"
+_CONTRACT = _REPO_ROOT / "tests" / "fixtures" / "rebuild_exit_paths.md"
 
 _FILTER_DIR = str(_REPO_ROOT / "filter_plugins")
 if _FILTER_DIR not in sys.path:

@@ -294,7 +294,7 @@ def test_tasks_add_the_docker_group_only_when_opted_in():
 
 
 def test_docs_do_not_claim_a_read_only_account():
-    doc = (ROOT / "docs" / "debug-agent.md").read_text()
+    doc = (ROOT / "docs" / "operations.md").read_text()
     assert "cannot connect as any other user" not in doc
     assert "debug_agent_docker_access" in doc
 

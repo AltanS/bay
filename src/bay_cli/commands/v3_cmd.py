@@ -104,7 +104,7 @@ def v3_plan(
     ] = False,
     as_json: _JsonOpt = False,
 ) -> None:
-    """Fan out ``/v1/plan`` directly across boxes and evaluate PolicySpec guardrails."""
+    """Fan out `/v1/plan` directly across boxes and evaluate PolicySpec guardrails."""
     from bay_cli.v3_control import direct_plan
 
     fleet_dir = _resolve_fleet_dir(ctx, fleet)
@@ -164,7 +164,7 @@ def v3_up(
     ] = False,
     as_json: _JsonOpt = False,
 ) -> None:
-    """Sign manifests, seal per-box secrets, and push directly to ``bayd``."""
+    """Sign manifests, seal per-box secrets, and push directly to `bayd`."""
     from bay_cli.v3_control import direct_up
 
     fleet_dir = _resolve_fleet_dir(ctx, fleet)
@@ -214,7 +214,7 @@ def v3_status(
     box: _BoxOpt = None,
     as_json: _JsonOpt = False,
 ) -> None:
-    """Fetch parallel live ``/v1/status`` and ``/metrics`` across boxes."""
+    """Fetch parallel live `/v1/status` and `/metrics` across boxes."""
     from bay_cli.v3_control import direct_status
 
     fleet_dir = _resolve_fleet_dir(ctx, fleet)
@@ -294,7 +294,7 @@ def v3_rollback(
     box: _BoxOpt = None,
     as_json: _JsonOpt = False,
 ) -> None:
-    """Roll back boxes in ``env`` to their previous healthy manifest."""
+    """Roll back boxes in `env` to their previous healthy manifest."""
     from bay_cli.v3_control import direct_rollback
 
     fleet_dir = _resolve_fleet_dir(ctx, fleet)
@@ -324,7 +324,7 @@ def v3_forensics(
     ] = None,
     as_json: _JsonOpt = False,
 ) -> None:
-    """List or inspect crash forensic bundles captured by ``bayd``."""
+    """List or inspect crash forensic bundles captured by `bayd`."""
     from bay_cli.v3_control import direct_forensics
 
     fleet_dir = _resolve_fleet_dir(ctx, fleet)

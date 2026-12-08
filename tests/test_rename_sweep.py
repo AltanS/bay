@@ -44,7 +44,6 @@ ALLOWLIST: tuple[str, ...] = (
     # src/bay_cli/, which IS swept and IS tagged — guarding the artifact too
     # would only ever fail for a violation already excused upstream.
     "SKILL.md",
-    "docs/rename-map.md",
     "tests/test_rename_sweep.py",
     "vendor/",
 )
@@ -140,9 +139,8 @@ def test_no_stray_argo() -> None:
         raise AssertionError(
             f"{len(violations)} stray 'argo' occurrence(s) outside PENDING/ALLOWLIST:\n"
             f"{listing}{more}\n"
-            "Either add the identifier to docs/rename-map.md and rename it, "
-            "or (if the surface is legitimately not renamed yet) confirm it's "
-            "covered by an existing PENDING prefix."
+            "Either rename the identifier or tag intentional legacy back-compat lines "
+            "with `kept-argo`, or confirm it's covered by an existing PENDING prefix."
         )
 
 

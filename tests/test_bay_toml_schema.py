@@ -24,7 +24,6 @@ from bay_cli.cli import app
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures" / "bay_toml"
 DOC = ROOT / "docs" / "bay-toml.md"
-BLIND_DOC = ROOT / "docs" / "bay-toml-blind-readers.md"
 
 BANNED = re.compile(
     r"\b(accessor(y|ies)|rigs?|regions?|placements?|group_vars|inventor(y|ies)|playbooks?"
@@ -584,9 +583,8 @@ def _prose(text: str) -> str:
     return re.sub(r"`[^`]*`", "", text)
 
 
-@pytest.mark.parametrize("doc", [DOC, BLIND_DOC], ids=lambda p: p.name)
-def test_docs_use_no_banned_words(doc):
-    hits = [m.group(0) for m in BANNED.finditer(_prose(doc.read_text()))]
+def test_docs_use_no_banned_words():
+    hits = [m.group(0) for m in BANNED.finditer(_prose(DOC.read_text()))]
     assert hits == []
 
 
@@ -595,12 +593,6 @@ def test_docs_example_is_the_corrected_fixture():
     match = re.search(r"<!-- corrected-example -->\n```toml\n(.*?)```", text, re.DOTALL)
     assert match, "docs/bay-toml.md must carry the corrected example under its marker"
     assert match.group(1) == (FIXTURES / "corrected-example.toml").read_text()
-
-
-def test_blind_readers_doc_records_a_result():
-    text = BLIND_DOC.read_text()
-    assert re.search(r"^Result: ", text, re.MULTILINE)
-    assert "Result: pending" not in text
 
 
 #: One phrase per ruling from the blind-reader run. Each must stay in the reference doc.
