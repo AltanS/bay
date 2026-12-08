@@ -1276,6 +1276,52 @@ def _egress_fleet_step(
     )
 
 
+def _egress_ports(entry: Mapping[str, Any]) -> list[int]:
+    egress = entry.get("egress")
+    ports = egress.get("ports") if isinstance(egress, Mapping) else None
+    return sorted(int(p) for p in ports) if isinstance(ports, list) else []
+
+
+def _egress_ports_step(
+    name: str, old: Mapping[str, Any], new: Mapping[str, Any], *, project: str | None
+) -> dict[str, Any] | None:
+    """A step of its own when bay.toml ``egress_ports`` is added, changed or removed.
+
+    Like ``egress_fleet``, the key changes the box firewall, not the container:
+    its spec and config hash stay, so nothing is recreated. Every change is
+    ``shared`` and needs an approval with a reason. A new or changed list can
+    cut a connection the container opens today, and a removed list lets the
+    container reach every public port again.
+    """
+    before, after = _egress_ports(old), _egress_ports(new)
+    if before == after:
+        return None
+    listed = ", ".join(str(p) for p in after)
+    if after and not before:
+        reason = (
+            f"egress_ports added: {name} may open new connections to public addresses only "
+            f"on tcp {listed}, plus dns to its resolvers; other ports, other UDP and QUIC "
+            "are dropped; bay up changes the box firewall, without a recreate"
+        )
+    elif after:
+        reason = (
+            f"egress_ports changed: {name} may open new connections to public addresses only "
+            f"on tcp {listed}, plus dns to its resolvers; bay up changes the box firewall, "
+            "without a recreate"
+        )
+    elif new.get("egress") is None:
+        reason = (
+            f"egress_ports removed together with egress: {name} leaves the egress firewall "
+            "and its own network"
+        )
+    else:
+        reason = (
+            f"egress_ports removed: {name} may open new connections to every public port "
+            "again; bay up changes the box firewall, without a recreate"
+        )
+    return _step("container", "update", "shared", reason, container=name, project=project)
+
+
 def _tailnet_host_steps(
     name: str, old: Mapping[str, Any], new: Mapping[str, Any], *, project: str | None
 ) -> list[dict[str, Any]]:
@@ -1338,9 +1384,11 @@ def _container_steps(
             _step("container", "create", "safe", "new container", container=name, project=project)
         ]
         opened = _egress_fleet_step(name, {}, new, project=project)
+        limited = _egress_ports_step(name, {}, new, project=project)
         return (
             created
             + ([opened] if opened is not None else [])
+            + ([limited] if limited is not None else [])
             + _tailnet_host_steps(name, {}, new, project=project)
         )
     if new is None:
@@ -1369,6 +1417,9 @@ def _container_steps(
     fleet_step = _egress_fleet_step(name, old, new, project=project)
     if fleet_step is not None:
         steps.append(fleet_step)
+    ports_step = _egress_ports_step(name, old, new, project=project)
+    if ports_step is not None:
+        steps.append(ports_step)
     steps.extend(_tailnet_host_steps(name, old, new, project=project))
 
     old_vols, new_vols = _named_volumes(old), _named_volumes(new)
@@ -1600,6 +1651,9 @@ def diff_steps(
                 opened = _egress_fleet_step(name, old or {}, new, project=None)
                 if opened is not None:
                     steps.append(opened)
+                limited = _egress_ports_step(name, old or {}, new, project=None)
+                if limited is not None:
+                    steps.append(limited)
                 steps.extend(_tailnet_host_steps(name, old or {}, new, project=None))
     if current.get("webhook") != wanted.get("webhook"):
         steps.append(

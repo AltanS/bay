@@ -38,13 +38,16 @@
       - (_egress_cfg.egress.port | default(0) | int) > 0
       - _egress_cfg.egress.clients | default([]) | length > 0
       - _egress_missing_clients | length == 0
+      # bay.toml `egress_ports` keeps only dns to the container's own
+      # resolvers, so the list must not be empty.
+      - (_egress_cfg.egress.ports | default([]) | length == 0) or (_egress_cfg.dns | default([]) | length > 0)
       # Docker picks a container's default route by network name when the
       # priorities are equal. The client must keep its route on the main
       # network, so that name must sort first.
       - (traefik_docker_network | default('services')) < (_egress_name | bay_egress_network)
     fail_msg: >-
       egress container {{ _egress_name }}: it needs a port and at least one
-      client, no network_mode, every client on this host
+      client, no network_mode, a dns list when it sets egress_ports, every client on this host
       (missing: {{ _egress_missing_clients | join(', ') or 'none' }}), and a
       main network ({{ traefik_docker_network | default('services') }}) whose
       name sorts before {{ _egress_name | bay_egress_network }}.
@@ -107,7 +110,9 @@
                                 'bridge': _egress_nets[s].bridge,
                                 'address': _egress_nets[s].address,
                                 'port': active_accessories[s].egress.port | int,
-                                'fleet_web': (active_accessories[s].egress.fleet | default('')) == 'web'}) -%}
+                                'fleet_web': (active_accessories[s].egress.fleet | default('')) == 'web',
+                                'ports': active_accessories[s].egress.ports | default([]) | list,
+                                'dns': active_accessories[s].dns | default([]) | list}) -%}
       {%- endfor -%}
       {{ out }}
     # bay.toml `egress_fleet = "web"`: a flagged container may also open tcp

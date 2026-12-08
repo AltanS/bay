@@ -497,6 +497,13 @@
               "type": "string",
               "enum": ["web"],
               "description": "bay.toml egress_fleet: the container may also open new tcp connections to ports 80 and 443 of the public address of every inventory box (ansible_host, netplan_address), its own box too. Absent means the fleet stays closed."
+            },
+            "ports": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "description": "bay.toml egress_ports: new outbound connections go only to these tcp ports, plus dns (port 53) to the container's own resolvers. Everything else new is dropped. Absent means any port."
             }
           }
         },

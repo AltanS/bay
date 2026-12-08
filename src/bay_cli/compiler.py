@@ -700,6 +700,12 @@ class _Compiler:
                     # Also tcp 80 and 443 on the fleet's public box addresses.
                     # Absent when unset, so no existing services.yml changes.
                     entry["egress"]["fleet"] = level["egress_fleet"]
+                if "egress_ports" in level:
+                    # Limits new outbound connections to these tcp ports (plus dns
+                    # to its resolvers). Sorted: the order means nothing to the
+                    # firewall, so a reorder must not show as a change. Absent
+                    # when unset, so no existing services.yml changes.
+                    entry["egress"]["ports"] = sorted(int(p) for p in level["egress_ports"])
             self.accessories[name] = entry
             return
 

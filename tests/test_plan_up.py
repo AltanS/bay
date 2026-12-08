@@ -942,6 +942,39 @@ def test_egress_fleet_shows_in_the_plan_and_needs_an_approval(
     assert removed["verdict"] == "auto"
 
 
+def test_egress_ports_shows_in_the_plan_and_needs_an_approval(
+    world: dict[str, Path], box: FakeBox
+) -> None:
+    """A firewall limit is never silent: added, changed and removed all need an approval."""
+    edit_app(world, 'domain = "webapp.example.com"\n',
+             'domain = "webapp.example.com"\n' + _STEEL)
+    assert do_up(world)["result"] == "ok"
+    unchanged = make(world)
+    assert not [s for s in unchanged["steps"] if "egress_ports" in s["reason"]]
+
+    edit_app(world, 'egress = "public"\n', 'egress = "public"\negress_ports = [80, 443]\n')
+    added = make(world)
+    ports = [s for s in added["steps"] if "egress_ports" in s["reason"]]
+    assert [(s["container"], s["action"], s["risk"]) for s in ports] == [
+        ("webapp-steel", "update", "shared")]
+    assert added["verdict"] == "approve" and added["exit_code"] == 10
+    assert "egress_ports added: webapp-steel may open new connections" in planmod.render(added)
+    assert do_up(world, force=True, reason="limit the crawler ports")["result"] == "ok"
+
+    edit_app(world, "[80, 443]", "[80, 443, 8080]")
+    changed = make(world)
+    ports = [s for s in changed["steps"] if "egress_ports" in s["reason"]]
+    assert [(s["action"], s["risk"]) for s in ports] == [("update", "shared")]
+    assert changed["verdict"] == "approve"
+    assert do_up(world, force=True, reason="the crawler needs 8080")["result"] == "ok"
+
+    edit_app(world, 'egress_ports = [80, 443, 8080]\n', "")
+    removed = make(world)
+    ports = [s for s in removed["steps"] if "egress_ports" in s["reason"]]
+    assert [(s["action"], s["risk"]) for s in ports] == [("update", "shared")]
+    assert removed["verdict"] == "approve"
+
+
 # ── blockers ────────────────────────────────────────────────────────────────
 
 

@@ -30,6 +30,22 @@
 # the tailnet interface (tailscale*), where `vpn` routes would trust it.
 #
 {% endif %}
+{# The egress_ports lines render only when a container sets `egress_ports`,
+   so a box without it keeps the same file, byte for byte. #}
+{% set _ports_on = _egress_rules | selectattr('ports', 'defined') | selectattr('ports') | list | length > 0 %}
+{% if _ports_on %}
+# A container with bay.toml `egress_ports` may open new connections only to
+# those tcp ports on public addresses, from its own address, plus udp and tcp
+# port 53 to its own dns resolvers (the addresses of its `dns` list). Any
+# other connection from it is logged with the prefix "bay-egress-port: " and
+# dropped. A new tcp connection gets a reset at once (reject with tcp reset),
+# so a page resource on an unlisted port fails fast and does not wait for a
+# timeout. All other udp (QUIC on 443 too) and icmp are dropped without a
+# reply. Replies to open connections pass at the top of the chain. These rules sit in chain from_egress after the
+# blocked_v4 drops, so a blocked range stays dropped first, and after any
+# egress_fleet accepts.
+#
+{% endif %}
 # Published ports are DNATed in prerouting, before forward, so a connection
 # from an egress container to a box address and a published port arrives here
 # as a container address (172.16/12) and meets the blocked set.
@@ -89,6 +105,15 @@ table inet bay_egress {
         oifname "bayeg*" counter drop
         ip daddr @blocked_v4 limit rate 10/minute burst 20 packets log prefix "bay-egress-drop: " level info
         ip daddr @blocked_v4 counter drop
+{% for _e in _egress_rules if (_e.ports | default([])) %}
+        # {{ _e.container }} (egress_ports): new connections to public addresses only on tcp {{ _e.ports | join(', ') }},
+        # plus dns (port 53) to its own resolvers. All else is logged; new tcp is reset, the rest dropped.
+        iifname "{{ _e.bridge }}" ip saddr {{ _e.address }} ip daddr { {{ _e.dns | default([]) | join(', ') }} } meta l4proto { tcp, udp } th dport 53 ct state new accept
+        iifname "{{ _e.bridge }}" ip saddr {{ _e.address }} tcp dport { {{ _e.ports | join(', ') }} } ct state new accept
+        iifname "{{ _e.bridge }}" ip saddr {{ _e.address }} limit rate 10/minute burst 20 packets log prefix "bay-egress-port: " level info
+        iifname "{{ _e.bridge }}" ip saddr {{ _e.address }} meta l4proto tcp ct state new reject with tcp reset
+        iifname "{{ _e.bridge }}" ip saddr {{ _e.address }} counter drop
+{% endfor %}
     }
 
     # Nothing outside may open a connection into an egress network.

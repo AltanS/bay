@@ -207,6 +207,47 @@ def test_egress_fleet_is_refused_anywhere_but_an_egress_service(doc, path, words
     assert words in found[path], found[path]
 
 
+def test_egress_ports_on_an_egress_service_is_valid():
+    assert bay_toml.validate(_doc({"egress_ports": [80, 443, 8080, 8443]})) == []
+    # Port 53 is allowed. It is not redundant: it opens tcp 53 to every public
+    # address. DNS needs no entry, because the resolvers always get port 53.
+    assert bay_toml.validate(_doc({"egress_ports": [53]})) == []
+
+
+def _ports_refusals() -> list[tuple[dict[str, Any], str, str]]:
+    no_egress = _doc()
+    no_egress["services"]["worker"] = {"image": "x:1", "egress_ports": [443]}
+    in_env = _doc()
+    in_env["deploy"]["production"]["egress_ports"] = [443]
+    env_override = _doc()
+    env_override["deploy"]["production"]["services"] = {"steel": {"egress_ports": [443]}}
+    in_job = _doc(jobs=[{"name": "nightly", "schedule": "0 2 * * *", "command": "x",
+                         "egress_ports": [443]}])
+    return [
+        (no_egress, "services.worker.egress_ports", 'only a service with egress = "public"'),
+        (_doc({"egress_ports": []}), "services.steel.egress_ports", "at least one port"),
+        (_doc({"egress_ports": [443, 443]}), "services.steel.egress_ports", "same port twice"),
+        (_doc({"egress_ports": [0]}), "services.steel.egress_ports[0]", ""),
+        (_doc({"egress_ports": [65536]}), "services.steel.egress_ports[0]", ""),
+        (_doc({"egress_ports": ["443"]}), "services.steel.egress_ports[0]", ""),
+        (_doc({"egress_ports": [True]}), "services.steel.egress_ports[0]", ""),
+        (_doc({"egress_ports": [80.0, 443]}), "services.steel.egress_ports[0]", "decimal"),
+        (_doc({"egress_ports": [443, 8080.0]}), "services.steel.egress_ports[1]", "decimal"),
+        (_doc({"egress_ports": 443}), "services.steel.egress_ports", ""),
+        (_doc(egress_ports=[443]), "egress_ports", "unknown key"),
+        (in_env, "deploy.production.egress_ports", "unknown key"),
+        (env_override, "deploy.production.services.steel.egress_ports", "only domain"),
+        (in_job, "jobs[0].egress_ports", ""),
+    ]
+
+
+@pytest.mark.parametrize(("doc", "path", "words"), _ports_refusals())
+def test_egress_ports_is_refused_anywhere_but_an_egress_service(doc, path, words):
+    found = _paths(doc)
+    assert path in found, found
+    assert words in found[path], found[path]
+
+
 def test_the_validator_and_the_firewall_block_the_same_ranges():
     for resolver in ("1.1.1.1", "9.9.9.9", "8.8.8.8"):
         assert not en.is_blocked_v4(resolver)
@@ -318,6 +359,38 @@ def test_compile_without_egress_fleet_is_byte_identical_to_before(fleet):
     assert compiler.body_digest(_compile(fleet).body()).startswith(_GOLDEN_EGRESS_BODY)
 
 
+def test_compile_egress_ports_adds_sorted_ports(fleet):
+    _append(fleet, _STEEL_TOML + 'egress = "public"\negress_ports = [8443, 80, 443]\n')
+    out = yaml.safe_load(_compile(fleet).body())
+    assert out["accessories"]["shop-steel"]["egress"] == {
+        "mode": "public", "port": 3000, "clients": ["shop"], "ports": [80, 443, 8443],
+    }
+    assert out["accessories"]["shop-staging-steel"]["egress"]["ports"] == [80, 443, 8443]
+    assert out["accessories"]["shop-steel"]["dns"] == ["1.1.1.1", "9.9.9.9"]
+
+
+def test_compile_egress_ports_only_adds_the_ports_lines(fleet):
+    """Control: the same egress service with and without the key differs by the list only."""
+    _append(fleet, _STEEL_TOML + 'egress = "public"\n')
+    before = _compile(fleet).body().splitlines()
+    _append(fleet, "egress_ports = [80, 443]\n")
+    after = _compile(fleet).body().splitlines()
+    added = [ln.strip() for ln in after if ln not in before and "sha256" not in ln]
+    removed = [ln for ln in before if ln not in after and "sha256" not in ln]
+    assert removed == []
+    assert sorted(added) == sorted(["ports:", "- 80", "- 443"] * 2)
+
+
+def test_compile_a_reordered_egress_ports_list_compiles_the_same(fleet):
+    _append(fleet, _STEEL_TOML + 'egress = "public"\negress_ports = [80, 443]\n')
+    first = _compile(fleet).body()
+    path = fleet / _SHOP
+    path.write_text(path.read_text().replace("[80, 443]", "[443, 80]"))
+    second = _compile(fleet).body()
+    assert [ln for ln in first.splitlines() if "sha256" not in ln] == [
+        ln for ln in second.splitlines() if "sha256" not in ln]
+
+
 # ── bay plan ─────────────────────────────────────────────────────────────
 
 _ACC = {"image": "s:1", "dns": ["1.1.1.1"],
@@ -382,6 +455,98 @@ def test_plan_fleet_steps_match_the_plan_schema():
             assert list(Draft202012Validator(step_schema).iter_errors(step)) == []
 
 
+_ACC_PORTS = {**_ACC, "egress": {**_ACC["egress"], "ports": [80, 443]}}
+
+
+def _ports_steps(steps: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
+    return [(s["action"], s["risk"], s["reason"]) for s in steps if "egress_ports" in s["reason"]]
+
+
+def test_plan_names_added_egress_ports_as_a_shared_step():
+    steps = _plan_steps(_ACC, _ACC_PORTS)
+    assert [(s["kind"], s["risk"]) for s in steps] == [("container", "safe"),
+                                                         ("container", "shared")]
+    [(action, risk, reason)] = _ports_steps(steps)
+    assert (action, risk) == ("update", "shared")
+    assert reason.startswith("egress_ports added: shop-steel may open new connections")
+    assert "only on tcp 80, 443" in reason and "QUIC" in reason
+    assert "without a recreate" in reason
+    assert steps[1]["container"] == "shop-steel" and steps[1]["project"] == "shop"
+
+
+def test_plan_names_changed_and_removed_egress_ports_as_shared_steps():
+    wider = {**_ACC, "egress": {**_ACC["egress"], "ports": [80, 443, 8080]}}
+    [(action, risk, reason)] = _ports_steps(_plan_steps(_ACC_PORTS, wider))
+    assert (action, risk) == ("update", "shared")
+    assert reason.startswith("egress_ports changed: shop-steel")
+    assert "tcp 80, 443, 8080" in reason
+    [(action, risk, reason)] = _ports_steps(_plan_steps(_ACC_PORTS, _ACC))
+    assert (action, risk) == ("update", "shared")
+    assert reason.startswith("egress_ports removed: shop-steel may open new connections to every")
+
+
+def test_plan_says_so_when_egress_and_egress_ports_go_together():
+    plain = {"image": "s:1", "dns": ["1.1.1.1"]}
+    [(action, risk, reason)] = _ports_steps(_plan_steps(_ACC_PORTS, plain))
+    assert (action, risk) == ("update", "shared")
+    assert reason.startswith("egress_ports removed together with egress: shop-steel leaves")
+    assert "every public port" not in reason
+
+
+def test_plan_names_egress_ports_on_a_container_that_no_project_owns():
+    from bay_cli import plan as planmod
+
+    def services(acc: dict | None) -> dict:
+        return {"accessories": {"loose-steel": acc} if acc is not None else {}}
+
+    def steps(old: dict | None, new: dict | None) -> list[dict[str, Any]]:
+        return planmod.diff_steps(services(old), services(new), project="shop",
+                                  mine=set(), resources=set(), running={"loose-steel"})
+
+    added = steps(_ACC, _ACC_PORTS)
+    assert [(s["action"], s["risk"]) for s in added] == [("update", "shared"),
+                                                         ("update", "shared")]
+    assert "container that no project owns changes" in added[0]["reason"]
+    [(_, _, reason)] = _ports_steps(added)
+    assert reason.startswith("egress_ports added: loose-steel")
+    assert added[1]["container"] == "loose-steel" and added[1]["project"] is None
+    created = steps(None, _ACC_PORTS)
+    assert [s["action"] for s in created] == ["create", "update"]
+    assert len(_ports_steps(created)) == 1
+    assert _ports_steps(steps(_ACC_PORTS, _ACC_PORTS)) == []
+
+
+def test_plan_has_no_ports_step_when_the_list_does_not_change():
+    assert _plan_steps(_ACC_PORTS, _ACC_PORTS) == []
+    reordered = {**_ACC, "egress": {**_ACC["egress"], "ports": [443, 80]}}
+    # The compile sorts the list, so a reorder never reaches the plan; the step
+    # itself compares sorted lists anyway.
+    assert _ports_steps(_plan_steps(_ACC_PORTS, reordered)) == []
+    other_change = {**_ACC_PORTS, "dns": ["9.9.9.9"]}
+    steps = _plan_steps(_ACC_PORTS, other_change)
+    assert _ports_steps(steps) == [] and len(steps) == 1
+
+
+def test_plan_names_egress_ports_on_a_new_container_and_beside_the_fleet_step():
+    steps = _plan_steps(None, _ACC_PORTS)
+    assert [(s["action"], s["risk"]) for s in steps] == [("create", "safe"),
+                                                          ("update", "shared")]
+    both = {**_ACC_PORTS, "egress": {**_ACC_PORTS["egress"], "fleet": "web"}}
+    steps = _plan_steps(_ACC, both)
+    assert len(_fleet_steps(steps)) == 1 and len(_ports_steps(steps)) == 1
+
+
+def test_plan_ports_steps_match_the_plan_schema():
+    import json
+
+    schema = json.loads((_REPO_ROOT / "src" / "bay_cli" / "schemas" /
+                         "plan.schema.json").read_text())
+    step_schema = {**schema["$defs"]["step"], "$defs": schema["$defs"]}
+    for steps in (_plan_steps(_ACC, _ACC_PORTS), _plan_steps(_ACC_PORTS, _ACC)):
+        for step in steps:
+            assert list(Draft202012Validator(step_schema).iter_errors(step)) == []
+
+
 # ── services.yml schema ──────────────────────────────────────────────────
 
 
@@ -397,6 +562,7 @@ def test_services_schema_accepts_egress_on_an_accessory():
     egress = {"mode": "public", "port": 3000, "clients": ["shop"]}
     assert _schema_errors({"egress": egress}) == []
     assert _schema_errors({"egress": {**egress, "fleet": "web"}}) == []
+    assert _schema_errors({"egress": {**egress, "ports": [80, 443]}}) == []
 
 
 @pytest.mark.parametrize(
@@ -408,6 +574,10 @@ def test_services_schema_accepts_egress_on_an_accessory():
         {"mode": "public", "port": 3000, "clients": ["a"], "extra": 1},
         {"mode": "public", "port": 3000, "clients": ["a"], "fleet": "all"},
         {"mode": "public", "port": 3000, "clients": ["a"], "fleet": True},
+        {"mode": "public", "port": 3000, "clients": ["a"], "ports": []},
+        {"mode": "public", "port": 3000, "clients": ["a"], "ports": [443, 443]},
+        {"mode": "public", "port": 3000, "clients": ["a"], "ports": [0]},
+        {"mode": "public", "port": 3000, "clients": ["a"], "ports": ["443"]},
         "public",
     ],
 )
@@ -613,6 +783,23 @@ def test_egress_fleet_does_not_change_the_container_spec():
     without = _render_optional("Build accessory container specs",
                                **_accessory_ctx("shop-steel", acc, _ACCESSORIES, _NETS))
     assert with_key == without
+
+
+def test_egress_ports_does_not_change_the_container_spec_or_its_hash():
+    """The key reaches the firewall only, so the config hash stays: no recreate."""
+    acc = _ACCESSORIES["shop-steel"]
+    limited = {**acc, "dns": ["1.1.1.1"], "egress": {**acc["egress"], "ports": [80, 443]}}
+    plain = {**acc, "dns": ["1.1.1.1"]}
+    with_key = _render_optional(
+        "Build accessory container specs",
+        **_accessory_ctx("shop-steel", limited, {**_ACCESSORIES, "shop-steel": limited}, _NETS))
+    without = _render_optional(
+        "Build accessory container specs",
+        **_accessory_ctx("shop-steel", plain, {**_ACCESSORIES, "shop-steel": plain}, _NETS))
+    assert with_key == without
+    assert "ports" not in with_key and "egress" not in with_key
+    assert (bay_spec_hash(with_key, env_digest="abc")
+            == bay_spec_hash(without, env_digest="abc"))
 
 
 def test_a_partial_pass_without_addresses_builds_no_network_ips():
@@ -1243,6 +1430,104 @@ def test_nft_fleet_rules_need_a_non_empty_list():
     assert "dport { 80, 443 }" not in neither
 
 
+# ── egress_ports in the nftables file ────────────────────────────────────
+
+_DNS = ["1.1.1.1", "9.9.9.9"]
+_PORTS = [80, 443, 8080, 8443]
+_LIMITED = [{**_RULES[0], "ports": _PORTS, "dns": _DNS},
+            {**_RULES[1], "ports": [], "dns": ["8.8.8.8"]}]
+
+
+def _ports_rules(rule: dict[str, Any]) -> list[str]:
+    bridge, addr = rule["bridge"], rule["address"]
+    return [
+        f'iifname "{bridge}" ip saddr {addr} ip daddr {{ {", ".join(rule["dns"])} }} '
+        "meta l4proto { tcp, udp } th dport 53 ct state new accept",
+        f'iifname "{bridge}" ip saddr {addr} tcp dport {{ {", ".join(map(str, rule["ports"]))} }} '
+        "ct state new accept",
+        f'iifname "{bridge}" ip saddr {addr} limit rate 10/minute burst 20 packets '
+        'log prefix "bay-egress-port: " level info',
+        f'iifname "{bridge}" ip saddr {addr} meta l4proto tcp ct state new reject with tcp reset',
+        f'iifname "{bridge}" ip saddr {addr} counter drop',
+    ]
+
+
+def test_nft_file_without_egress_ports_is_byte_identical_to_before():
+    assert _sha(_render_nft()).startswith(_GOLDEN_NFT)
+    # An empty list, and dns lists beside it, change nothing: only a list opens the rules.
+    empty = [{**r, "ports": [], "dns": ["1.1.1.1"]} for r in _RULES]
+    assert _sha(_render_nft(empty)).startswith(_GOLDEN_NFT)
+    unflagged = [{**r, "fleet_web": False, "ports": []} for r in _RULES]
+    assert _sha(_render_nft(unflagged, _egress_fleet_other=_OTHER,
+                            _egress_fleet_self=_SELF)).startswith(_GOLDEN_NFT)
+    assert "egress_ports" not in _render_nft()
+
+
+def test_nft_ports_rules_are_on_the_listed_container_only_and_after_the_blocked_drops():
+    text = _render_nft(_LIMITED)
+    from_egress = _chain(text, "from_egress")
+    lines = _ports_rules(_LIMITED[0])
+    for line in lines:
+        assert from_egress.count(line) == 1, line
+    # Nothing for the container without a list, and nothing in any other chain.
+    assert text.count('log prefix "bay-egress-port: "') == 1
+    assert text.count("th dport 53") == 1 and text.count("meta l4proto { tcp, udp }") == 1
+    assert text.count("ct state new reject with tcp reset") == 1
+    other = _RULES[1]
+    assert not [ln for ln in from_egress.splitlines()
+                if f'iifname "{other["bridge"]}" ip saddr' in ln]
+    for chain in ("to_egress", "egress_to_host"):
+        assert "egress_ports" not in _chain(text, chain)
+    assert "bay-egress-port" not in text[text.index("table bridge bay_egress {\n"):]
+    # Order: the blocked drops, then dns, then the ports, then the log, the reset, the drop.
+    order = ["ct state established,related accept", "meta nfproto ipv6 counter drop",
+             'oifname "bayeg*" counter drop', "ip daddr @blocked_v4 limit rate",
+             "ip daddr @blocked_v4 counter drop", *lines]
+    positions = [from_egress.index(s) for s in order]
+    assert positions == sorted(positions)
+    assert from_egress.rstrip().splitlines()[-1].strip() == lines[-1]
+
+
+def test_nft_ports_dns_rule_lists_exactly_the_resolvers_of_that_service():
+    both = [{**_RULES[0], "ports": [443], "dns": ["1.1.1.1", "9.9.9.9"]},
+            {**_RULES[1], "ports": [22, 443], "dns": ["8.8.8.8"]}]
+    text = _render_nft(both)
+    dns_lines = [ln.strip() for ln in text.splitlines() if "th dport 53" in ln]
+    assert len(dns_lines) == 2
+    assert "ip daddr { 1.1.1.1, 9.9.9.9 } meta l4proto { tcp, udp } th dport 53" in dns_lines[0]
+    assert "ip daddr { 8.8.8.8 } meta l4proto { tcp, udp } th dport 53" in dns_lines[1]
+    assert both[0]["bridge"] in dns_lines[0] and both[1]["bridge"] in dns_lines[1]
+    assert "tcp dport { 22, 443 }" in text and "tcp dport { 443 }" in text
+
+
+def test_nft_ports_rules_come_after_the_egress_fleet_accepts():
+    rules = [{**_LIMITED[0], "fleet_web": True}, _LIMITED[1]]
+    text = _render_nft(rules, _egress_fleet_other=_OTHER, _egress_fleet_self=_SELF)
+    from_egress = _chain(text, "from_egress")
+    fleet = "ip daddr { 198.51.100.7, 203.0.113.12 } tcp dport { 80, 443 } ct state new counter accept"
+    order = [fleet, "ip daddr @blocked_v4 counter drop", _ports_rules(rules[0])[0]]
+    positions = [from_egress.index(s) for s in order]
+    assert positions == sorted(positions)
+    # The fleet accept for box addresses still rides on the chain before the ports rules.
+    assert "dport { 80, 443 }" in _chain(text, "egress_to_host")
+
+
+def test_nft_ports_header_renders_only_when_a_container_uses_the_key():
+    head = _render_nft(_LIMITED).split("table inet bay_egress {}")[0]
+    assert "egress_ports" in head and "bay-egress-port: " in head
+    assert "egress_ports" not in _render_nft().split("table inet bay_egress {}")[0]
+
+
+def test_egress_tasks_pass_the_ports_and_dns_to_the_firewall():
+    tasks = yaml.safe_load(_EGRESS.read_text())
+    fw = next(t for t in tasks if t["name"] == "Install the egress firewall")
+    rules = fw["vars"]["_egress_rules"]
+    assert "'ports': active_accessories[s].egress.ports | default([])" in rules
+    assert "'dns': active_accessories[s].dns | default([])" in rules
+    check = next(t for t in tasks if t["name"] == "Check the egress containers")
+    assert any("egress.ports" in c and "dns" in c for c in check["ansible.builtin.assert"]["that"])
+
+
 def _userns_nft() -> bool:
     if not shutil.which("nft") or not shutil.which("unshare"):
         return False
@@ -1274,6 +1559,24 @@ def test_nft_file_passes_nft_check_and_loads_twice(tmp_path):
     run = subprocess.run(["unshare", "-rn", "sh", "-c", script], capture_output=True,
                          text=True, check=False, env={"REMOVAL": removal, "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
     assert run.returncode == 0, run.stderr
+
+
+@needs_nft
+def test_nft_file_with_egress_ports_passes_nft_check_and_loads(tmp_path):
+    path = tmp_path / "bay-egress.conf"
+    rules = [{**_LIMITED[0], "fleet_web": True}, _LIMITED[1]]
+    path.write_text(_render_nft(rules, _egress_fleet_other=_OTHER, _egress_fleet_self=_SELF))
+    check = subprocess.run(["unshare", "-rn", "nft", "-c", "-f", str(path)],
+                           capture_output=True, text=True, check=False)
+    assert check.returncode == 0, check.stderr
+    run = subprocess.run(
+        ["unshare", "-rn", "sh", "-c",
+         f"nft -f {path} && nft -f {path} && nft list chain inet bay_egress from_egress"],
+        capture_output=True, text=True, check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "tcp dport { 80, 443, 8080, 8443 } ct state new accept" in run.stdout
+    assert 'log prefix "bay-egress-port: " level info' in run.stdout
 
 
 @needs_nft
@@ -1677,3 +1980,114 @@ def test_egress_fleet_opens_only_the_web_ports_of_the_fleet_on_real_packets(tmp_
     seen = set(run.stdout.split("\n"))
     assert _FLEET_BEFORE <= seen, sorted(_FLEET_BEFORE - seen)
     assert _FLEET_EXPECT <= seen, sorted(_FLEET_EXPECT - seen)
+
+
+# ── egress_ports on real packets ─────────────────────────────────────────
+#
+# The box above, plus on the pub namespace a second address 198.51.100.3 (the
+# resolver) and listeners on tcp 22, 53, 443, 8443 and udp 53, 443; on the priv
+# namespace a tailnet address, a link-local metadata address and an address in
+# 172.16/12, each with a listener on tcp 80. The steel container may open tcp
+# 80, 443, 8080 and 8443 and dns to 198.51.100.3 only.
+
+_NETNS_PORTS = r"""
+ip -n pub addr add 198.51.100.3/24 dev eth0
+for a in 100.64.0.5 169.254.169.254 172.20.0.5; do
+  ip -n priv addr add $a/32 dev eth0
+  ip route add $a/32 dev vpriv
+done
+ip netns exec pub python3 -c "$LISTEN" 22 53 443 8443 u53 u443 >/dev/null 2>&1 &
+ip netns exec priv python3 -c "$LISTEN" 80 >/dev/null 2>&1 &
+"""
+
+_NETNS_PORTS_PROBES = r"""
+uprobe() {
+  ip netns exec $1 bash -c "echo $4 > /dev/udp/$2/$3" 2>/dev/null || true
+  sleep 0.3
+  if [ -e /run/udp-$4 ]; then echo "udp-open $1 $2:$3"; else echo "udp-blocked $1 $2:$3"; fi
+}
+icmp() {
+  command -v ping >/dev/null || return 0
+  if ip netns exec steel ping -c1 -W1 198.51.100.2 >/dev/null 2>&1
+  then echo "$1 icmp-open steel"; else echo "$1 icmp-blocked steel"; fi
+}
+TARGETS="198.51.100.2:22 198.51.100.2:53 198.51.100.2:8080 198.51.100.2:443 198.51.100.2:8443 \
+         198.51.100.3:53 198.51.100.3:443 10.9.0.2:8080 100.64.0.5:80 169.254.169.254:80 \
+         172.20.0.5:80 172.31.240.1:9999"
+sweep() {
+  for t in $TARGETS; do
+    probe steel $(echo $t | cut -d: -f1) $(echo $t | cut -d: -f2) | sed "s/^/$1/"
+  done
+}
+sweep "before "
+uprobe steel 198.51.100.2 443 b443 | sed 's/^/before /'
+uprobe steel 198.51.100.3 53 b53 | sed 's/^/before /'
+icmp before
+nft -f "$FW"
+fast() {
+  s=$(date +%s%N)
+  rc=0
+  ip netns exec steel timeout 3 bash -c "cat < /dev/null > /dev/tcp/$1/$2" 2>/dev/null || rc=$?
+  echo "fast steel $1:$2 rc=$rc fast=$(( ($(date +%s%N) - s) / 1000000 < 1000 ))"
+}
+fast 198.51.100.2 22
+fast 198.51.100.2 53
+sweep ""
+uprobe steel 198.51.100.3 53 a53
+uprobe steel 198.51.100.2 53 x53
+uprobe steel 198.51.100.2 443 q443
+icmp after
+echo "CHAIN-BEGIN"
+nft list chain inet bay_egress from_egress
+kill $(jobs -p) 2>/dev/null || true
+"""
+
+
+@pytest.mark.skipif(not _netns_ok(), reason="needs unprivileged user, net and mount namespaces")
+def test_egress_ports_opens_only_the_listed_ports_and_dns_on_real_packets(tmp_path):
+    """Forward hook, br_netfilter off: tcp to the list and dns to the resolvers only."""
+    rules = [{"container": "steel", "bridge": "bayegtest0", "address": "172.31.240.2",
+              "port": 3000, "fleet_web": False, "ports": _PORTS, "dns": ["198.51.100.3"]}]
+    fw = tmp_path / "fw.nft"
+    fw.write_text(_render_nft(rules, blocked=bay_egress_blocked_v4([])))
+    script = _NETNS_BASE + _NETNS_PORTS + _NETNS_PROBE + _NETNS_PORTS_PROBES
+    run = subprocess.run(
+        ["unshare", "-rnm", "--fork", "bash", "-c", script],
+        capture_output=True, text=True, check=False, timeout=120,
+        env={"BR": "bayegtest0", "FW": str(fw), "LISTEN": _LISTEN,
+             "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
+    )
+    assert run.returncode == 0, run.stderr
+    out, _, chain = run.stdout.partition("CHAIN-BEGIN")
+    seen = set(out.split("\n"))
+    before = {f"before open steel {t}" for t in (
+        "198.51.100.2:22", "198.51.100.2:53", "198.51.100.2:8080", "198.51.100.2:443",
+        "198.51.100.2:8443", "198.51.100.3:53", "198.51.100.3:443", "10.9.0.2:8080",
+        "100.64.0.5:80", "169.254.169.254:80", "172.20.0.5:80", "172.31.240.1:9999")}
+    before |= {"before udp-open steel 198.51.100.2:443", "before udp-open steel 198.51.100.3:53"}
+    assert before <= seen, sorted(before - seen)
+    expect = {
+        "open steel 198.51.100.2:8080", "open steel 198.51.100.2:443",
+        "open steel 198.51.100.2:8443", "open steel 198.51.100.3:443",
+        "blocked steel 198.51.100.2:22",  # any other tcp port
+        "blocked steel 198.51.100.2:53",  # tcp dns to a host that is no resolver
+        "open steel 198.51.100.3:53",  # tcp dns to its resolver
+        "udp-open steel 198.51.100.3:53",  # udp dns to its resolver
+        "udp-blocked steel 198.51.100.2:53",  # udp dns to anyone else
+        "udp-blocked steel 198.51.100.2:443",  # QUIC
+        "blocked steel 10.9.0.2:8080",  # a private address
+        "blocked steel 100.64.0.5:80",  # a tailnet address
+        "blocked steel 169.254.169.254:80",  # the metadata address
+        "blocked steel 172.20.0.5:80",  # 172.16/12
+        "blocked steel 172.31.240.1:9999",  # the bridge gateway
+    }
+    assert expect <= seen, sorted(expect - seen)
+    # An unlisted tcp port gets a reset at once (rc 1, refused), not a timeout (rc 124).
+    assert {"fast steel 198.51.100.2:22 rc=1 fast=1",
+            "fast steel 198.51.100.2:53 rc=1 fast=1"} <= seen, sorted(
+        s for s in seen if s.startswith("fast"))
+    if "before icmp-open steel" in seen:
+        assert "after icmp-blocked steel" in seen
+    # The last rule counts what it drops.
+    assert re.search(r"ip saddr 172\.31\.240\.2 counter packets [1-9]\d* bytes \d+ drop", chain), chain
+    assert "reject with tcp reset" in chain

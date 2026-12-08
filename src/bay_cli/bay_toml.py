@@ -876,6 +876,8 @@ def _egress_rules(
     sibling services that may call it; the main container always may.
     ``egress_fleet = "web"`` (only with ``egress``, never inherited) also opens
     tcp 80 and 443 on the public address of every fleet box.
+    ``egress_ports = [80, 443]`` (only with ``egress``, never inherited) limits new
+    outbound connections to those tcp ports, plus dns to the service's resolvers.
     """
     from bay_reconcile.egressnet import is_blocked_v4
 
@@ -898,6 +900,12 @@ def _egress_rules(
                     _join(base, "egress_fleet"),
                     'only a service with egress = "public" may reach the fleet\'s web '
                     "ports; a service without egress reaches them already. Remove the key",
+                )
+            if "egress_ports" in svc:
+                yield Violation(
+                    _join(base, "egress_ports"),
+                    'only a service with egress = "public" may limit its outbound ports; '
+                    "a service without egress has no egress firewall. Remove the key",
                 )
             continue
         if "port" not in svc:
@@ -947,6 +955,14 @@ def _egress_rules(
                 f'"auto" is refused for an egress service{where}: Watchtower would '
                 'recreate it outside Bay; set update = "notify" or "off" on the service',
             )
+        ports = svc.get("egress_ports")
+        for i, port in enumerate(ports if isinstance(ports, list) else []):
+            if isinstance(port, float):
+                yield Violation(
+                    f"{_join(base, 'egress_ports')}[{i}]",
+                    f"{port!r} is a decimal number; write a whole port number such as "
+                    f"{int(port)}, because the firewall file refuses \"{port}\"",
+                )
         dns = svc.get("dns")
         if dns is None:
             yield Violation(

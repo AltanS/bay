@@ -172,6 +172,16 @@
         "enum": "must be \"web\" (the egress container may also open tcp 80 and 443 on the public address of every fleet box); remove the key to keep the fleet closed"
       }
     },
+    "egress_ports": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/port" },
+      "x-messages": {
+        "minItems": "must name at least one port; remove the key to let the container open any tcp port",
+        "uniqueItems": "names the same port twice"
+      }
+    },
     "egress_clients": {
       "type": "array",
       "minItems": 1,
@@ -528,6 +538,7 @@
         "egress": { "$ref": "#/$defs/egress" },
         "egress_clients": { "$ref": "#/$defs/egress_clients" },
         "egress_fleet": { "$ref": "#/$defs/egress_fleet" },
+        "egress_ports": { "$ref": "#/$defs/egress_ports" },
         "replicas": { "$ref": "#/$defs/replicas" },
         "zero_downtime": { "type": "boolean" },
         "update": { "$ref": "#/$defs/update" },
