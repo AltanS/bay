@@ -1322,6 +1322,48 @@ def _egress_ports_step(
     return _step("container", "update", "shared", reason, container=name, project=project)
 
 
+def _pitr_of(entry: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    backup = entry.get("backup")
+    pitr = backup.get("pitr") if isinstance(backup, Mapping) else None
+    return pitr if isinstance(pitr, Mapping) else None
+
+
+def _pitr_step(
+    name: str, old: Mapping[str, Any], new: Mapping[str, Any], *, project: str | None
+) -> dict[str, Any] | None:
+    """A step of its own when ``pitr`` of a database backup is switched on or off.
+
+    The compiler appends the archive settings to the Postgres command and
+    mounts the spool volume, so the container is recreated: Postgres restarts
+    once and every client loses its connections. That needs an approval with
+    a reason, so the risk is ``shared`` (verdict approve). No data is touched,
+    so it is not ``destructive`` (which would also hold the step on a dirty
+    fleet). A change of only ``keep_days`` or ``base_hour`` is a ``backup``
+    step and recreates nothing; a new container with pitr starts with it, so
+    it restarts nothing either.
+    """
+    before, after = _pitr_of(old), _pitr_of(new)
+    if (before is None) == (after is None):
+        return None
+    if after is not None:
+        reason = (
+            f"Postgres restarts once to switch WAL archiving on ({name} "
+            f"restarts, its clients lose their connections); bay up mounts the spool volume "
+            f"{after.get('spool_volume')}, and the backup role (backup_enabled: true on the "
+            f"box env) ships the WAL every 5 minutes and takes a daily base backup, for a "
+            f"restore window of {after.get('keep_days')} days"
+        )
+    else:
+        assert before is not None
+        reason = (
+            f"Postgres restarts once to switch WAL archiving off ({name} "
+            f"restarts, its clients lose their connections); bay up removes the shipping, base "
+            f"backup and maintenance timers; the spool volume {before.get('spool_volume')} "
+            f"(with any WAL not shipped yet) and the restic repo stay"
+        )
+    return _step("container", "update", "shared", reason, container=name, project=project)
+
+
 def _tailnet_host_steps(
     name: str, old: Mapping[str, Any], new: Mapping[str, Any], *, project: str | None
 ) -> list[dict[str, Any]]:
@@ -1420,11 +1462,47 @@ def _container_steps(
     ports_step = _egress_ports_step(name, old, new, project=project)
     if ports_step is not None:
         steps.append(ports_step)
+    pitr_step = _pitr_step(name, old, new, project=project)
+    if pitr_step is not None:
+        steps.append(pitr_step)
     steps.extend(_tailnet_host_steps(name, old, new, project=project))
 
     old_vols, new_vols = _named_volumes(old), _named_volumes(new)
     gone = sorted(set(old_vols) - set(new_vols))
     added = sorted(set(new_vols) - set(old_vols))
+    # The WAL spool of pitr comes and goes with the pitr step above. It holds
+    # no database data, so its removal is not destructive (that would also
+    # hold the switch-off on a dirty fleet), and it never pairs with another
+    # volume as a rename.
+    spools = {
+        str(p["spool_volume"])
+        for p in (_pitr_of(old), _pitr_of(new))
+        if p is not None and p.get("spool_volume")
+    }
+    spool_gone = [v for v in gone if v in spools]
+    spool_added = [v for v in added if v in spools]
+    gone = [v for v in gone if v not in spools]
+    added = [v for v in added if v not in spools]
+    for vol in spool_gone:
+        steps.append(
+            _step(
+                "volume",
+                "remove",
+                "safe",
+                f"the WAL spool volume {vol} is no longer mounted; it stays on the box "
+                "with any WAL file not shipped yet (remove it by hand)",
+                container=name,
+                resource=vol,
+                project=project,
+            )
+        )
+    for vol in spool_added:
+        steps.append(
+            _step(
+                "volume", "create", "safe", f"new volume {vol}",
+                container=name, resource=vol, project=project,
+            )
+        )
     if gone and len(gone) == len(added):
         for before, after in zip(gone, added, strict=True):
             steps.append(
@@ -1780,8 +1858,34 @@ def _backup_steps(
             reason = f"database backup of {name} changed: " + ", ".join(_changed_keys(old, new))
         else:
             reason = f"database backup of {name} changed"
+        lowered = _pitr_days_lowered(old, new)
+        if lowered is not None:
+            # History that the next base run forgets cannot come back: approve.
+            before_days, after_days = lowered
+            reason = (
+                f"{reason}; pitr goes down from {before_days} to {after_days} days: the next "
+                f"base backup run deletes {before_days - after_days} day(s) of restore history "
+                f"(base backups older than {after_days + 1} days, WAL older than "
+                f"{after_days + 2} days), and it cannot come back"
+            )
+            steps.append(_step("backup", "update", "shared", reason, container=name, project=who))
+            continue
         steps.append(_step("backup", "update", "safe", reason, container=name, project=who))
     return steps
+
+
+def _pitr_days_lowered(old: Any, new: Any) -> tuple[int, int] | None:
+    """(old, new) ``keep_days`` of pitr when a database keeps pitr with fewer days."""
+    if not isinstance(old, Mapping) or not isinstance(new, Mapping):
+        return None
+    before, after = old.get("pitr"), new.get("pitr")
+    if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+        return None
+    try:
+        before_days, after_days = int(before.get("keep_days")), int(after.get("keep_days"))
+    except (TypeError, ValueError):
+        return None
+    return (before_days, after_days) if after_days < before_days else None
 
 
 def _volume_owner_steps(
@@ -1863,6 +1967,39 @@ def backup_disabled_note(
     if value is None or not _truthy(value):
         return BACKUP_DISABLED_NOTE
     return None
+
+
+def pitr_backup_disabled(
+    cx: Context, box_env: str | None, wanted: Mapping[str, Any], names: Collection[str]
+) -> str | None:
+    """A blocker when a planned database has ``pitr`` but the box env runs no backups.
+
+    Postgres would archive every WAL file into the spool, and only the backup
+    role (``backup_enabled``) ships and empties it: the spool would fill the
+    disk. The deploy refuses the same case (roles/deploy_stack/tasks/validate.yml).
+    ``backup_enabled`` is read like :func:`backup_disabled_note` reads it.
+    """
+    if box_env is None:
+        return None
+    wanted_names = set(names)
+    pitr = sorted(
+        str(n)
+        for n, acc in (wanted.get("accessories") or {}).items()
+        if n in wanted_names
+        and isinstance(acc, Mapping)
+        and isinstance(acc.get("backup"), Mapping)
+        and "pitr" in acc["backup"]
+    )
+    if not pitr:
+        return None
+    value = _group_var(cx, box_env, "backup_enabled")
+    if value is not None and _truthy(value):
+        return None
+    return (
+        f"{', '.join(pitr)} set pitr, but backup_enabled is not true for {box_env}: "
+        "nothing would ship the WAL and the spool would fill the disk; set "
+        f"backup_enabled: true in group_vars/{box_env} or group_vars/all, or remove pitr"
+    )
 
 
 def _truthy(value: Any) -> bool:
@@ -3138,6 +3275,9 @@ def _compile_and_diff(
                     f"secret {m['name']} is missing in the fleet for "
                     f"{box_env} (used by {', '.join(m['used_by'])})"
                 )
+            pitr_off = pitr_backup_disabled(cx, box_env, out.wanted_data, names)
+            if pitr_off is not None:
+                blockers.append(pitr_off)
         if scope_of is not None:
             out.scope = scope_of(out.wanted_data, out.steps)
         if opts.box_check and box_env is not None and not blockers:
@@ -4309,13 +4449,32 @@ def find_approval(cx: Context, plan: Mapping[str, Any]) -> dict[str, Any] | None
     return {"reason": data.get("reason"), "approved_at": data.get("approved_at")}
 
 
+def _verdict_without_run_blockers(plan: Mapping[str, Any]) -> str | None:
+    """The verdict of ``plan`` with its run blockers left out.
+
+    A run blocker (:func:`add_run_blockers`: a dirty fleet, a claim of another
+    machine, an older Bay) is not hashed and says nothing about what the plan
+    does; ``bay up`` skips each one with its own flag. So it must not stop
+    ``bay approve`` either: else a plan with a shared step on a dirty fleet
+    could only run with ``--force``. Every other blocker still refuses.
+    """
+    gates = plan.get("run_blockers") or []
+    if plan.get("verdict") != "blocked" or not gates:
+        return plan.get("verdict")
+    messages = {str(g.get("message")) for g in gates}
+    trial = {**plan, "blockers": [b for b in plan.get("blockers") or [] if b not in messages]}
+    decide(trial)
+    return trial["verdict"]
+
+
 def approve(cx: Context, plan_id: str, reason: str) -> Path:
     if not reason.strip():
         raise BayError("an approval needs a reason", hint='Pass --reason "<why>".')
     saved = load_saved(cx, plan_id)
-    if saved.get("verdict") in ("blocked", "stale"):
+    verdict = _verdict_without_run_blockers(saved)
+    if verdict in ("blocked", "stale"):
         raise BayError(
-            f"plan {plan_id} is {saved.get('verdict')}; an approval cannot fix that",
+            f"plan {plan_id} is {verdict}; an approval cannot fix that",
             hint="Fix the blockers and run `bay plan` again.",
         )
     if body_sha256(saved) != saved.get("plan_sha256"):

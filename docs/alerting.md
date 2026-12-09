@@ -392,6 +392,9 @@ A held build (`build.held`) waits for `bay up`. A one-project `bay up` deploys o
 | `backup.failed` | `critical` | on | `backup/backup.sh.j2` | A backup run failed — dump, restic, or a pre-flight check. |
 | `backup.integrity_check_failed` | `critical` | on | `backup/maintenance.sh.j2` | A restic integrity check failed — the repository may be damaged. |
 | `backup.missing` | `critical` | on | `backup/bay-backup-freshness.sh.j2` | A backup target of the host has no script or no enabled, active timer, so nothing backs it up. |
+| `backup.pitr_archive_failed` | `critical` | on | `backup/pitr-ship.sh.j2` | Postgres failed to archive WAL into the spool (pg_stat_archiver failed_count rose); WAL piles up in pg_wal until it works again. |
+| `backup.pitr_base_failed` | `critical` | on | `backup/pitr-base.sh.j2` | The daily PITR base backup failed; no new restore starting point was stored. |
+| `backup.pitr_stale` | `warn` | on | `backup/pitr-ship.sh.j2` | WAL shipping of a PITR target is behind — no successful run or a waiting spool file for 15 minutes, or no base backup for 30 hours. |
 | `backup.prune_warning` | `warn` | on | `backup/backup.sh.j2` | Retention prune failed; it will be retried on the next run. |
 | `backup.restore_test_failed` | `warn` | on | `restore.yml` | A restore test (bay backup restore-test) failed or was unverified (the live database could not be read, nothing compared); the live database was not touched. |
 | `backup.stale` | `critical` | on | `backup/bay-backup-freshness.sh.j2` | A backup target had no successful run for its max_age_hours (default 30). |

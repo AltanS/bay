@@ -70,6 +70,27 @@ backup.integrity_check_failed:
   enabled_by_default: true
   rate_limited: false
 
+backup.pitr_stale:
+  level: warn
+  source: backup/pitr-ship.sh.j2
+  summary: WAL shipping of a PITR target is behind — no successful run or a waiting spool file for 15 minutes, or no base backup for 30 hours.
+  enabled_by_default: true
+  rate_limited: true
+
+backup.pitr_archive_failed:
+  level: critical
+  source: backup/pitr-ship.sh.j2
+  summary: Postgres failed to archive WAL into the spool (pg_stat_archiver failed_count rose); WAL piles up in pg_wal until it works again.
+  enabled_by_default: true
+  rate_limited: true
+
+backup.pitr_base_failed:
+  level: critical
+  source: backup/pitr-base.sh.j2
+  summary: The daily PITR base backup failed; no new restore starting point was stored.
+  enabled_by_default: true
+  rate_limited: false
+
 # ── build pipeline (rebuild.sh) ──────────────────────────────────────────────
 build.failed:
   level: warn

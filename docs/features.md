@@ -165,7 +165,7 @@ Bay v3 is opt-in. Existing v2 fleets keep working with no change. See [architect
 - **`bay host upgrade`** -- lock-aware OS package upgrades with a post-upgrade `nftables` and CrowdSec repair.
 - **`bay skill`** -- installs and updates `SKILL.md` for Claude Code, Codex, OpenCode and Pi.
 - **Multi-region Headscale** -- `headscale_control_region` names the region that holds the control server; see [access-gateways.md](access-gateways.md).
-- **Backups** -- optional Postgres WAL archiving and a PITR restore helper on `bayd` boxes; see [backups.md](backups.md).
+- **Backups** -- optional continuous Postgres WAL archiving with a point-in-time restore (`pitr` in `bay.toml`); see [backups.md](backups.md#continuous-wal-archiving-for-postgres-pitr).
 
 ---
 

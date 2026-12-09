@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Bay PITR base backup for %i
+After=docker.service
+
+[Service]
+Type=oneshot
+# Root, like the shipping unit: both share the PITR restic cache.
+EnvironmentFile=-{{ alert_env_path | default('/etc/bay/alert.env') }}
+ExecStart={{ backup_pitr_dir }}/base-%i.sh
+# pg_basebackup waits until Postgres archived the last WAL of the backup; with
+# archiving broken it would wait forever. The script stops it earlier (timeout
+# inside the container), so the failure alerts; this is the last line.
+TimeoutStartSec={{ backup_pitr_base_timeout_seconds | int }}
+Nice=10

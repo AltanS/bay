@@ -715,8 +715,8 @@ def test_bayd_role_structure_and_defaults() -> None:
     assert defaults["bayd_state_dir"] == "/var/lib/bay/bayd"
     assert defaults["bayd_forensics_dir"] == "/var/lib/bay/forensics"
     assert defaults["bayd_traefik_provider_enabled"] is False
-    assert defaults["bayd_pitr_wal_enabled"] is False
-    assert defaults["bayd_pitr_wal_bucket"] == ""
+    # The host-side WAL helpers are gone (archiving is a backup role feature).
+    assert not any(k.startswith("bayd_pitr") for k in defaults)
     assert defaults["bayd_auth_mode"] == "bearer"
     assert defaults["bayd_allowed_devices"] == []
     assert defaults["bayd_authorized_signers"] == {}
@@ -786,11 +786,6 @@ def test_bayd_role_templates_render_and_validate(tmp_path: Path) -> None:
         "bayd_service_group": "root",
         "bayd_python_bin": "/usr/bin/python3",
         "bayd_traefik_poll_interval": "5s",
-        "bayd_pitr_wal_bucket": "backups-example",
-        "bayd_pitr_wal_prefix": "wal/eu2",
-        "bayd_pitr_wal_endpoint": "https://s3.example.com",
-        "bayd_pitr_wal_pg_container": "postgres",
-        "bayd_pitr_wal_pg_data_dir": "/var/lib/postgresql/data",
     }
 
     alice_pub, _ = generate_signing_keypair()
@@ -845,19 +840,6 @@ def test_bayd_role_templates_render_and_validate(tmp_path: Path) -> None:
     assert (
         provider_doc["providers"]["http"]["headers"]["Authorization"] == "Bearer test-bearer-token"
     )
-
-    # Postgres WAL archive & PITR restore scripts pass `bash -n`
-    for tmpl_name in ("bay-pg-wal-archive.sh.j2", "bay-pg-pitr-restore.sh.j2"):
-        rendered = jenv.get_template(tmpl_name).render(**ctx)
-        script_path = tmp_path / tmpl_name.removesuffix(".j2")
-        script_path.write_text(rendered, encoding="utf-8")
-        proc = subprocess.run(
-            ["bash", "-n", str(script_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, f"{tmpl_name} failed bash -n: {proc.stderr}"
 
 
 def test_bayd_role_passes_ansible_lint(tmp_path: Path) -> None:

@@ -893,6 +893,8 @@ def _resource_projects_from_fleet(
         backups: list[dict[str, Any]] = []
         raw_backup = raw_res.get("backup")
         if isinstance(raw_backup, Mapping):
+            # pitr_wal_enabled / wal_archive_bucket: unused since bay.toml `pitr`
+            # (the backup role ships WAL itself); kept for a bayd on a running box.
             pitr_enabled = bool(raw_backup.get("pitr_wal_enabled", False))
             wal_bucket = str(raw_backup.get("wal_archive_bucket") or "")
             restore_sched = str(raw_backup.get("restore_test_schedule") or "")

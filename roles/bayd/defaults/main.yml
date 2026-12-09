@@ -50,10 +50,3 @@ bayd_traefik_provider_enabled: false
 bayd_traefik_dynamic_dir: "{{ stack_dir | default('/opt/' ~ (stack_name | default('bay'))) }}/dynamic"
 bayd_traefik_poll_interval: "5s"
 
-# Optional Postgres continuous WAL archiving + PITR restore helpers
-bayd_pitr_wal_enabled: false
-bayd_pitr_wal_bucket: ""
-bayd_pitr_wal_prefix: "wal"
-bayd_pitr_wal_endpoint: ""
-bayd_pitr_wal_pg_container: "postgres"
-bayd_pitr_wal_pg_data_dir: "/var/lib/postgresql/data"

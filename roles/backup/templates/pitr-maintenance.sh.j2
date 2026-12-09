@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# {{ ansible_managed }}
+# Weekly maintenance of the PITR repo of {{ t.name | to_json }}: prune what the
+# base backup run forgot, check the repo, clean the cache. Root, like the other
+# PITR units (bay-pitr-maintenance@<target>.service). Prune holds an exclusive
+# lock: WAL shipping waits for it (and alerts backup.pitr_stale when that takes
+# longer than 15 minutes).
+set -euo pipefail
+
+TARGET={{ t.name | quote }}
+ENV_FILE={{ (backup_pitr_env_dir ~ '/' ~ t.name ~ '.env') | quote }}
+RESTIC={{ backup_restic_bin | quote }}
+STATUS_DIR={{ backup_status_dir | quote }}
+# The freshness check alerts when the last good prune is older than
+# backup_pitr_maint_max_age_days (9).
+MAINT_STATE="${STATUS_DIR}/${TARGET}.pitr-maint.json"
+export RESTIC_CACHE_DIR={{ (backup_pitr_cache_dir ~ '/' ~ t.name) | quote }}
+
+if [ -r "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+else
+  echo "ERROR: restic credentials file not readable: ${ENV_FILE}" >&2
+  exit 1
+fi
+
+BAY_ALERT_HEADER={{ docker_monitor_alert_header | default('') | quote }}
+BAY_ALERT_FOOTER={{ docker_monitor_alert_footer | default('') | quote }}
+
+{% include '_notify.sh.j2' %}
+
+echo "[$(date -Iseconds)] Pruning the PITR repo of ${TARGET}..."
+if ! "$RESTIC" prune --retry-lock 30m 2>&1; then
+  bay_notify backup.prune_warning "<b>Prune warning</b>
+Accessory: <code>$(bay_html_escape "${TARGET}")</code> (PITR)
+Host: <code>${BAY_HOST}</code>
+Warning: <code>restic prune failed</code>"
+else
+  mkdir -p "$STATUS_DIR"
+  if tmp=$(mktemp "${STATUS_DIR}/.${TARGET}.pitr-maint.XXXXXX"); then
+    printf '{"last_prune": %s}\n' "$(date +%s)" > "$tmp" \
+      && chmod 0644 "$tmp" && mv -f "$tmp" "$MAINT_STATE" \
+      || echo "WARNING: could not write ${MAINT_STATE}" >&2
+  fi
+fi
+
+echo "[$(date -Iseconds)] Checking the PITR repo of ${TARGET}..."
+if ! "$RESTIC" check --retry-lock 30m 2>&1; then
+  bay_notify backup.integrity_check_failed "<b>Integrity check FAILED</b>
+Accessory: <code>$(bay_html_escape "${TARGET}")</code> (PITR)
+Host: <code>${BAY_HOST}</code>"
+  exit 1
+fi
+
+"$RESTIC" cache --cleanup 2>&1 || true
+echo "[$(date -Iseconds)] PITR maintenance complete for ${TARGET}"

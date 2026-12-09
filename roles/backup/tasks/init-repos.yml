@@ -8,8 +8,9 @@
   environment:
     RESTIC_REPOSITORY: "{{ item.repo }}"
     RESTIC_PASSWORD: "{{ backup_restic_password }}"
-    AWS_ACCESS_KEY_ID: "{{ backup_s3_access_key_id }}"
-    AWS_SECRET_ACCESS_KEY: "{{ backup_s3_secret_access_key }}"
+    # A PITR repo can use its own key (backup_pitr_s3_*, pitr.yml).
+    AWS_ACCESS_KEY_ID: "{{ item.s3_access_key_id | default(backup_s3_access_key_id) }}"
+    AWS_SECRET_ACCESS_KEY: "{{ item.s3_secret_access_key | default(backup_s3_secret_access_key) }}"
   register: _restic_repo_check
   failed_when: false
   changed_when: false
@@ -23,8 +24,9 @@
   environment:
     RESTIC_REPOSITORY: "{{ item.repo }}"
     RESTIC_PASSWORD: "{{ backup_restic_password }}"
-    AWS_ACCESS_KEY_ID: "{{ backup_s3_access_key_id }}"
-    AWS_SECRET_ACCESS_KEY: "{{ backup_s3_secret_access_key }}"
+    # A PITR repo can use its own key (backup_pitr_s3_*, pitr.yml).
+    AWS_ACCESS_KEY_ID: "{{ item.s3_access_key_id | default(backup_s3_access_key_id) }}"
+    AWS_SECRET_ACCESS_KEY: "{{ item.s3_secret_access_key | default(backup_s3_secret_access_key) }}"
   when: _restic_repo_check.rc != 0
   become: true
   become_user: root

@@ -308,6 +308,7 @@ def _file_rules(
     yield from _dns_rules(doc, envs, services)
     yield from _egress_rules(doc, envs, services)
     yield from _service_backup_rules(services)
+    yield from _pitr_rules(doc, services)
     yield from _path_rules(services)
     yield from _domain_rules(doc, envs, services)
     yield from _repo_rules(doc, "")
@@ -858,6 +859,144 @@ def _service_backup_rules(services: dict[str, Any]) -> Iterator[Violation]:
             yield Violation(
                 where, "an egress service holds no database to back up; remove the key"
             )
+
+
+#: ``[services.<name>.backup] pitr``: the volume key of the WAL spool (the
+#: compiler names it like a mount volume, ``<project>-walspool``), where it is
+#: mounted in the Postgres container, and its default owner (the postgres user
+#: of the official Debian images; Alpine images use 70:70).
+PITR_SPOOL_VOLUME = "walspool"
+PITR_SPOOL_PATH = "/bay-wal"
+PITR_DEFAULT_OWNER = "999:999"
+PITR_DEFAULT_BASE_HOUR = 1
+#: The server options that ``pitr`` appends to the Postgres command. Each
+#: list item reaches Postgres as one argv element (the compiled command is a
+#: list, so neither Docker nor a shell splits it). Postgres runs
+#: archive_command through /bin/sh, so the ``&&`` works there. The file is
+#: copied under a dot name and renamed, so the shipper never sees half a file.
+#: Postgres may recycle a WAL file as soon as archive_command reports success,
+#: so the copy is synced to disk first, and the folder after the rename
+#: (``sync FILE``: GNU coreutils 8.24+ in the Debian images, busybox in the
+#: Alpine ones).
+PITR_SERVER_ARGS = (
+    "-c", "archive_mode=on",
+    "-c", "archive_timeout=300",
+    "-c", (
+        f"archive_command=cp %p {PITR_SPOOL_PATH}/.%f.tmp"
+        f" && sync {PITR_SPOOL_PATH}/.%f.tmp"
+        f" && mv -f {PITR_SPOOL_PATH}/.%f.tmp {PITR_SPOOL_PATH}/%f"
+        f" && sync {PITR_SPOOL_PATH}"
+    ),
+)
+#: ``pitr_user``: a plain Postgres user name (no quoting needed).
+PITR_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+#: Server settings that pitr owns: a command that sets one of them fights it.
+_PITR_OWNED = ("archive_mode", "archive_command", "archive_timeout", "archive_library")
+
+
+def _pg_settings(argv: list[str]) -> Iterator[tuple[str, str]]:
+    """``(name, value)`` of every ``-c name=value`` and ``--name=value`` in a postgres argv."""
+    it = iter(range(len(argv)))
+    for i in it:
+        arg = argv[i]
+        if arg == "-c" and i + 1 < len(argv):
+            arg = argv[i + 1]
+            next(it, None)
+        elif arg.startswith("-c") and len(arg) > 2:
+            arg = arg[2:]
+        elif arg.startswith("--") and "=" in arg:
+            arg = arg[2:]
+        else:
+            continue
+        name, _, value = arg.partition("=")
+        yield name.strip().replace("-", "_").lower(), value.strip().strip("'\"").lower()
+
+
+def _pitr_rules(doc: dict[str, Any], services: dict[str, Any]) -> Iterator[Violation]:
+    """``pitr`` in ``[services.<name>.backup]``: continuous WAL archiving.
+
+    The compiler appends the archive settings to the service ``command`` and
+    mounts a spool volume, so the command must start like a postgres command
+    and must not set those settings itself. One service per project: the
+    spool volume is named after the project.
+    """
+    import shlex
+
+    seen: str | None = None
+    for name, svc in services.items():
+        if not isinstance(svc, dict) or not isinstance(svc.get("backup"), dict):
+            continue
+        table = svc["backup"]
+        where = _join(f"services.{name}", "backup")
+        if "pitr" not in table:
+            for key in ("pitr_base_hour", "pitr_owner", "pitr_user"):
+                if key in table:
+                    yield Violation(
+                        _join(where, key), "applies only with pitr; set pitr or remove the key"
+                    )
+            continue
+        if table.get("method") != "pg_dump":
+            yield Violation(
+                _join(where, "pitr"), 'needs method = "pg_dump": only a Postgres service archives WAL'
+            )
+        user = table.get("pitr_user")
+        if user is not None and not (isinstance(user, str) and PITR_USER_RE.match(user)):
+            yield Violation(
+                _join(where, "pitr_user"),
+                "must be a plain Postgres user name: a letter or _, then letters, digits or _ "
+                "(at most 63)",
+            )
+        if seen is not None:
+            yield Violation(
+                _join(where, "pitr"),
+                f"services.{seen} already sets pitr; one service per project may archive WAL "
+                f"(the spool volume is named after the project)",
+            )
+        else:
+            seen = name
+        command = svc.get("command")
+        if isinstance(command, str):
+            try:
+                argv = shlex.split(command)
+            except ValueError:
+                argv = []
+            if argv and argv[0] != "postgres" and not argv[0].startswith("-"):
+                yield Violation(
+                    _join(f"services.{name}", "command"),
+                    "pitr appends -c options to the command, so it must start with postgres or "
+                    f"with a - option, not {argv[0]!r}",
+                )
+            for setting, value in _pg_settings(argv):
+                if setting in _PITR_OWNED:
+                    yield Violation(
+                        _join(f"services.{name}", "command"),
+                        f"sets {setting}, which pitr sets itself; remove it from the command",
+                    )
+                elif setting == "wal_level" and value == "minimal":
+                    yield Violation(
+                        _join(f"services.{name}", "command"),
+                        "sets wal_level=minimal, which cannot archive WAL; remove it (the "
+                        "default, replica, is what pitr needs)",
+                    )
+        levels = [("", doc)] + [
+            (f"services.{n}", s) for n, s in services.items() if isinstance(s, dict)
+        ]
+        for base, level in levels:
+            mounts = level.get("mounts")
+            for i, m in enumerate(mounts if isinstance(mounts, list) else []):
+                if not isinstance(m, dict):
+                    continue
+                if m.get("volume") == PITR_SPOOL_VOLUME:
+                    yield Violation(
+                        _join(base, f"mounts[{i}].volume"),
+                        f"{PITR_SPOOL_VOLUME} is the WAL spool that pitr of services.{name} "
+                        "makes; give this volume another name",
+                    )
+                if base == f"services.{name}" and str(m.get("path", "")).rstrip("/") == PITR_SPOOL_PATH:
+                    yield Violation(
+                        _join(base, f"mounts[{i}].path"),
+                        f"{PITR_SPOOL_PATH} is where pitr mounts the WAL spool; use another path",
+                    )
 
 
 def _egress_rules(

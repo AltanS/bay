@@ -1,0 +1,621 @@
+---
+# Point-in-time restore of a bay.toml pitr database into a scratch Postgres
+# (`bay backup pitr-restore`, pitr-restore.yml). Runs as root on the box that
+# ships the WAL of the target.
+#
+# 1. From the PITR repo (bay_pitr_pick): the newest base that ended before
+#    the target time, and the proof. Each shipping run tags its snapshot with
+#    the WAL position of Postgres at its start (cur:<WAL file>@<epoch>). The
+#    first run that started after the target names the segment S: every
+#    record up to the target is in a segment up to S. Coverage is proven by
+#    WAL position, never by the time a file was archived.
+# 2. Two new named volumes (data, WAL), labelled bay.restore_test=1 with an
+#    expiry: the base goes into the data volume. The WAL snapshots from the
+#    base on (no upper time limit: a backlog after an outage ships late) go
+#    into the other, in order, until S is there.
+# 3. The WAL is checked (bay_pitr_wal_check): no gap from the first file of
+#    the base through S, on the one timeline of the base (a chain that
+#    changes timeline stops the restore). Every file after S, and every file
+#    of another timeline, is removed, so a replay can never go past S. Both
+#    passes set recovery_target_timeline=current: the timeline of the base,
+#    which needs no .history file (a -X none base on timeline 2 or later may
+#    have none).
+# 4. A scratch container from the same image, no network, no port, with
+#    recovery.signal, restore_command, recovery_target_time and
+#    recovery_target_action=promote. When the WAL up to S holds no commit
+#    after the target (an idle database), Postgres stops with "recovery ended
+#    before configured recovery target was reached"; then the same volumes
+#    start again without the target time. That replays exactly the same files
+#    (up to S), and no commit after the target is in them.
+# 5. The replay must end where the proof says (bay_pitr_reached on
+#    pg_last_wal_replay_lsn): with the target time reached, in a WAL file from
+#    the first one of the base through S; after the second pass, in S itself.
+# 6. Report: the replay LSN and the time of the last replayed transaction,
+#    read as the bootstrap superuser of the scratch cluster. With
+#    pitr_counts (--counts) also the tables and rows per database; a count
+#    that fails is a warning: the recovery itself worked.
+#
+# The scratch server runs the image recorded on the base (tag image:), with
+# its own memory limit (pitr_restore_memory_mb, 1024), shared_buffers=256MB,
+# autovacuum off and archive_mode off. Before anything starts, the box must
+# have the disk (base * 1.25 + WAL + 2 GiB) and the memory for it. It uses a
+# restic cache of its own, removed at the end.
+#
+# It never touches the live container, its volumes or the spool: every name
+# it makes starts with bay-restore-test-pitr-, and an assert keeps it so.
+# Without pitr_keep, the container and both volumes go at the end, also on a
+# failure. Kept ones go after restore_keep_hours (a transient timer, and the
+# freshness check by the label).
+#
+# Vars: pitr_target (the accessory), pitr_to ("YYYY-MM-DD HH:MM:SS[.ffffff]+00"),
+# pitr_to_epoch, pitr_keep, pitr_counts, pitr_restore_out (the report on the
+# control node).
+
+- name: Check the PITR restore request
+  ansible.builtin.assert:
+    that:
+      - pitr_target is defined
+      - pitr_target in (accessories | default({}))
+      - accessories[pitr_target].backup is defined
+      - accessories[pitr_target].backup is mapping
+      - "'pitr' in accessories[pitr_target].backup"
+      - pitr_to is defined
+      - pitr_to is match('^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?[+]00$')
+      - pitr_to_epoch is defined
+      - pitr_to_epoch | string is match('^[0-9]{9,11}$')
+    fail_msg: >-
+      '{{ pitr_target | default('') }}' is not a database with pitr in services.yml, or the
+      target time is not a UTC time. Nothing was started.
+
+- name: Name the scratch container and volumes of the PITR restore
+  ansible.builtin.set_fact:
+    _pt_conf: "{{ accessories[pitr_target] }}"
+    _pt_pitr: "{{ accessories[pitr_target].backup.pitr }}"
+    _pt_started: "{{ lookup('ansible.builtin.pipe', 'date +%s') | int }}"
+    _pt_env: "{{ backup_pitr_env_dir }}/{{ pitr_target }}.env"
+    _pt_keep: "{{ pitr_keep | default(false) | bool }}"
+    _pt_counts: "{{ pitr_counts | default(false) | bool }}"
+
+- name: Name the scratch objects of the PITR restore
+  ansible.builtin.set_fact:
+    _pt_name: "bay-restore-test-pitr-{{ pitr_target }}-{{ _pt_started }}"
+    # A restic cache of its own: the live shipping run keeps its cache, and
+    # this one goes at the end.
+    _pt_cache: "{{ backup_pitr_cache_dir }}/bay-restore-test-pitr-{{ pitr_target }}-{{ _pt_started }}"
+    _pt_image: "{{ _pt_conf.image | default('') | trim }}"
+    _pt_mem_mb: "{{ pitr_restore_memory_mb | default(1024) | int }}"
+    _pt_user: "{{ _pt_pitr.db_user | default('postgres') }}"
+    _pt_spool: "{{ (stack_name | default('bay')) ~ '_' ~ _pt_pitr.spool_volume }}"
+    _pt_expires: >-
+      {{ (_pt_started | int)
+         + ((restore_keep_hours | default(24) | int) if (_pt_keep | bool)
+            else (restore_test_max_hours | default(6) | int)) * 3600 }}
+
+- name: Never let a scratch object of the PITR restore be a live one
+  ansible.builtin.assert:
+    that:
+      - _pt_name.startswith('bay-restore-test-pitr-')
+      - _pt_name not in [pitr_target, _pt_spool]
+      - (_pt_name ~ '-data') != _pt_spool
+      - _pt_image | length > 0
+      - _pt_cache.startswith(backup_pitr_cache_dir ~ '/bay-restore-test-pitr-')
+    fail_msg: "The scratch names or the image are unsafe; nothing was started."
+
+- name: Check that this host ships the WAL of the target
+  ansible.builtin.stat:
+    path: "{{ _pt_env }}"
+  register: _pt_env_stat
+
+- name: Stop when this host has no PITR repo for the target
+  ansible.builtin.assert:
+    that: _pt_env_stat.stat.exists
+    fail_msg: >-
+      This host has no PITR setup for {{ pitr_target }} ({{ _pt_env }} is missing).
+      Deploy first (bay up), then wait for the first base backup.
+
+- name: Restore to the target time in a scratch container
+  vars:
+    _pt_run:
+      - docker
+      - run
+      - -d
+      - --name
+      - "{{ _pt_name }}"
+      - --label
+      - bay.restore_test=1
+      - --label
+      - "bay.restore_test.created={{ _pt_started }}"
+      - --label
+      - "bay.restore_test.target={{ pitr_target }}"
+      - --label
+      - "bay.restore_test.expires={{ _pt_expires }}"
+      - --network
+      - none
+      - --memory
+      - "{{ _pt_mem_mb }}m"
+      - --shm-size
+      - "{{ _pt_conf.shm_size | default('256m') }}"
+      # PGDATA set here, so the same mount works for every image version.
+      - -e
+      - PGDATA=/var/lib/postgresql/data
+      - -v
+      - "{{ _pt_name }}-data:/var/lib/postgresql/data"
+      - -v
+      - "{{ _pt_name }}-wal:/restore-wal:ro"
+      - "{{ _pt_run_image }}"
+    # The command of the live server (its settings and the archive settings of
+    # pitr); the last -c of a setting wins.
+    _pt_cmd: "{{ _pt_conf.command | bay_shlex_split if _pt_conf.command is defined else ['postgres'] }}"
+    _pt_recovery:
+      - -c
+      - archive_mode=off
+      - -c
+      - restore_command=cp /restore-wal/%f %p
+      - -c
+      - recovery_target_action=promote
+      - -c
+      - listen_addresses=
+      # Small and quiet: the scratch server only replays and answers a few
+      # queries, next to the live database.
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - autovacuum=off
+    # Exit 0 when promoted, 3 when Postgres stopped because the WAL holds no
+    # commit after the target, 1 on another stop or the timeout.
+    _pt_wait: |-
+      name={{ _pt_name | quote }}
+      end=$(( $(date +%s) + {{ pitr_restore_timeout | int }} ))
+      while [ "$(date +%s)" -lt "$end" ]; do
+        if [ "$(docker inspect -f '{{ '{{' }}.State.Running{{ '}}' }}' "$name" 2>/dev/null)" != true ]; then
+          logs=$(docker logs --tail 40 "$name" 2>&1 || true)
+          echo "$logs"
+          if grep -q 'recovery ended before configured recovery target was reached' <<<"$logs"; then exit 3; fi
+          exit 1
+        fi
+        r=$(docker exec "$name" psql -X -qAt -U {{ _pt_user | quote }} -d postgres -c 'SELECT pg_is_in_recovery()' 2>/dev/null || true)
+        if [ "$r" = f ]; then exit 0; fi
+        sleep 5
+      done
+      echo "the scratch Postgres did not finish the recovery in {{ pitr_restore_timeout | int }} seconds"
+      docker logs --tail 40 "$name" 2>&1 || true
+      exit 1
+    # Lines: S<TAB>superuser, R<TAB>lsn<TAB>time, D<TAB>db<TAB>tables<TAB>rows,
+    # W<TAB>warning. Any user that exists can read pg_roles; try the database
+    # user of the target, then postgres.
+    _pt_report_sh: |-
+      name={{ _pt_name | quote }}
+      su=""
+      for u in {{ _pt_user | quote }} postgres; do
+        su=$(docker exec "$name" psql -X -qAt -U "$u" -d postgres -c 'SELECT rolname FROM pg_roles WHERE oid = 10' 2>/dev/null) && [ -n "$su" ] && break
+        su=""
+      done
+      if [ -z "$su" ]; then
+        printf 'W\t%s\n' "could not find the bootstrap superuser of the scratch cluster; no counts"
+        exit 0
+      fi
+      printf 'S\t%s\n' "$su"
+      q() { docker exec "$name" psql -X -qAt -F $'\t' -U "$su" "$@"; }
+      q -d postgres -c "SELECT 'R', pg_last_wal_replay_lsn(), coalesce(to_char(pg_last_xact_replay_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), '')" \
+        || printf 'W\t%s\n' "could not read the replay position"
+      {% if not (_pt_counts | bool) %}
+      exit 0
+      {% endif %}
+      dbs=$(q -d postgres -c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND datname <> 'postgres'") \
+        || { printf 'W\t%s\n' "could not list the databases; no counts"; exit 0; }
+      for db in $dbs; do
+        q -d "$db" -c "SELECT 'D', current_database(), count(*), coalesce(sum((xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM ONLY %I.%I', n.nspname, c.relname), false, true, '')))[1]::text::bigint), 0) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'" \
+          || printf 'W\t%s\n' "could not count the rows of database $db"
+      done
+  block:
+    # Inside the block: a refusal here (no base, no proof, too little disk)
+    # still removes the restic cache of the restore (always).
+    - name: Create the restic cache of the PITR restore
+      ansible.builtin.file:
+        path: "{{ _pt_cache }}"
+        state: directory
+        mode: "0700"
+
+    - name: List the snapshots of the PITR repo
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -a && . {{ _pt_env | quote }} && set +a &&
+          {{ backup_restic_bin | quote }} snapshots --json --no-lock
+      environment:
+        RESTIC_CACHE_DIR: "{{ _pt_cache }}"
+      register: _pt_snapshots
+      changed_when: false
+
+    # restic 0.19 can print a line before the JSON document: read the last line
+    # that starts with `[`.
+    - name: Pick the base and the WAL of the target time
+      ansible.builtin.set_fact:
+        _pt_pick: >-
+          {{ ((_pt_snapshots.stdout_lines | select('match', '^ *[[]') | list | last | default('[]')) | from_json)
+             | bay_pitr_pick(pitr_to_epoch | int) }}
+
+    - name: Stop when no base backup is old enough or nothing proves the target
+      ansible.builtin.fail:
+        msg: >-
+          Cannot restore {{ pitr_target }} to {{ pitr_to }}: {{ _pt_pick.error }}.
+          {% if _pt_pick.reason == 'no_proof' %}The shipping runs every 5 minutes and records the
+          WAL position with each snapshot it stores (an idle database gets a proof snapshot once
+          an hour); wait for the next one, or pick an earlier time.{% elif _pt_pick.oldest_base %}The restore window starts at
+          the oldest base backup; pick a later time.{% else %}The deploy that switched pitr on starts the first base
+          backup at once, and later ones run daily at
+          {{ '%02d' | format(_pt_pitr.base_hour | int) }}:00 UTC; wait until one ended.{% endif %} Nothing was started.
+      when: _pt_pick.error is not none
+
+    # The base records the image it was taken with (tag image:). The scratch
+    # server runs that image, so the data files match the Postgres version; a
+    # base without the tag uses the image of the service now, with a warning.
+    - name: Pick the image of the scratch Postgres
+      ansible.builtin.set_fact:
+        _pt_run_image: "{{ _pt_pick.image if (_pt_pick.image | default('', true) | length > 0) else _pt_image }}"
+        _pt_image_warning: >-
+          {{ '' if (_pt_pick.image | default('', true) | length > 0)
+             else 'the base has no image tag; the scratch Postgres runs the current image ' ~ _pt_image }}
+
+    # The base records the major version of Postgres (tag pg:). An image of
+    # another major version cannot read its data files: say so before it starts.
+    - name: Read the Postgres version of the scratch image
+      ansible.builtin.command:
+        argv: [docker, run, --rm, --name, "{{ _pt_name }}-version", --network, none, --entrypoint, postgres, "{{ _pt_run_image }}", --version]
+      register: _pt_image_version
+      changed_when: false
+      failed_when: false
+      when: _pt_pick.pg_major is not none
+
+    - name: Note a major version of the image that differs from the base
+      ansible.builtin.set_fact:
+        _pt_image_warning: >-
+          {{ ((_pt_image_warning | trim) ~ '; ' if (_pt_image_warning | trim | length > 0) else '')
+             ~ 'the base was taken with Postgres ' ~ _pt_pick.pg_major ~ ', but the image '
+             ~ _pt_run_image ~ ' runs Postgres ' ~ _pt_image_major
+             ~ ', which cannot read its data files' }}
+      vars:
+        _pt_image_major: >-
+          {{ _pt_image_version.stdout | default('') | regex_search('[(]PostgreSQL[)] ([0-9]+)', '\1')
+             | default([''], true) | first }}
+      when:
+        - _pt_pick.pg_major is not none
+        - _pt_image_major | length > 0
+        - (_pt_image_major | int) != (_pt_pick.pg_major | int)
+
+    - name: Warn about the image of the scratch Postgres
+      ansible.builtin.debug:
+        msg: "WARNING: {{ _pt_image_warning }}"
+      when: _pt_image_warning | trim | length > 0
+
+    - name: Read the restored size of the base backup
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -a && . {{ _pt_env | quote }} && set +a &&
+          {{ backup_restic_bin | quote }} stats {{ _pt_pick.base | quote }} --mode restore-size --json --no-lock
+      environment:
+        RESTIC_CACHE_DIR: "{{ _pt_cache }}"
+      register: _pt_size
+      changed_when: false
+
+    # Two numbers: the free bytes of the Docker data root, then MemAvailable.
+    - name: Read the free space of the Docker data root and the free memory
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail;
+          df -B1 --output=avail "$(docker info -f '{{ '{{' }}.DockerRootDir{{ '}}' }}')" | tail -n 1;
+          awk '/^MemAvailable:/ { printf "%d\n", $2 * 1024 }' /proc/meminfo
+      register: _pt_free
+      changed_when: false
+
+    # Disk: the base times 1.25 (the data files grow while the WAL replays), the
+    # bytes of the WAL snapshots up to an hour after the proof (bay_pitr_pick sums
+    # their restic summaries), and 2 GiB. Memory: the limit of the scratch
+    # container.
+    - name: Stop when the box has not enough disk or memory for the PITR restore
+      ansible.builtin.assert:
+        that:
+          - _pt_free.stdout_lines | length == 2
+          - (_pt_free.stdout_lines[0] | trim | int) > (_pt_need | int)
+          - (_pt_free.stdout_lines[1] | trim | int) > (_pt_mem_mb | int) * 1048576
+        fail_msg: >-
+          The PITR restore needs about {{ ((_pt_need | int) / 1073741824) | round(1) }} GiB of disk
+          and {{ _pt_mem_mb }} MiB of memory. The Docker data root has
+          {{ ((_pt_free.stdout_lines[0] | default(0) | int) / 1073741824) | round(1) }} GiB free, and
+          {{ ((_pt_free.stdout_lines[1] | default(0) | int) / 1048576) | int }} MiB of memory are
+          available. Nothing was started.
+      vars:
+        _pt_size_lines: "{{ _pt_size.stdout_lines | select('match', '^ *[{]') | list }}"
+        _pt_base_bytes: "{{ ((_pt_size_lines | last | from_json).total_size | default(0) | int) if _pt_size_lines else 0 }}"
+        _pt_need: >-
+          {{ ((_pt_base_bytes | int) * 1.25) | int
+             + (_pt_pick.wal_bytes_until_proof
+                | default((_pt_pick.wal_until_proof | int) * (_pt_pick.seg_size | int), true) | int)
+             + 2147483648 }}
+
+    - name: Create the scratch volumes of the PITR restore
+      ansible.builtin.command:
+        argv:
+          - docker
+          - volume
+          - create
+          - --label
+          - bay.restore_test=1
+          - --label
+          - "bay.restore_test.created={{ _pt_started }}"
+          - --label
+          - "bay.restore_test.expires={{ _pt_expires }}"
+          - --label
+          - "bay.restore_test.target={{ pitr_target }}"
+          - "{{ _pt_name }}-{{ item }}"
+      loop: [data, wal]
+      changed_when: true
+
+    - name: Read the mountpoints of the scratch volumes
+      ansible.builtin.command:
+        argv: [docker, volume, inspect, --format, "{{ '{{' }}.Mountpoint{{ '}}' }}", "{{ _pt_name }}-{{ item }}"]
+      loop: [data, wal]
+      register: _pt_mp
+      changed_when: false
+
+    - name: Remember the mountpoints of the scratch volumes
+      ansible.builtin.set_fact:
+        _pt_data_mp: "{{ _pt_mp.results[0].stdout | trim }}"
+        _pt_wal_mp: "{{ _pt_mp.results[1].stdout | trim }}"
+
+    - name: Never write outside the scratch volumes
+      ansible.builtin.assert:
+        that:
+          - _pt_data_mp.endswith('/' ~ _pt_name ~ '-data/_data')
+          - _pt_wal_mp.endswith('/' ~ _pt_name ~ '-wal/_data')
+        fail_msg: "A scratch volume has an unexpected mountpoint; nothing was restored."
+
+    - name: Restore the base backup into the data volume
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail && set -a && . {{ _pt_env | quote }} && set +a &&
+          {{ backup_restic_bin | quote }} dump --no-lock {{ _pt_pick.base | quote }} /base.tar |
+          tar --numeric-owner -x -C {{ _pt_data_mp | quote }}
+      environment:
+        RESTIC_CACHE_DIR: "{{ _pt_cache }}"
+      changed_when: true
+
+    - name: Read the first WAL file of the base backup
+      ansible.builtin.slurp:
+        src: "{{ _pt_data_mp }}/backup_label"
+      register: _pt_label
+
+    - name: Remember the first WAL file of the base backup
+      ansible.builtin.set_fact:
+        _pt_start_file: >-
+          {{ (_pt_label.content | b64decode)
+             | regex_search('START WAL LOCATION: [^(]*[(]file ([0-9A-F]{24})[)]', '\1')
+             | default([''], true) | first }}
+
+    # One restic restore per WAL snapshot (a shipping run every 5 minutes, in batches),
+    # oldest first, into a stage folder of the WAL volume; then the WAL files
+    # move up. It stops once S (the proven segment) is there: the WAL is
+    # archived and shipped in order, so the files before S came first.
+    # The ids go through a file: 7 days at one snapshot per 5 minutes are about
+    # 2,000 ids, too many for one command line.
+    - name: Write the WAL snapshot ids of the PITR restore
+      ansible.builtin.copy:
+        dest: "{{ _pt_cache }}/wal-ids"
+        content: "{% for id in _pt_pick.wal %}{{ id }}\n{% endfor %}"
+        mode: "0600"
+
+    - name: Restore the WAL snapshots into the WAL volume
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |-
+          set -euo pipefail
+          set -a; . {{ _pt_env | quote }}; set +a
+          wal={{ _pt_wal_mp | quote }}
+          stage="$wal/.stage"
+          n=0
+          while IFS= read -r id <&3 || [ -n "$id" ]; do
+            [ -n "$id" ] || continue
+            {{ backup_restic_bin | quote }} restore --no-lock --quiet "$id" --target "$stage"
+            find "$stage" -type f -regextype posix-extended \
+              -regex '.*/([0-9A-F]{24}|[0-9A-F]{24}[.][0-9A-F]{8}[.]backup|[0-9A-F]{8}[.]history)' \
+              -exec mv -f -t "$wal" {} +
+            rm -rf "$stage"
+            n=$((n + 1))
+            if [ -f "$wal"/{{ _pt_pick.stop | quote }} ]; then break; fi
+          done 3< {{ (_pt_cache ~ '/wal-ids') | quote }}
+          chmod 0755 "$wal"
+          find "$wal" -maxdepth 1 -type f -exec chmod 0644 {} +
+          echo "RESTORED $n"
+      environment:
+        RESTIC_CACHE_DIR: "{{ _pt_cache }}"
+      register: _pt_wal_restore
+      changed_when: true
+
+    - name: List the restored WAL files
+      ansible.builtin.command:
+        argv: [find, "{{ _pt_wal_mp }}", -maxdepth, "1", -type, f, -printf, "%f\n"]
+      register: _pt_wal_files
+      changed_when: false
+
+    - name: Check the restored WAL
+      ansible.builtin.set_fact:
+        _pt_check: "{{ _pt_wal_files.stdout_lines | bay_pitr_wal_check(_pt_start_file, _pt_pick.stop, _pt_pick.seg_size | int) }}"
+
+    - name: Stop when the restored WAL does not reach the target time
+      ansible.builtin.fail:
+        msg: >-
+          Cannot restore {{ pitr_target }} to {{ pitr_to }}: {{ _pt_check.error }}.
+          The shipping run at
+          {{ '%Y-%m-%d %H:%M:%S' | strftime(_pt_pick.proof_at | int, utc=true) }} UTC found
+          Postgres writing {{ _pt_pick.stop }}, so the restore needs every WAL file up to it.
+          Postgres archives a WAL file when it is full or 5 minutes after a write
+          (archive_timeout), and the shipping runs every 5 minutes: wait, or pick an
+          earlier time.
+      when: not _pt_check.ok
+
+    # Nothing after S may reach the scratch server: both passes replay the
+    # same files, so the second one cannot go past the target either.
+    - name: Remove the restored WAL files after the proven segment
+      ansible.builtin.command:
+        argv: "{{ ['rm', '-f', '--'] + (_pt_check.drop | map('regex_replace', '^', _pt_wal_mp ~ '/') | list) }}"
+      changed_when: true
+      when: _pt_check.drop | length > 0
+
+    - name: Ask the scratch Postgres to recover
+      ansible.builtin.file:
+        path: "{{ _pt_data_mp }}/recovery.signal"
+        state: touch
+        mode: "0600"
+
+    - name: Start the scratch Postgres that recovers to the target time
+      ansible.builtin.command:
+        argv: "{{ _pt_run + _pt_cmd + _pt_recovery + ['-c', 'recovery_target_timeline=current', '-c', 'recovery_target_time=' ~ pitr_to] }}"
+      changed_when: true
+
+    - name: Wait until the scratch Postgres reached the target time
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: "{{ _pt_wait }}"
+      register: _pt_wait_first
+      changed_when: false
+      failed_when: _pt_wait_first.rc not in [0, 3]
+
+    # rc 3: the WAL up to S holds no commit after the target. Step 3 proved it
+    # complete from the base through S, so replaying all of it (the same files)
+    # gives the state at the target.
+    - name: Start the scratch Postgres again without a target time
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          docker rm -f -v {{ _pt_name | quote }} >/dev/null &&
+          {{ (_pt_run + _pt_cmd + _pt_recovery + ['-c', 'recovery_target_timeline=current']) | map('quote') | join(' ') }}
+      changed_when: true
+      when: _pt_wait_first.rc == 3
+
+    - name: Wait until the scratch Postgres replayed all the WAL
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: "{{ _pt_wait }}"
+      register: _pt_wait_end
+      changed_when: false
+      when: _pt_wait_first.rc == 3
+
+    # The counts read every table, so they connect as the bootstrap superuser
+    # of the scratch cluster (pg_roles oid 10; the socket trusts local
+    # connections), not as pitr_user, which may only have REPLICATION. A count
+    # that fails is a warning line (W): the recovery itself worked.
+    - name: Read the result of the PITR restore
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: "{{ _pt_report_sh }}"
+      register: _pt_result
+      changed_when: false
+      failed_when: false
+
+    - name: Build the PITR restore report
+      ansible.builtin.set_fact:
+        _pt_report: >-
+          {%- set r = {'lsn': '', 'replay_time': '', 'superuser': ''} -%}
+          {%- set dbs = [] -%}
+          {%- set warnings = [] -%}
+          {%- for line in _pt_result.stdout_lines | default([]) -%}
+          {%-   set f = line.split('\t') -%}
+          {%-   if f[0] == 'R' and f | length == 3 -%}
+          {%-     set _ = r.update({'lsn': f[1], 'replay_time': f[2]}) -%}
+          {%-   elif f[0] == 'S' and f | length == 2 -%}
+          {%-     set _ = r.update({'superuser': f[1]}) -%}
+          {%-   elif f[0] == 'D' and f | length == 4 -%}
+          {%-     set _ = dbs.append({'database': f[1], 'tables': f[2] | int, 'rows': f[3] | int}) -%}
+          {%-   elif f[0] == 'W' and f | length == 2 -%}
+          {%-     set _ = warnings.append(f[1]) -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {%- if (_pt_result.rc | default(0)) != 0 -%}
+          {%-   set _ = warnings.append('reading the result failed (exit ' ~ _pt_result.rc ~ ')') -%}
+          {%- endif -%}
+          {{ {'target': pitr_target, 'to': pitr_to, 'base': _pt_pick.base,
+              'base_start': _pt_pick.base_start | int, 'base_end': _pt_pick.base_end | int,
+              'wal_snapshots': (_pt_wal_restore.stdout | default('') | regex_search('RESTORED ([0-9]+)', '\1') | default(['0'], true) | first) | int,
+              'wal_files': _pt_check.count, 'last_wal': _pt_check.last,
+              'proof': _pt_pick.proof, 'proof_at': _pt_pick.proof_at,
+              'target_reached': _pt_wait_first.rc == 0, 'superuser': r.superuser,
+              'lsn': r.lsn, 'replay_time': r.replay_time, 'databases': dbs, 'warnings': warnings,
+              'kept': _pt_keep | bool, 'container': _pt_name, 'counts': _pt_counts | bool,
+              'image': _pt_run_image, 'image_warning': _pt_image_warning,
+              'seconds': (lookup('ansible.builtin.pipe', 'date +%s') | int) - (_pt_started | int)}
+             | combine({'rows': dbs | sum(attribute='rows'), 'tables': dbs | sum(attribute='tables')}
+                       if (_pt_counts | bool) else {}) }}
+
+    # pg_last_wal_replay_lsn is the end of the last replayed record. With the
+    # target time reached (pass 1) it lies in a WAL file from the first one of
+    # the base through S; after the second pass (all the WAL) in S itself.
+    # Anything else: WAL was missing or not read, so the result is not the
+    # state at the target.
+    - name: Check where the replay of the scratch Postgres ended
+      ansible.builtin.set_fact:
+        _pt_reached: >-
+          {{ _pt_report.lsn | bay_pitr_reached(_pt_start_file, _pt_pick.stop,
+             _pt_pick.seg_size | int, _pt_wait_first.rc == 3) }}
+
+    - name: Stop when the replay did not end in the proven WAL
+      ansible.builtin.fail:
+        msg: "Cannot restore {{ pitr_target }} to {{ pitr_to }}: {{ _pt_reached.error }}."
+      when: not (_pt_reached.ok | bool)
+
+    - name: Record where the replay ended
+      ansible.builtin.set_fact:
+        _pt_report: "{{ _pt_report | combine({'reached_wal': _pt_reached.segment}) }}"
+
+    - name: Remove the kept PITR restore after a time
+      ansible.builtin.command:
+        argv:
+          - systemd-run
+          - "--unit={{ _pt_name }}-rm"
+          - "--on-active={{ restore_keep_hours | default(24) | int }}h"
+          - --timer-property=AccuracySec=1min
+          - /bin/sh
+          - -c
+          - "docker rm -f -v {{ _pt_name }}; docker volume rm {{ _pt_name }}-data {{ _pt_name }}-wal"
+      changed_when: true
+      when: _pt_keep | bool
+
+    - name: Hand the PITR restore report to the CLI
+      ansible.builtin.copy:
+        dest: "{{ pitr_restore_out }}"
+        content: "{{ _pt_report | to_json }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      when: pitr_restore_out is defined
+
+    - name: Show the PITR restore report
+      ansible.builtin.debug:
+        msg: >-
+          {{ pitr_target }} restored to {{ pitr_to }}: replayed to LSN {{ _pt_report.lsn }}
+          (WAL file {{ _pt_report.reached_wal }}, last transaction {{ _pt_report.replay_time or 'none' }} UTC),
+          {% if _pt_counts | bool %}{{ _pt_report.tables }} tables, {{ _pt_report.rows }} rows.{% endif %}
+          {% for w in _pt_report.warnings %}WARNING: {{ w }}. {% endfor %}
+          {% if _pt_keep | bool %}Kept as {{ _pt_name }} (no network): docker exec -it {{ _pt_name }}
+          psql -U {{ _pt_report.superuser or _pt_user }}. It goes after {{ restore_keep_hours | default(24) | int }} hours.{% endif %}
+  always:
+    - name: Remove the scratch container of the PITR restore
+      ansible.builtin.command:
+        argv: [docker, rm, -f, -v, "{{ _pt_name }}"]
+      changed_when: true
+      failed_when: false
+      when: not (_pt_keep | bool)
+
+    - name: Remove the scratch volumes of the PITR restore
+      ansible.builtin.command:
+        argv: [docker, volume, rm, "{{ _pt_name }}-data", "{{ _pt_name }}-wal"]
+      changed_when: true
+      failed_when: false
+      when: not (_pt_keep | bool)
+
+    - name: Remove the restic cache of the PITR restore
+      ansible.builtin.file:
+        path: "{{ _pt_cache }}"
+        state: absent

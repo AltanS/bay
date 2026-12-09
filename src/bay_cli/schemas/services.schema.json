@@ -750,6 +750,20 @@
           "type": "array",
           "items": { "type": "string" },
           "description": "The containers that use this database. A live restore stops them first (bay backup restore --into live --yes-stop-clients)."
+        },
+        "pitr": {
+          "type": "object",
+          "description": "bay.toml pitr: continuous WAL archiving into the spool volume, shipped to its own restic repo every 5 minutes, plus a daily base backup. The compiler also appends the archive settings to the container command and mounts the spool volume at /bay-wal.",
+          "required": ["keep_days", "base_hour", "spool_volume", "container", "db_user", "project"],
+          "additionalProperties": false,
+          "properties": {
+            "keep_days": { "type": "integer", "minimum": 1, "maximum": 35, "description": "The restore window in days. Base backups are kept this many days, WAL one day longer." },
+            "base_hour": { "type": "integer", "minimum": 0, "maximum": 23, "description": "Hour (UTC) of the daily base backup." },
+            "spool_volume": { "type": "string", "minLength": 1, "description": "The spool volume, without the stack prefix (Docker name <stack_name>_<spool_volume>)." },
+            "container": { "type": "string", "minLength": 1, "description": "The Postgres container." },
+            "db_user": { "type": "string", "minLength": 1, "description": "The Postgres superuser that runs pg_basebackup and reads pg_stat_archiver (POSTGRES_USER, default postgres)." },
+            "project": { "type": "string", "minLength": 1, "description": "The project of the container (bay backup pitr-restore <project>)." }
+          }
         }
       },
       "additionalProperties": false

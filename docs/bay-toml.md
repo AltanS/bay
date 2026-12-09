@@ -751,6 +751,10 @@ service may use that name. Container names are in rule 8.
 | `keep` | duration | the same chain | How long backups are kept, in whole days. |
 | `format` | `"custom"` or `"plain"` | `"custom"` | `custom` is `pg_dump -Fc` (`.dump`, restore with `pg_restore`), `plain` is SQL text (`.sql`). |
 | `max_age_hours` | integer 1-744 | 30 for a daily backup (1.25 times the schedule gap, at least `backup_max_age_hours`) | The freshness check alerts `backup.stale` after this many hours with no good run. |
+| `pitr` | duration `"<N>d"`, 1-35 | off | Continuous WAL archiving: restore to any second of the last N days with `bay backup pitr-restore`. The S3 repo keeps N + 1 days of base backups and N + 2 days of WAL, so it costs about N + 2 days of WAL. Needs `method = "pg_dump"`. One service per project. |
+| `pitr_base_hour` | integer 0-23 | 1 | Hour of the daily base backup, UTC. Only with `pitr`. |
+| `pitr_owner` | `"uid:gid"` | `"999:999"` | Owner of the WAL spool volume: the `postgres` user of the image (`"70:70"` for an alpine image). Only with `pitr`. |
+| `pitr_user` | user name | `POSTGRES_USER` from `[env]`, else `"postgres"` | The Postgres user of the base backup and the archiver check: a superuser or a user with the `REPLICATION` right and `GRANT EXECUTE ON FUNCTION pg_switch_wal()` (the shipping run switches out the WAL file of an idle database). A plain name: a letter or `_`, then letters, digits or `_`. Only with `pitr`. |
 
   ```toml
   [services.postgres]
@@ -765,6 +769,24 @@ service may use that name. Container names are in rule 8.
 A change of only this table recreates no container. A live restore stops the other containers
 of the project first, and asks for `--yes-stop-clients`. See
 [backups.md](backups.md#project-databases-pg_dump).
+
+`pitr` is the exception. It adds a spool volume `<project>-walspool` at `/bay-wal` and three
+settings to the command of the service (`archive_mode`, `archive_timeout`,
+`archive_command`). So adding or removing `pitr` restarts Postgres once: `bay plan` shows
+that as its own step that needs `bay approve`. A change of only the days or
+`pitr_base_hour` restarts nothing. Fewer days need `bay approve` too: the next base backup
+deletes the older restore history. The validator refuses `pitr` with another method, on a
+second service of the project, with a `command` that does not start Postgres or that sets
+the archive settings or `wal_level = minimal`, and a mount that uses `/bay-wal` or the
+volume name `walspool`. A database with more than one tablespace cannot use it. See
+[backups.md](backups.md#continuous-wal-archiving-for-postgres-pitr).
+
+  ```toml
+  [services.postgres.backup]
+  method = "pg_dump"
+  hour = 2
+  pitr = "7d"
+  ```
 
 #### `egress`: a service that reaches the public internet only
 

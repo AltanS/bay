@@ -53,6 +53,8 @@
         {{ (_backup_raw.max_age_hours
             if (_backup_is_dict and _backup_raw.max_age_hours is defined)
             else (_schedule | bay_backup_max_age(backup_max_age_hours | default(30)))) | int }}
+      # bay.toml pitr (compiled backup.pitr): continuous WAL archiving.
+      pitr: "{{ _backup_raw.pitr if (_backup_is_dict and _backup_raw.pitr is defined and _backup_raw.pitr is mapping) else {} }}"
   when: backup_enabled
 
 # Volume mounts with backup true (bay.toml mounts, compiled to the top-level
@@ -119,3 +121,27 @@
           # the root snapshot helper instead of `docker cp`.
           headscale_snapshot: true
   when: _backup_headscale_enabled | bool
+
+# The PITR targets of this host: the accessories above whose backup has
+# `pitr` (bay.toml pitr). Each gets its own restic repo
+# <prefix>/<host>/<target>-pitr and the bay-pitr-* units (pitr.yml). The spool
+# is the Docker volume <stack_name>_<spool_volume>.
+- name: Resolve the PITR targets of this host
+  ansible.builtin.set_fact:
+    _pitr_targets: >-
+      {%- set out = [] -%}
+      {%- for t in _backup_accessories | default([]) -%}
+      {%-   set p = t.pitr | default({}) -%}
+      {%-   if p is mapping and p | length > 0 and t.method == 'pg_dump' -%}
+      {%-     set _ = out.append({
+                'name': t.name,
+                'container': p.container | default(t.name),
+                'db_user': p.db_user | default('postgres'),
+                'keep_days': p.keep_days | int,
+                'base_hour': p.base_hour | default(1) | int,
+                'volume': (stack_name | default('bay')) ~ '_' ~ p.spool_volume,
+                'repo': 's3:' ~ backup_s3_endpoint ~ '/' ~ backup_s3_bucket ~ '/'
+                        ~ backup_s3_prefix ~ '/' ~ inventory_hostname ~ '/' ~ t.name ~ '-pitr'}) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ out }}

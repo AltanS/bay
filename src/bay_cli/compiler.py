@@ -36,12 +36,20 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from bay_cli import boxvars, routes
-from bay_cli.bay_toml import sibling_var
+from bay_cli.bay_toml import (
+    PITR_DEFAULT_BASE_HOUR,
+    PITR_DEFAULT_OWNER,
+    PITR_SERVER_ARGS,
+    PITR_SPOOL_PATH,
+    PITR_SPOOL_VOLUME,
+    sibling_var,
+)
 from bay_cli.fleet import FILES_DIR, FLEET_PREFIX, PROJECTS_DIR, FleetInputs, LockEnv, Project
 
 HEADER_TEXT = (
@@ -661,6 +669,8 @@ class _Compiler:
         # Only an accessory is backed up; bay_toml refuses a routed service.
         if not is_web and not routed and "backup" in level:
             entry["backup"] = self._service_backup(unit, service, level["backup"])
+            if "pitr" in level["backup"]:
+                self._pitr(unit, level["backup"], entry, name)
 
         port = unit.ports.get(service)
         health = level.get("health")
@@ -1159,6 +1169,56 @@ class _Compiler:
         name = unit.containers[service]
         out["clients"] = sorted(c for c in unit.containers.values() if c != name)
         return out
+
+    def _pitr(
+        self, unit: _Unit, table: dict[str, Any], entry: dict[str, Any], name: str
+    ) -> None:
+        """``pitr`` of ``[services.<x>.backup]``: continuous WAL archiving.
+
+        Three changes to the accessory entry, all absent without ``pitr``:
+
+        * the spool volume ``<project>-walspool`` (named like a mount volume),
+          mounted at ``/bay-wal``, with no volume backup (the shipper empties
+          it) and the owner ``pitr_owner`` (default 999:999, see
+          ``volume_owners``), so the postgres user can write it;
+        * the command becomes a LIST: the service command split like a shell
+          (Docker splits a string command the same way, docker-py
+          ``split_command`` is ``shlex.split``), or ``postgres`` when the service
+          has none, plus :data:`PITR_SERVER_ARGS`. A list goes to the Docker
+          API as it is, so archive_command stays ONE argv element and
+          Postgres runs it through /bin/sh. The image entrypoint
+          (docker-entrypoint.sh) runs ``postgres ...`` as the postgres user,
+          and prepends ``postgres`` to arguments that start with ``-``, so both
+          command forms keep working;
+        * ``backup.pitr``: what the backup role needs on the box.
+        """
+        vname = self._volume_name(unit, PITR_SPOOL_VOLUME)
+        first = self.volumes.setdefault(vname, unit.label)
+        if first != unit.label:
+            self._err(f"volume {vname} is used by both {first} and {unit.label}")
+        entry.setdefault("volumes", []).append(f"{vname}:{PITR_SPOOL_PATH}")
+        self._volume_owner(unit, vname, name, str(table.get("pitr_owner", PITR_DEFAULT_OWNER)))
+        command = entry.get("command")
+        if isinstance(command, str):
+            base = shlex.split(command)
+        elif isinstance(command, list):
+            base = [str(a) for a in command]
+        else:
+            base = ["postgres"]
+        entry["command"] = base + list(PITR_SERVER_ARGS)
+        env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+        clear = env.get("clear") if isinstance(env.get("clear"), dict) else {}
+        entry["backup"]["pitr"] = {
+            "keep_days": int(str(table["pitr"])[:-1]),
+            "base_hour": int(table.get("pitr_base_hour", PITR_DEFAULT_BASE_HOUR)),
+            "spool_volume": vname,
+            "container": name,
+            # pitr_user, else POSTGRES_USER (the official images make it the
+            # superuser), else postgres. It runs pg_basebackup and reads
+            # pg_stat_archiver.
+            "db_user": str(table.get("pitr_user") or clear.get("POSTGRES_USER") or "postgres"),
+            "project": unit.project.name,
+        }
 
     def _volume_backup(self, unit: _Unit, volume: str, container: str, path: str) -> None:
         """One ``volume_backups`` entry: ``{container, path, schedule?, retain?}``.

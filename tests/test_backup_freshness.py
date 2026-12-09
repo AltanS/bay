@@ -236,3 +236,89 @@ def test_expired_scratch_containers_are_removed_with_their_volume(box: Box) -> N
     removed = box.docker_log.read_text().splitlines() if box.docker_log.exists() else []
     assert removed == ["rm -f -v bay-restore-test-shop-postgres-1"]
 
+
+
+# ── PITR targets (bay.toml pitr) ────────────────────────────────────────────
+
+
+def _pitr(box: Box, *, timers=("enabled active", "enabled active", "enabled active"),
+          ship_ago_min: float | None = 1, base_ago_h: float | None = 2,
+          prune_ago_d: float | None = 3) -> None:
+    box.target("shop-db")
+    box.ran("shop-db", 1)
+    manifest = box.scripts / "targets.json"
+    items = json.loads(manifest.read_text())
+    items[0]["pitr"] = {"keep_days": 7, "base_hour": 1, "container": "shop-db"}
+    manifest.write_text(json.dumps(items))
+    box.age(manifest, 200)
+    with box.timers.open("a") as f:
+        f.write(f"bay-pitr-ship@shop-db.timer {timers[0]}\n")
+        f.write(f"bay-pitr-base@shop-db.timer {timers[1]}\n")
+        f.write(f"bay-pitr-maintenance@shop-db.timer {timers[2]}\n")
+    unit = box.units / "bay-pitr-base@shop-db.timer"
+    unit.write_text("[Timer]\n")
+    box.age(unit, 100)
+    now = time.time()
+    if ship_ago_min is not None:
+        (box.status / "shop-db.pitr.json").write_text(
+            json.dumps({"at": int(now), "last_success": int(now - ship_ago_min * 60)}))
+    if base_ago_h is not None:
+        (box.status / "shop-db.pitr-base.json").write_text(
+            json.dumps({"at": int(now - base_ago_h * _H), "bytes": 1}))
+    if prune_ago_d is not None:
+        (box.status / "shop-db.pitr-maint.json").write_text(
+            json.dumps({"last_prune": int(now - prune_ago_d * 24 * _H)}))
+
+
+def test_a_healthy_pitr_target_is_quiet(box):
+    _pitr(box)
+    assert box.run() == []
+
+
+def test_a_stopped_shipping_timer_alerts_missing(box):
+    _pitr(box, timers=("enabled inactive", "enabled active", "enabled active"))
+    alerts = box.run()
+    assert [a[0] for a in alerts] == ["backup.missing"]
+    assert "bay-pitr-ship@shop-db.timer not active" in alerts[0][1]
+
+
+def test_shipping_that_stopped_alerts_stale(box):
+    _pitr(box, ship_ago_min=45)
+    alerts = box.run()
+    assert [a[0] for a in alerts] == ["backup.pitr_stale"]
+    assert "no WAL shipped for 45 minutes" in alerts[0][1]
+    assert box.run() == alerts  # rate limited: no second alert
+
+
+def test_an_old_base_backup_alerts_stale(box):
+    _pitr(box, base_ago_h=31)
+    alerts = box.run()
+    assert [a[0] for a in alerts] == ["backup.pitr_stale"]
+    assert "no base backup for 31 hours" in alerts[0][1]
+
+
+def test_a_new_pitr_target_has_time_for_its_first_base(box):
+    """No base status yet: the clock starts at the install of the timer."""
+    _pitr(box, base_ago_h=None)
+    box.age(box.units / "bay-pitr-base@shop-db.timer", 2)
+    assert box.run() == []
+
+
+
+def test_a_prune_older_than_9_days_alerts_stale(box):
+    _pitr(box, prune_ago_d=10)
+    alerts = box.run()
+    assert [a[0] for a in alerts] == ["backup.pitr_stale"]
+    assert "no successful prune for 10 days" in alerts[0][1]
+
+
+def test_a_stopped_maintenance_timer_alerts_missing(box):
+    _pitr(box, timers=("enabled active", "enabled active", "disabled inactive"))
+    alerts = box.run()
+    assert [a[0] for a in alerts] == ["backup.missing"]
+    assert "bay-pitr-maintenance@shop-db.timer not enabled" in alerts[0][1]
+
+
+def test_a_new_pitr_target_has_time_for_its_first_prune(box):
+    _pitr(box, prune_ago_d=None)
+    assert box.run() == []

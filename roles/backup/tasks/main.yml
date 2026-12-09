@@ -147,6 +147,40 @@
          | selectattr('name', 'defined') | map(attribute='name') | list }}
   when: backup_enabled
 
+# The PITR units of a target go when its pitr goes (or the whole target).
+# Only names that the manifest of the last run recorded with pitr.
+- name: Find the recorded PITR targets that left the config
+  ansible.builtin.set_fact:
+    _pitr_dropped: >-
+      {{ (_old_pitr | difference(_pitr_targets | default([]) | map(attribute='name') | list))
+         | select('match', '^[A-Za-z0-9][A-Za-z0-9_.-]*$') | list }}
+  vars:
+    _old_raw: >-
+      {{ (_backup_old_manifest.content | b64decode)
+         if (_backup_old_manifest.content | default('')) else '[]' }}
+    _old_pitr: >-
+      {{ (_old_raw | from_json | default([], true))
+         | selectattr('name', 'defined') | selectattr('pitr', 'defined')
+         | map(attribute='name') | list }}
+  when: backup_enabled
+
+- name: Remove the PITR units of targets that left the config
+  ansible.builtin.include_tasks: pitr_teardown.yml
+  vars:
+    _pitr_teardown: "{{ _pitr_dropped }}"
+  when:
+    - backup_enabled
+    - _pitr_dropped | default([]) | length > 0
+    - not ansible_check_mode
+
+- name: Report the PITR targets that a deploy would remove
+  ansible.builtin.debug:
+    msg: "Check mode: would remove the PITR units of {{ _pitr_dropped | join(', ') }} (the restic repos and spool volumes stay)."
+  when:
+    - backup_enabled
+    - _pitr_dropped | default([]) | length > 0
+    - ansible_check_mode
+
 - name: Remove the backup units and scripts of targets that left the config
   ansible.builtin.include_tasks: teardown.yml
   vars:
@@ -172,11 +206,16 @@
     content: |-
       {%- set out = [] -%}
       {%- for t in _backup_accessories | default([]) -%}
-      {%-   set _ = out.append({'name': t.name, 'method': t.method,
-                               'format': t.format | default(''),
-                               'schedule': t.schedule,
-                               'utc': t.utc | default(false) | bool,
-                               'max_age_hours': t.max_age_hours | default(backup_max_age_hours) | int}) -%}
+      {%-   set entry = {'name': t.name, 'method': t.method,
+                       'format': t.format | default(''),
+                       'schedule': t.schedule,
+                       'utc': t.utc | default(false) | bool,
+                       'max_age_hours': t.max_age_hours | default(backup_max_age_hours) | int} -%}
+      {%-   for p in _pitr_targets | default([]) if p.name == t.name -%}
+      {%-     set _ = entry.update({'pitr': {'keep_days': p.keep_days, 'base_hour': p.base_hour,
+                                           'container': p.container}}) -%}
+      {%-   endfor -%}
+      {%-   set _ = out.append(entry) -%}
       {%- endfor -%}
       {{ out | to_nice_json }}
     owner: "{{ app_user }}"
@@ -397,3 +436,11 @@
   when:
     - backup_enabled
     - not (backup_freshness_enabled | bool)
+
+# ── Continuous WAL archiving (bay.toml pitr) ─────────────────────────────
+
+- name: Install WAL shipping and base backups of the PITR targets
+  ansible.builtin.include_tasks: pitr.yml
+  when:
+    - backup_enabled
+    - _pitr_targets | default([]) | length > 0

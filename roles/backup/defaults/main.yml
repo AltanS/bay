@@ -14,12 +14,13 @@ backup_restic_version: "0.17.3"
 backup_restic_checksum: "5097faeda6aa13167aae6e36efdba636637f8741fed89bbf015678334632d4d3"
 backup_restic_bin: /usr/local/bin/restic
 
-# S3 backend — reads from secrets dict, falls back to shared S3_* vars
+# S3 backend: secrets.backup_s3_*, else a top-level S3_* var, else the shared
+# secrets.S3_* (the order of Bay before 2.x PITR; a test covers each level)
 # endpoint example: "s3.eu-central-1.amazonaws.com" (AWS) or "fsn1.your-objectstorage.com" (Hetzner)
-backup_s3_endpoint: "{{ secrets.backup_s3_endpoint | default(S3_ENDPOINT | default('')) }}"
-backup_s3_bucket: "{{ secrets.backup_s3_bucket | default(S3_BUCKET | default('')) }}"
-backup_s3_access_key_id: "{{ secrets.backup_s3_access_key_id | default(S3_ACCESS_KEY_ID | default('')) }}"
-backup_s3_secret_access_key: "{{ secrets.backup_s3_secret_access_key | default(S3_SECRET_ACCESS_KEY | default('')) }}"
+backup_s3_endpoint: "{{ secrets.backup_s3_endpoint | default(S3_ENDPOINT | default(secrets.S3_ENDPOINT | default(''))) }}"
+backup_s3_bucket: "{{ secrets.backup_s3_bucket | default(S3_BUCKET | default(secrets.S3_BUCKET | default(''))) }}"
+backup_s3_access_key_id: "{{ secrets.backup_s3_access_key_id | default(S3_ACCESS_KEY_ID | default(secrets.S3_ACCESS_KEY_ID | default(''))) }}"
+backup_s3_secret_access_key: "{{ secrets.backup_s3_secret_access_key | default(S3_SECRET_ACCESS_KEY | default(secrets.S3_SECRET_ACCESS_KEY | default(''))) }}"
 
 # Prefix within the bucket (repo path: s3:endpoint/bucket/prefix/hostname/accessory)
 backup_s3_prefix: "backups"
@@ -63,6 +64,64 @@ restore_test_max_loss_rows: 1000
 # Seconds one live count may run (SET LOCAL statement_timeout). A table whose
 # count times out is compared by its planner estimate and marked `estimate`.
 restore_test_count_timeout: 120
+
+# ── Continuous WAL archiving (bay.toml pitr) ──────────────────────────────
+# A database backup with `pitr = "<N>d"` in bay.toml archives every WAL file
+# of its Postgres into a spool volume. On the box, as root (the spool lies in
+# the Docker data root):
+#   bay-pitr-ship@<target>.timer         every 2 minutes: ship the spool to the
+#                                        repo <prefix>/<host>/<target>-pitr
+#                                        (tag wal), then delete what was shipped
+#   bay-pitr-base@<target>.timer         daily at pitr_base_hour UTC: a
+#                                        pg_basebackup (tag base), then forget
+#   bay-pitr-maintenance@<target>.timer  weekly: prune, check
+# docs/backups.md "Continuous WAL archiving for Postgres (PITR)".
+#
+# The S3 key of the PITR repos. Default: the backup key. A box can have its
+# own key: set both in the vault-encrypted host_vars/<box>.yml or the
+# group_vars of the box's group.
+backup_pitr_s3_access_key_id: "{{ backup_s3_access_key_id }}"
+backup_pitr_s3_secret_access_key: "{{ backup_s3_secret_access_key }}"
+# Root-owned places: the scripts, the restic environment (0600) and the
+# restic cache of each target, and the run locks.
+backup_pitr_dir: /usr/local/lib/bay-pitr
+backup_pitr_env_dir: /etc/bay/pitr
+backup_pitr_cache_dir: /var/cache/bay-pitr
+backup_pitr_run_dir: /run/bay-pitr
+# The restic host of every PITR snapshot, so it does not depend on the box name.
+backup_pitr_restic_host: bay-pitr
+# A shipping run waits this long for a restic lock (a prune holds one).
+backup_pitr_ship_retry_lock: "5m"
+backup_pitr_ship_timeout: "30min"
+# A shipping run stores at most this many WAL files per restic snapshot, and
+# starts no new batch after this many seconds (below backup_pitr_ship_timeout).
+backup_pitr_ship_batch: 64
+backup_pitr_ship_budget_seconds: 1200
+# A run with nothing to ship stores a proof snapshot this often.
+backup_pitr_proof_seconds: 3600
+# backup.pitr_stale when the disk of the spool has less free space than this.
+backup_pitr_free_min_pct: 10
+# The base backup unit stops after this many seconds (TimeoutStartSec).
+# pg_basebackup itself runs under `timeout` inside the container, with a limit
+# of this minus backup_pitr_base_margin_seconds, so a hang (archiving broken,
+# a lock) ends in the script: it fails, alerts backup.pitr_base_failed, and
+# stores no snapshot. The margin leaves time for restic stats and forget.
+backup_pitr_base_timeout_seconds: 21600
+backup_pitr_base_margin_seconds: 1800
+# pg_basebackup --max-rate: at most this much per second from the data
+# volume (k or M; 32k to 1024M), so the daily base does not starve the
+# database of disk reads.
+backup_pitr_base_max_rate: "50M"
+# backup.pitr_stale: no successful shipping, or a spool file waiting, this long.
+backup_pitr_stale_seconds: 900
+# backup.pitr_stale from the freshness check: no base backup this long.
+backup_pitr_base_max_age_hours: 30
+# backup.pitr_stale from the freshness check: no successful prune this long.
+backup_pitr_maint_max_age_days: 9
+# One alert when a PITR problem starts, then at most one per this many minutes.
+backup_pitr_alert_repeat_minutes: 60
+# bay backup pitr-restore: seconds the scratch Postgres may take to replay.
+pitr_restore_timeout: 3600
 
 # ── Rig-infrastructure state backups ──────────────────────────────────────
 # The accessory loop only covers things declared in services.yml. Headscale is

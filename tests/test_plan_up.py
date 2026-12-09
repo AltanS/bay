@@ -1044,6 +1044,32 @@ def test_dirty_fleet_blocks_and_allow_dirty_skips_only_that(
         do_up(world, allow_dirty=True, force=True, reason="test")
 
 
+def test_a_dirty_fleet_does_not_stop_bay_approve(world: dict[str, Path], box: FakeBox) -> None:
+    # A shared step on a dirty fleet: bay up --plan-id --allow-dirty runs it, so
+    # the dirty run blocker must not stop the approval (found live: PITR switch-on).
+    do_up(world)
+    (world["fleet"] / "scratch.txt").write_text("uncommitted\n")
+    edit_app(world, 'LOG_LEVEL = "info"', 'LOG_LEVEL = "debug"')
+    plan = make(world)
+    plan["steps"] = [*plan["steps"], {**plan["steps"][0], "id": "sx", "risk": "shared"}]
+    plan["plan_sha256"] = planmod.body_sha256(plan)
+    planmod.decide(plan)
+    assert plan["verdict"] == "blocked"
+    assert [g["reason"] for g in plan["run_blockers"]] == ["dirty"]
+    planmod.save(cx_of(world), plan)
+    path = planmod.approve(cx_of(world), plan["plan_id"], "the fleet edit is a test")
+    assert json.loads(path.read_text())["plan_sha256"] == plan["plan_sha256"]
+
+    # Any other blocker still refuses.
+    plan["blockers"] = [*plan["blockers"], "a step is destructive and the fleet is dirty"]
+    plan["plan_sha256"] = planmod.body_sha256(plan)
+    planmod.save(cx_of(world), plan)
+    from bay_cli.errors import BayError
+
+    with pytest.raises(BayError, match="an approval cannot fix that"):
+        planmod.approve(cx_of(world), plan["plan_id"], "no")
+
+
 def test_dirty_project_is_recorded_not_gated(world: dict[str, Path], box: FakeBox) -> None:
     (world["app"] / "wip.txt").write_text("x\n")
     edit_app(world, 'LOG_LEVEL = "info"', 'LOG_LEVEL = "debug"', commit=False)

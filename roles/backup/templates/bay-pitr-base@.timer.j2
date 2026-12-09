@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Bay PITR base backup timer for {{ t.name }}
+
+[Timer]
+OnCalendar=*-*-* {{ '%02d' | format(t.base_hour | int) }}:00:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

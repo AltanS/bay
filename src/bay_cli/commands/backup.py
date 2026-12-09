@@ -825,6 +825,192 @@ def restore_test(
     con.success(f"Restore test passed for {accessory}")
 
 
+# ── bay backup pitr-restore ───────────────────────────────────────────────
+
+# Where the backup role puts the PITR scripts (backup_pitr_dir); the probe for
+# the host that ships the WAL of a target looks for ship-<target>.sh there.
+_PITR_DIR = "/usr/local/lib/bay-pitr"
+
+_PITR_TIME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(:\d{2}(\.\d+)?)?\s*(Z|UTC|[+-]\d{2}(:?\d{2})?)?$",
+    re.IGNORECASE,
+)
+
+
+def _parse_pitr_time(value: str, now: float | None = None) -> tuple[str, int]:
+    """--to as ("YYYY-MM-DD HH:MM:SS[.ffffff]+00", epoch). A time without a zone is UTC.
+
+    Postgres reads the string as recovery_target_time; the epoch is for the
+    choice of the base and the WAL. A time in the future cannot be restored.
+    """
+    import datetime as _dt
+    import time as _time
+
+    m = _PITR_TIME_RE.match(value.strip())
+    if not m:
+        raise BayError(
+            f"--to {value!r} is not a time. Use a UTC time such as 2026-01-31T14:05:00Z "
+            "or '2026-01-31 14:05'."
+        )
+    zone = (m.group(5) or "Z").upper()
+    if zone in ("Z", "UTC"):
+        zone = "+00:00"
+    elif ":" not in zone:
+        zone = zone[:3] + ":" + (zone[3:] or "00")
+    secs = (m.group(3) or ":00")[:3]
+    # Keep the fraction (up to microseconds): a cut to the whole second would
+    # restore up to one second EARLIER than asked and drop the commits of it.
+    frac = (m.group(4) or "")[:7]
+    frac = (frac + "000000")[:7] if frac else ""
+    try:
+        when = _dt.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}{secs}{frac}{zone}")
+    except ValueError as exc:
+        raise BayError(f"--to {value!r} is not a valid time: {exc}") from None
+    epoch = int(when.timestamp())
+    if epoch > (now if now is not None else _time.time()):
+        raise BayError(f"--to {value!r} is in the future. A restore needs a time that has passed.")
+    utc = when.astimezone(_dt.timezone.utc)
+    text = utc.strftime("%Y-%m-%d %H:%M:%S")
+    if utc.microsecond:
+        text += ("%.6f" % (utc.microsecond / 1e6))[1:].rstrip("0")
+    return text + "+00", epoch
+
+
+def _pitr_target(cx: Context, project: str) -> str:
+    """The accessory with backup.pitr of ``project`` (or named ``project``)."""
+    try:
+        data = _yaml.safe_load(cx.services_file.read_text()) or {}
+    except (OSError, _yaml.YAMLError):
+        data = {}
+    pitr = {
+        name: acc["backup"]["pitr"]
+        for name, acc in (data.get("accessories") or {}).items()
+        if isinstance(acc, dict) and isinstance(acc.get("backup"), dict)
+        and isinstance(acc["backup"].get("pitr"), dict)
+    }
+    if project in pitr:
+        return project
+    found = sorted(name for name, p in pitr.items() if p.get("project") == project)
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        raise BayError(f"Project '{project}' has more than one pitr database: {', '.join(found)}. "
+                       "Name the database instead of the project.")
+    have = ", ".join(sorted(pitr)) or "none"
+    raise BayError(
+        f"'{project}' has no database with pitr in the compiled services.yml "
+        f"(databases with pitr: {have}). Set pitr in the [services.<name>.backup] table of "
+        "its bay.toml and run bay up."
+    )
+
+
+def _hosts_with_pitr(env: str, target: str, *, bay_dir: Path) -> list[str]:
+    """The host(s) of ``env`` that ship the WAL of ``target``."""
+    test_cmd = (
+        f"if test -f {shlex.quote(f'{_PITR_DIR}/ship-{target}.sh')}; "
+        f"then echo {_PRESENT_MARKER}; fi"
+    )
+    result = _run_on_host(env, test_cmd, bay_dir=bay_dir, check=False)
+    return _parse_present_hosts(result.stdout or "")
+
+
+@app.command("pitr-restore")
+def pitr_restore(
+    ctx: typer.Context,
+    project: str = typer.Argument(..., help="The project (or the name of its pitr database)."),
+    env: str = typer.Argument("production", help="Target environment (default: production)."),
+    to: str = typer.Option(..., "--to", help="The UTC time to restore to, e.g. 2026-01-31T14:05:00Z."),
+    keep: bool = typer.Option(
+        False, "--keep",
+        help="Keep the scratch container and its volumes (removed after restore_keep_hours, 24).",
+    ),
+    host: Optional[str] = typer.Option(None, "--host", help="The host, when several ship the WAL."),
+    counts: bool = typer.Option(
+        False, "--counts", help="Also count the tables and rows of each database (reads every table).",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Print the report as one JSON document."),
+) -> None:
+    """Restore a pitr database to a point in time, into a scratch container.
+
+    On the box that ships the WAL: the newest base backup that ended before
+    --to goes into a new volume, and the WAL from that base up to the WAL file
+    that a shipping run proved to hold --to into another. A scratch Postgres
+    from the image of the base, with no network and no port, replays the WAL
+    up to --to and is promoted. The command prints the replay LSN and the
+    time of the last replayed transaction (with --counts also the tables and
+    rows per database). Then the container and both volumes go, unless --keep.
+
+    The live container, its volumes and the WAL spool are never touched. It
+    reads one base and the WAL after it from S3 once.
+
+    Examples:
+
+        bay backup pitr-restore shop --to 2026-01-31T14:05:00Z
+        bay backup pitr-restore shop staging --to '2026-01-31 14:05' --keep
+    """
+    import tempfile
+
+    cx = context_from(ctx)
+    bay_dir = cx.framework_root
+    as_json = as_json or con.is_json_mode()
+    when, epoch = _parse_pitr_time(to)
+    target = _pitr_target(cx, project)
+    if not as_json:
+        con.header(f"Point-in-time restore of {target} on {env} to {when}")
+    target_host = _restore_host(target, host, _hosts_with_pitr(env, target, bay_dir=bay_dir))
+    with tempfile.TemporaryDirectory(prefix="bay-pitr-restore-") as tmp:
+        out = Path(tmp) / "report.json"
+        variables: dict[str, Any] = {
+            "pitr_target": target,
+            "pitr_to": when,
+            "pitr_to_epoch": epoch,
+            "pitr_keep": keep,
+            "pitr_counts": counts,
+            "pitr_restore_out": str(out),
+        }
+        result = ansible.run_playbook(
+            "pitr-restore",
+            env,
+            bay_dir=bay_dir,
+            fleet_root=cx.fleet_root,
+            extra_args=["-e", json.dumps(variables), "-l", target_host],
+            capture=as_json,
+            check=False,
+        )
+        report = json.loads(out.read_text()) if out.exists() else None
+    ok = result.returncode == 0 and report is not None
+    if as_json:
+        print(json.dumps({"ok": ok, "host": target_host, "report": report}, indent=2))
+        raise typer.Exit(0 if ok else 1)
+    if not ok or report is None:
+        con.error(f"Point-in-time restore of {target} FAILED (see the Ansible output above).")
+        raise typer.Exit(1)
+    for db in report.get("databases") or []:
+        _console.print(f"  {db['database']}: {db['tables']} tables, {_fmt_rows(db['rows'])} rows")
+    reached = (
+        "reached"
+        if report.get("target_reached")
+        else f"the end of the WAL up to {report.get('last_wal')} (no commit after the target in it)"
+    )
+    _console.print(
+        f"Restored to {report.get('to')}: replayed to LSN {report.get('lsn')} ({reached}), "
+        f"last transaction {report.get('replay_time') or 'none'} UTC. "
+        f"Base {str(report.get('base', ''))[:8]}, {report.get('wal_files')} WAL files, "
+        f"{report.get('seconds')} s."
+    )
+    if report.get("image_warning"):
+        con.warning(str(report["image_warning"]))
+    for warning in report.get("warnings") or []:
+        # The recovery worked; only the counts of the report are missing.
+        con.warning(f"{warning} (the restore itself worked)")
+    if report.get("kept"):
+        _console.print(
+            f"Kept as {report.get('container')} (no network): "
+            f"docker exec -it {report.get('container')} psql -U {report.get('superuser') or '<db user>'}"
+        )
+    con.success(f"Point-in-time restore of {target} done")
+
+
 _STATE_STYLE = {
     "ok": "green",
     "new": "cyan",

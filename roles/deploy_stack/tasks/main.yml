@@ -232,11 +232,20 @@
         path: "{{ backup_lock_dir | default(stack_dir + '/backup/locks') }}/{{ item }}.lock"
         state: absent
         timeout: 300
-      loop: "{{ _accessory_backup_locks + _volume_backup_locks }}"
+      loop: "{{ _accessory_backup_locks + _volume_backup_locks + _pitr_base_locks }}"
       vars:
         _accessory_backup_locks: >-
           {{ active_accessories | default({}) | dict2items
              | selectattr('value.backup', 'defined') | map(attribute='key') | list }}
+        # A running PITR base backup (bay.toml pitr) holds <target>-pitr-base.lock.
+        _pitr_base_locks: >-
+          {%- set out = [] -%}
+          {%- for k, v in (active_accessories | default({})).items() -%}
+          {%-   if v.backup is defined and v.backup is mapping and 'pitr' in v.backup -%}
+          {%-     set _ = out.append(k ~ '-pitr-base') -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ out }}
         _volume_backup_locks: >-
           {{ [(stack_name | default('bay')) ~ '_']
              | product(volume_backups | default({}) | dict2items

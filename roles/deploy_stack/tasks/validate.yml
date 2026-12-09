@@ -1,6 +1,86 @@
 ---
 # Validate service definitions before deployment
 
+# bay.toml pitr makes Postgres archive every WAL file into the spool volume.
+# Only the backup role (backup_enabled) ships and empties the spool, so
+# without it the spool fills the disk. Stop before the container gets
+# archive_mode. `bay plan` has the same rule as a blocker, `bay validate` as
+# an error.
+- name: Refuse pitr on a host that does not run backups
+  ansible.builtin.fail:
+    msg: >-
+      {{ _pitr_names | join(', ') }} set pitr (continuous WAL archiving), but
+      backup_enabled is not true on this host. Nothing would ship the WAL, and
+      the spool volume would fill the disk. Set backup_enabled: true (with the
+      S3 settings) in the group_vars of this box env, or remove pitr.
+      Nothing was deployed.
+  vars:
+    _pitr_names: |-
+      {%- set out = [] -%}
+      {%- for k, v in (active_accessories | default({})).items() -%}
+      {%-   if v.backup is defined and v.backup is mapping and 'pitr' in v.backup -%}
+      {%-     set _ = out.append(k) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ out }}
+  when:
+    - _pitr_names | length > 0
+    - not (backup_enabled | default(false) | bool)
+
+- name: Note whether this run installs the backup units
+  ansible.builtin.set_fact:
+    _pitr_backup_runs: >-
+      {{ (_rig_mode | default(true) | bool)
+         and (backup_enabled | default(false) | bool)
+         and ('backup' not in ansible_skip_tags)
+         and (('all' in ansible_run_tags) or ('backup' in ansible_run_tags)) }}
+
+# The backup role installs the shipping timer, but only a rig run has it (bay
+# up, bay deploy --rig or --tags backup): a plain bay deploy skips it. When
+# this run does not install the timer, it must already run on the box, or a
+# new pitr database would archive into a spool that nothing empties. Not in
+# the box check of `bay plan --remote` (bay_reconciler_plan_only, --check
+# --tags deploy_stack): a plan that switches pitr on runs before any timer
+# exists, and a refusal there would block the plan itself.
+- name: Read the WAL shipping timers of the pitr databases
+  ansible.builtin.command:
+    argv: [systemctl, is-active, "bay-pitr-ship@{{ item }}.timer"]
+  loop: "{{ _pitr_names }}"
+  register: _pitr_ship_timers
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  vars:
+    _pitr_names: |-
+      {%- set out = [] -%}
+      {%- for k, v in (active_accessories | default({})).items() -%}
+      {%-   if v.backup is defined and v.backup is mapping and 'pitr' in v.backup -%}
+      {%-     set _ = out.append(k) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ out }}
+  when:
+    - not (_pitr_backup_runs | bool)
+    - not (bay_reconciler_plan_only | default(false) | bool)
+
+- name: Refuse pitr when nothing ships the WAL of this deploy
+  ansible.builtin.fail:
+    msg: >-
+      {{ _pitr_missing | join(', ') }} set pitr, but the WAL shipping timer
+      (bay-pitr-ship@<name>.timer) is not active on this host, and this deploy
+      does not run the backup role that installs it (a plain bay deploy skips
+      it). Run bay up or bay deploy --rig first. Nothing was deployed.
+  vars:
+    _pitr_missing: >-
+      {{ _pitr_ship_timers.results | default([])
+         | rejectattr('skipped', 'defined')
+         | rejectattr('stdout', 'equalto', 'active')
+         | map(attribute='item') | list }}
+  when:
+    - not (_pitr_backup_runs | bool)
+    - not (bay_reconciler_plan_only | default(false) | bool)
+    - _pitr_missing | length > 0
+
 - name: Validate build/image mutual exclusivity
   ansible.builtin.fail:
     msg: >-

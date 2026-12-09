@@ -497,7 +497,31 @@
           "enum": ["custom", "plain"],
           "x-messages": { "enum": "must be \"custom\" (pg_dump -Fc, the default) or \"plain\" (SQL text)" }
         },
-        "max_age_hours": { "type": "integer", "minimum": 1, "maximum": 744 }
+        "max_age_hours": { "type": "integer", "minimum": 1, "maximum": 744 },
+        "pitr": {
+          "type": "string",
+          "pattern": "^([1-9]|[12][0-9]|3[0-5])d$",
+          "description": "Continuous WAL archiving plus a daily base backup: the restore window in days (1d to 35d). Postgres restarts once when it is switched on or off.",
+          "x-messages": { "pattern": "must be a restore window of 1d to 35d in whole days, such as \"7d\"" }
+        },
+        "pitr_base_hour": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 23,
+          "description": "Hour (UTC) of the daily base backup of pitr. Default 1."
+        },
+        "pitr_owner": {
+          "type": "string",
+          "pattern": "^[0-9]+(:[0-9]+)?$",
+          "description": "Owner of the WAL spool volume: the uid:gid of the postgres user in the image. Default 999:999 (the official Debian images; Alpine images use 70:70).",
+          "x-messages": { "pattern": "must be a numeric uid or uid:gid such as 999:999" }
+        },
+        "pitr_user": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$",
+          "description": "Postgres user of the base backup and the archiver check: a superuser or a user with REPLICATION. Default: POSTGRES_USER from [env], else postgres.",
+          "x-messages": { "pattern": "must be a plain Postgres user name such as \"backup\"" }
+        }
       }
     },
     "job": {

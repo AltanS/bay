@@ -29,11 +29,11 @@
 
   vars:
     # Inline defaults for backup role variables (role defaults not available outside roles)
-    _backup_s3_endpoint: "{{ secrets.backup_s3_endpoint | default(S3_ENDPOINT | default('')) }}"
-    _backup_s3_bucket: "{{ secrets.backup_s3_bucket | default(S3_BUCKET | default('')) }}"
+    _backup_s3_endpoint: "{{ secrets.backup_s3_endpoint | default(S3_ENDPOINT | default(secrets.S3_ENDPOINT | default(''))) }}"
+    _backup_s3_bucket: "{{ secrets.backup_s3_bucket | default(S3_BUCKET | default(secrets.S3_BUCKET | default(''))) }}"
     _backup_s3_prefix: "{{ backup_s3_prefix | default('backups') }}"
-    _backup_s3_access_key_id: "{{ secrets.backup_s3_access_key_id | default(S3_ACCESS_KEY_ID | default('')) }}"
-    _backup_s3_secret_access_key: "{{ secrets.backup_s3_secret_access_key | default(S3_SECRET_ACCESS_KEY | default('')) }}"
+    _backup_s3_access_key_id: "{{ secrets.backup_s3_access_key_id | default(S3_ACCESS_KEY_ID | default(secrets.S3_ACCESS_KEY_ID | default(''))) }}"
+    _backup_s3_secret_access_key: "{{ secrets.backup_s3_secret_access_key | default(S3_SECRET_ACCESS_KEY | default(secrets.S3_SECRET_ACCESS_KEY | default(''))) }}"
     _backup_restic_password: "{{ secrets.backup_restic_password | default('') }}"
     _backup_restic_bin: "{{ backup_restic_bin | default('/usr/local/bin/restic') }}"
     _backup_scripts_dir: "{{ backup_scripts_dir | default(stack_dir + '/backup') }}"

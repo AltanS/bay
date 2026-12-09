@@ -273,6 +273,7 @@ to reproduce it. The flags that change what a command *means*:
 - `bay backup` — Manage restic backups (list, run, restore, status, check).
 - `bay backup check <accessory>` — Verify backup repository integrity (restic check).
 - `bay backup list <accessory>` — List backup snapshots for an accessory (newest first).
+- `bay backup pitr-restore <project> [env]` — Restore a pitr database to a point in time, into a scratch container.
 - `bay backup restore <env> <accessory>` — Restore an accessory from a backup snapshot (interactive).
 - `bay backup restore-test <env> <accessory>` — Prove a pg_dump backup restores: restore it into a scratch container and count.
 - `bay backup run [accessory]` — Trigger a backup now (one accessory, or all).

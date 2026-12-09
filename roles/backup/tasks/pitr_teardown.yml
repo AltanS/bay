@@ -1,0 +1,53 @@
+---
+# Remove the PITR units of targets that left the config (pitr removed, the
+# backup removed, the project removed). Receives _pitr_teardown: target names
+# from the manifest of the last run, never anything else.
+#
+# The restic repo <target>-pitr and the spool volume stay, like every backup
+# repo and volume: remove them by hand when you no longer need them.
+
+- name: Stop and disable the PITR timers of dropped targets
+  ansible.builtin.systemd:
+    name: "{{ item.1 }}@{{ item.0 }}.timer"
+    state: stopped
+    enabled: false
+  loop: "{{ _pitr_teardown | product(['bay-pitr-ship', 'bay-pitr-base', 'bay-pitr-maintenance']) | list }}"
+  loop_control:
+    label: "{{ item.1 }}@{{ item.0 }}.timer"
+  become: true
+  become_user: root
+  failed_when: false
+
+- name: Remove the PITR files of dropped targets
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: |-
+    {%- set out = [] -%}
+    {%- for n in _pitr_teardown -%}
+    {%-   set _ = out.extend([
+            '/etc/systemd/system/bay-pitr-base@' ~ n ~ '.timer',
+            backup_pitr_dir ~ '/ship-' ~ n ~ '.sh',
+            backup_pitr_dir ~ '/base-' ~ n ~ '.sh',
+            backup_pitr_dir ~ '/maintenance-' ~ n ~ '.sh',
+            backup_pitr_env_dir ~ '/' ~ n ~ '.env',
+            backup_pitr_cache_dir ~ '/' ~ n,
+            backup_status_dir ~ '/' ~ n ~ '.pitr.json',
+            backup_status_dir ~ '/' ~ n ~ '.pitr-base.json',
+            backup_status_dir ~ '/' ~ n ~ '.pitr-maint.json',
+            backup_pitr_run_dir ~ '/proof/' ~ n ~ '.walproof',
+            backup_status_dir ~ '/.alerted-' ~ n ~ '.pitr-stale',
+            backup_status_dir ~ '/.alerted-' ~ n ~ '.pitr-archive',
+            backup_status_dir ~ '/.alerted-pitr-' ~ n]) -%}
+    {%- endfor -%}
+    {{ out }}
+  loop_control:
+    label: "{{ item }}"
+  become: true
+  become_user: root
+
+- name: Reload systemd after the PITR teardown
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  become_user: root

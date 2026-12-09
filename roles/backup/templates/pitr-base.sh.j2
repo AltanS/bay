@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# {{ ansible_managed }}
+# bay-pitr-base for {{ t.name | to_json }}: the daily base backup of PITR.
+#
+# restic runs pg_basebackup itself (backup --stdin-from-command, the same
+# helpers as backup.sh) and stores its tar stream as base.tar (tag base). A
+# failed or cut-off pg_basebackup stores no snapshot. -X none: the WAL of the
+# backup comes from the archive that bay-pitr-ship fills, so the base holds
+# only the data files. A base needs the WAL from its start, so it is a restore
+# starting point only together with the shipped WAL.
+#
+# After a good base: restic forget (no prune; the weekly
+# bay-pitr-maintenance@<target> prunes) of the base snapshots older than the
+# restore window plus one day, and of the WAL snapshots older than the window
+# plus two days. The extra day keeps a base that ended more than the window
+# ago, so a target exactly at the start of the window still has one; the WAL
+# needs one day more than its oldest base.
+# --group-by '': every WAL snapshot holds other file names, so restic's
+# default grouping (host, paths) would make each one its own group and keep it
+# forever.
+#
+# Runs as root (bay-pitr-base@<target>.service). Alert: backup.pitr_base_failed.
+
+set -euo pipefail
+
+TARGET={{ t.name | quote }}
+CONTAINER={{ t.container | quote }}
+DB_USER={{ t.db_user | quote }}
+KEEP_DAYS={{ t.keep_days | int }}
+ENV_FILE={{ (backup_pitr_env_dir ~ '/' ~ t.name ~ '.env') | quote }}
+STATUS_DIR={{ backup_status_dir | quote }}
+RUN_LOCK={{ (backup_pitr_run_dir ~ '/' ~ t.name ~ '.base.lock') | quote }}
+# A deploy waits for this lock before it recreates containers (deploy_stack).
+LOCK_FILE={{ backup_lock_dir | quote }}/"${TARGET}-pitr-base.lock"
+RESTIC={{ backup_restic_bin | quote }}
+MIN_SNAPSHOT_SIZE=100
+{% set _unit_s = backup_pitr_base_timeout_seconds | int %}
+{% set _dump_s = _unit_s - (backup_pitr_base_margin_seconds | int) %}
+# pg_basebackup stops after this many seconds, below TimeoutStartSec of the
+# unit ({{ _unit_s }}), so fail() still runs and alerts on a hang.
+DUMP_LIMIT={{ _dump_s if _dump_s >= 60 else (_unit_s // 2) }}
+export RESTIC_CACHE_DIR={{ (backup_pitr_cache_dir ~ '/' ~ t.name) | quote }}
+
+if [ -r "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+else
+  echo "ERROR: restic credentials file not readable: ${ENV_FILE}" >&2
+  exit 1
+fi
+
+# The tags and the host of the snapshot (backup_from reads these).
+ACCESSORY="$TARGET"
+METHOD=base
+HOST_TAG={{ inventory_hostname | quote }}
+RESTIC_HOST={{ backup_pitr_restic_host | quote }}
+SNAP_IDS=()
+SNAP_FILES=()
+# Tags of the base that the restore reads: the image of the container, the
+# major version of Postgres and the WAL segment size (bytes). A tag that
+# cannot be read is left out; the restore falls back to the current image
+# and 16 MiB.
+RESTIC_MORE_TAGS=()
+MAX_RATE={{ backup_pitr_base_max_rate | quote }}
+
+BAY_ALERT_HEADER={{ docker_monitor_alert_header | default('') | quote }}
+BAY_ALERT_FOOTER={{ docker_monitor_alert_footer | default('') | quote }}
+
+{% include '_notify.sh.j2' %}
+
+mkdir -p "$(dirname "$RUN_LOCK")"
+exec 9>"$RUN_LOCK"
+if ! flock -n 9; then
+  echo "bay-pitr-base: ${TARGET}: another base backup still runs"
+  exit 0
+fi
+mkdir -p "$(dirname "$LOCK_FILE")"
+echo "$$" > "$LOCK_FILE"
+RESTIC_ERR=$(mktemp)
+RESTIC_OUT=$(mktemp)
+trap 'rm -f "$LOCK_FILE" "$RESTIC_ERR" "$RESTIC_OUT"' EXIT
+mkdir -p "$RESTIC_CACHE_DIR"
+
+fail() {
+  echo "ERROR: $1"
+  bay_notify backup.pitr_base_failed "<b>PITR base backup failed</b>
+Target: <code>$(bay_html_escape "${TARGET}")</code>
+Host: <code>${BAY_HOST}</code>
+Error: <code>$(bay_html_escape "$1")</code>
+The restore window keeps the older bases. See <code>journalctl -u bay-pitr-base@$(bay_html_escape "${TARGET}")</code>."
+  exit 1
+}
+
+{% include '_restic_backup.sh.j2' %}
+
+# ── Base backup ─────────────────────────────────────────────────────────
+image=$(docker inspect --format '{{ '{{' }}.Config.Image{{ '}}' }}' "$CONTAINER" 2>/dev/null) || image=""
+if [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,250}$ ]]; then
+  RESTIC_MORE_TAGS+=("image:${image}")
+else
+  echo "WARNING: could not read the image of ${CONTAINER}; the base has no image tag" >&2
+fi
+meta=$(docker exec "$CONTAINER" psql -X -qAt -U "$DB_USER" -d postgres \
+  -c "SELECT current_setting('server_version_num')::int / 10000" \
+  -c "SELECT setting FROM pg_settings WHERE name = 'wal_segment_size'" 2>/dev/null) || meta=""
+if [[ "$meta" =~ ^([0-9]{1,3})$'\n'([0-9]{6,11})$ ]]; then
+  RESTIC_MORE_TAGS+=("pg:${BASH_REMATCH[1]}" "walseg:${BASH_REMATCH[2]}")
+else
+  echo "WARNING: could not read the Postgres version and WAL segment size; the base has no pg and walseg tags" >&2
+fi
+echo "[$(date -Iseconds)] Starting the PITR base backup of ${TARGET}..."
+# -h: the socket of the official image; -D - -Ft: one tar on stdout (one
+# tablespace only); -c spread: the checkpoint at the start is spread like a
+# normal one, so it does not flood the disk; --max-rate: at most MAX_RATE per
+# second (backup_pitr_base_max_rate) from the data volume; --no-manifest: the
+# manifest is for pg_verifybackup of a directory backup, not this stream.
+# timeout (coreutils in the Debian image, busybox in the Alpine one) sends
+# TERM at DUMP_LIMIT and KILL 60 seconds later: coreutils exits 124, busybox
+# with the signal (143, or 137 after KILL).
+backup_from base.tar \
+  docker exec -u postgres "$CONTAINER" \
+  timeout -k 60 "$DUMP_LIMIT" \
+  pg_basebackup -h /var/run/postgresql -U "$DB_USER" -D - -Ft -X none -c spread \
+  --max-rate "$MAX_RATE" --no-manifest
+
+if [ "${RESTIC_EXIT:-0}" -ne 0 ]; then
+  case "${EMPTY_DUMP:+empty}${DUMP_ERROR:-}" in
+    empty*) fail "pg_basebackup produced no data, no snapshot stored" ;;
+    "exit status 124"|"exit status 137"|"exit status 143")
+      fail "pg_basebackup did not end within ${DUMP_LIMIT} seconds and was stopped (exit ${DUMP_ERROR#exit status }), no snapshot stored; check that WAL archiving works (pg_stat_archiver)" ;;
+    "exit status "*) fail "pg_basebackup failed with exit code ${DUMP_ERROR#exit status }, no snapshot stored" ;;
+    ?*) fail "pg_basebackup failed (${DUMP_ERROR}), no snapshot stored" ;;
+    *) fail "restic backup failed with exit code ${RESTIC_EXIT}" ;;
+  esac
+fi
+
+snap_id=${SNAP_IDS[0]:-}
+SNAP_SIZE=""
+if [ -n "$snap_id" ]; then
+  SNAP_SIZE=$(restic_json stats "$snap_id" | jq -r '.total_size // empty' 2>/dev/null) || SNAP_SIZE=""
+fi
+case "$SNAP_SIZE" in
+  ''|*[!0-9]*) fail "could not read the size of the base snapshot" ;;
+esac
+if [ "$SNAP_SIZE" -lt "$MIN_SNAPSHOT_SIZE" ]; then
+  fail "base snapshot suspiciously small (${SNAP_SIZE} bytes)"
+fi
+echo "[$(date -Iseconds)] Base backup of ${TARGET} stored: snapshot ${snap_id} (${SNAP_SIZE} bytes)"
+
+# ── Status file (the freshness check alerts after 30 hours without one) ─
+mkdir -p "$STATUS_DIR"
+if tmp=$(mktemp "${STATUS_DIR}/.${TARGET}.pitr-base.XXXXXX"); then
+  printf '{"at": %s, "bytes": %s, "snapshot": "%s"}\n' "$(date +%s)" "$SNAP_SIZE" "$snap_id" > "$tmp" \
+    && chmod 0644 "$tmp" && mv -f "$tmp" "${STATUS_DIR}/${TARGET}.pitr-base.json" \
+    || echo "WARNING: could not write the status file of ${TARGET}" >&2
+fi
+
+# ── Retention (forget only; the weekly maintenance prunes) ──────────────
+echo "[$(date -Iseconds)] Forgetting base snapshots older than $((KEEP_DAYS + 1)) days, WAL older than $((KEEP_DAYS + 2)) days..."
+if ! "$RESTIC" forget --tag base --group-by '' --keep-within "$((KEEP_DAYS + 1))d" --retry-lock 15m \
+   || ! "$RESTIC" forget --tag wal --tag walproof --group-by '' --keep-within "$((KEEP_DAYS + 2))d" --retry-lock 15m; then
+  echo "WARNING: restic forget failed (will retry next run)"
+  bay_notify backup.prune_warning "<b>Prune warning</b>
+Accessory: <code>$(bay_html_escape "${TARGET}")</code> (PITR)
+Host: <code>${BAY_HOST}</code>
+Warning: <code>restic forget failed</code>"
+fi
+echo "[$(date -Iseconds)] PITR base backup of ${TARGET} complete"

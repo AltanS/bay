@@ -303,6 +303,296 @@ def bay_shlex_split(value):
     return shlex.split(str(value))
 
 
+def _restic_epoch(value):
+    """A restic time ("2026-01-02T03:04:05.123456789+01:00") as epoch seconds, or None."""
+    import datetime
+    import re
+
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$", str(value or ""))
+    if not m:
+        return None
+    frac = (m.group(2) or ".0")[:7]
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    try:
+        return datetime.datetime.fromisoformat(m.group(1) + frac + zone).timestamp()
+    except ValueError:
+        return None
+
+
+_PITR_SEG_RE = r"^([0-9A-F]{8})([0-9A-F]{8})([0-9A-F]{8})$"
+_PITR_CUR_RE = r"^cur:([0-9A-F]{24})@([0-9]{9,11})$"
+_PITR_SEG_DEFAULT = 16777216
+
+
+def _pitr_tag(tags, prefix):
+    """The value of the first tag `<prefix>:<value>`, else None."""
+    for tag in tags:
+        if tag.startswith(prefix + ":"):
+            return tag[len(prefix) + 1:]
+    return None
+
+
+def bay_pitr_pick(snapshots, to_epoch, before_s=300, margin_s=10):
+    """What a point-in-time restore to `to_epoch` reads from a PITR repo.
+
+    `snapshots`: `restic snapshots --json` of the repo.
+
+    The base is the newest snapshot tagged `base` that ENDED at or before the
+    target (restic 0.17+ `summary.backup_end`, else its start): a base is
+    consistent only at the end of the backup. Its tags may name the image
+    (`image:<ref>`), the Postgres major version (`pg:<n>`) and the WAL
+    segment size in bytes (`walseg:<n>`, default 16 MiB).
+
+    The proof: each shipping run reads the WAL position of Postgres at its
+    start and tags its snapshot `cur:<WAL file>@<epoch>` (the time is read
+    first and rounded down, the position after it). A run with nothing to
+    ship stores a small proof snapshot (tag `walproof`) at most once an hour,
+    so an idle database can prove a time too. The first proof whose time is at
+    least `margin_s` seconds after the target names the segment S: every WAL
+    record up to the target is in a segment up to S. The margin covers the
+    fraction of a second that the epoch of --to drops and a commit that is
+    written to the WAL a moment after its timestamp (asynchronous commit).
+
+    The WAL: every snapshot tagged `wal` from `before_s` before the base
+    started, oldest first, with no upper time limit (a backlog after an outage
+    ships late). The restore reads them in order until it has S.
+
+    Returns {base, base_start, base_end, image, pg_major, seg_size, wal: [ids],
+    stop: S, proof: id, proof_at, latest_proof_at, wal_until_proof: count,
+    wal_bytes_until_proof, oldest_base, reason, error}; reason is `no_base`,
+    `no_proof` or None. wal_bytes_until_proof sums the WAL snapshots up to an
+    hour after the proof: restic's summary.total_bytes_processed, else
+    data_added, else the segment size times the files of the snapshot (one
+    when restic recorded no count).
+    """
+    import datetime as _dt
+    import re
+
+    def utc(epoch):
+        return _dt.datetime.fromtimestamp(int(epoch), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    to = float(to_epoch)
+    bases = []
+    wal = []
+    proofs = []
+    latest = None
+    for snap in snapshots or []:
+        if not isinstance(snap, dict):
+            continue
+        tags = [str(t) for t in snap.get("tags") or []]
+        start = _restic_epoch(snap.get("time"))
+        if start is None:
+            continue
+        summary = snap.get("summary") if isinstance(snap.get("summary"), dict) else {}
+        end = _restic_epoch(summary.get("backup_end")) or start
+        sid = str(snap.get("id") or snap.get("short_id") or "")
+        if not sid:
+            continue
+        if "base" in tags:
+            if end <= to:
+                bases.append((end, start, sid, tags))
+            continue
+        if "wal" in tags:
+            wal.append((start, sid, summary))
+        if "wal" in tags or "walproof" in tags:
+            for tag in tags:
+                m = re.match(_PITR_CUR_RE, tag)
+                if not m:
+                    continue
+                at = int(m.group(2))
+                latest = at if latest is None else max(latest, at)
+                if at >= to + margin_s:
+                    proofs.append((at, m.group(1), start, sid))
+    empty = {"base": None, "base_start": None, "base_end": None, "image": None, "pg_major": None,
+             "seg_size": _PITR_SEG_DEFAULT, "wal": [], "stop": None, "proof": None,
+             "proof_at": None, "latest_proof_at": latest, "wal_until_proof": 0,
+             "oldest_base": None}
+    if not bases:
+        older = sorted(_restic_epoch(s.get("time")) or 0 for s in snapshots or []
+                       if isinstance(s, dict) and "base" in (s.get("tags") or []))
+        ends = sorted(
+            _restic_epoch((s.get("summary") or {}).get("backup_end")) or _restic_epoch(s.get("time")) or 0
+            for s in snapshots or []
+            if isinstance(s, dict) and "base" in (s.get("tags") or []))
+        first_end = "" if not ends else " (the oldest base ended at %s UTC)" % utc(ends[0])
+        return {**empty, "oldest_base": int(older[0]) if older else None, "reason": "no_base",
+                "error": "no base backup ended before the target time" + first_end}
+    end, start, sid, tags = max(bases, key=lambda b: (b[0], b[1], b[2]))
+    seg = _pitr_tag(tags, "walseg")
+    pg = _pitr_tag(tags, "pg")
+    picked = sorted(((t, i, s) for t, i, s in wal if t >= start - before_s), key=lambda w: (w[0], w[1]))
+    out = {**empty, "base": sid, "base_start": start, "base_end": end,
+           "image": _pitr_tag(tags, "image"),
+           "pg_major": int(pg) if pg and pg.isdigit() else None,
+           "seg_size": int(seg) if seg and seg.isdigit() and int(seg) > 0 else _PITR_SEG_DEFAULT,
+           "wal": [i for _, i, _ in picked]}
+    if not proofs:
+        known = ("; the latest time the archive can prove is %s UTC" % utc(latest - margin_s)
+                 if latest is not None and latest - margin_s > end else "")
+        return {**out, "reason": "no_proof",
+                "error": "no WAL shipping run since the target time has recorded the WAL "
+                         "position yet, so nothing proves that the archive holds the target" + known}
+    at, stop, proof_time, proof = min(proofs)
+    needed = [s for t, _, s in picked if t <= proof_time + 3600]
+
+    def _bytes(summary):
+        for key in ("total_bytes_processed", "data_added"):
+            value = summary.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+        files = summary.get("total_files_processed")
+        files = files if isinstance(files, int) and not isinstance(files, bool) and files > 0 else 1
+        return files * out["seg_size"]
+
+    return {**out, "stop": stop, "proof": proof, "proof_at": at, "wal_until_proof": len(needed),
+            "wal_bytes_until_proof": sum(_bytes(s) for s in needed),
+            "reason": None, "error": None}
+
+
+def bay_pitr_reached(lsn, start_file, stop_file, seg_size=_PITR_SEG_DEFAULT, whole=False):
+    """Check where the replay of a point-in-time restore ended.
+
+    `lsn`: pg_last_wal_replay_lsn() of the scratch server ("X/Y"), the end of
+    the last replayed record. Its WAL file is the one of the byte before it, so
+    an end at a segment boundary (after a WAL switch) counts for the file the
+    switch closed. `start_file`: the first WAL file of the base. `stop_file`:
+    S, the file that bay_pitr_pick proved to hold the target. `whole`: the
+    second pass ran (no commit after the target in the WAL), so the replay read
+    all the WAL up to S and must end in S; else (the target time was reached)
+    it must end in a file from the first one of the base through S.
+
+    Returns {ok, error, segment}: `segment` is the WAL file name of the end,
+    on the timeline of S.
+    """
+    import re
+
+    seg_re = re.compile(_PITR_SEG_RE)
+    out = {"ok": False, "error": None, "segment": None}
+    try:
+        seg_size = int(seg_size)
+    except (TypeError, ValueError):
+        seg_size = 0
+    if seg_size <= 0 or seg_size & (seg_size - 1) or 0x100000000 % seg_size:
+        return {**out, "error": "the WAL segment size %r is not a power of two up to 4 GiB" % seg_size}
+    per_log = 0x100000000 // seg_size
+    start = seg_re.match(str(start_file or ""))
+    stop = seg_re.match(str(stop_file or ""))
+    if not start or not stop:
+        return {**out, "error": "the restore names no first WAL file or no proven WAL file"}
+    m = re.match(r"^([0-9A-Fa-f]{1,8})/([0-9A-Fa-f]{1,8})$", str(lsn or "").strip())
+    pos = (int(m.group(1), 16) << 32 | int(m.group(2), 16)) if m else 0
+    if pos <= 0:
+        return {**out, "error": "could not read where the replay of the scratch Postgres ended "
+                                "(replay LSN %r), so nothing shows that it read the WAL up to %s"
+                                % (str(lsn or ""), stop_file)}
+
+    def index(match):
+        return int(match.group(2), 16) * per_log + int(match.group(3), 16)
+
+    at = (pos - 1) // seg_size
+    name = "%s%08X%08X" % (stop.group(1), at // per_log, at % per_log)
+    first, last = index(start), index(stop)
+    out["segment"] = name
+    if whole and at != last:
+        return {**out, "error": "the replay of all the WAL ended at LSN %s in %s, not in the proven "
+                                "WAL file %s: WAL is missing or was not read" % (lsn, name, stop_file)}
+    if not whole and not first <= at <= last:
+        return {**out, "error": "the replay to the target time ended at LSN %s in %s, outside the "
+                                "WAL from %s through the proven file %s" % (lsn, name, start_file, stop_file)}
+    return {**out, "ok": True}
+
+
+def bay_pitr_wal_check(lines, start_file, stop_file, seg_size=_PITR_SEG_DEFAULT):
+    """Check the WAL restored for a point-in-time restore, and split it.
+
+    `lines`: one restored file name per line (anything after the name is
+    ignored). `start_file`: the first segment the base needs (backup_label).
+    `stop_file`: S, the segment that bay_pitr_pick proved to hold the target.
+    `seg_size`: the WAL segment size in bytes (16 MiB by default).
+
+    The chain must run without a gap from the start segment through S, on ONE
+    timeline: the one of the base. A chain that changes timeline (a promote
+    between the base and the target) fails with a clear message; this release
+    does not follow timeline switches. Each segment number is read as a (log,
+    seg) pair: seg runs from 0 to 2^32 / seg_size - 1 (255 for 16 MiB), and
+    only the last seg of a log is followed by seg 0 of the next log.
+
+    Returns {ok, error, count, last, timeline, keep, drop}: `keep` is every
+    file of that timeline up to S (segments, .backup, and the .history files up
+    to the timeline); `drop` is everything else, which the restore removes, so
+    a replay can never go past S or leave the timeline.
+    """
+    import re
+
+    seg_re = re.compile(_PITR_SEG_RE)
+    hist_re = re.compile(r"^([0-9A-F]{8})\.history$")
+    bkp_re = re.compile(r"^([0-9A-F]{8})([0-9A-F]{8})([0-9A-F]{8})\.[0-9A-F]{8}\.backup$")
+    bad = {"ok": False, "count": 0, "last": None, "timeline": None, "keep": [], "drop": []}
+    try:
+        seg_size = int(seg_size)
+    except (TypeError, ValueError):
+        seg_size = 0
+    if seg_size <= 0 or seg_size & (seg_size - 1) or 0x100000000 % seg_size:
+        return {**bad, "error": "the WAL segment size %r is not a power of two up to 4 GiB" % seg_size}
+    per_log = 0x100000000 // seg_size
+    start = seg_re.match(str(start_file or ""))
+    stop = seg_re.match(str(stop_file or ""))
+    if not start:
+        return {**bad, "error": "the base names no start WAL file (backup_label)"}
+    if not stop:
+        return {**bad, "error": "no WAL file proves that the archive holds the target"}
+
+    def key(m):
+        return (int(m.group(2), 16), int(m.group(3), 16))
+
+    first, last_key = key(start), key(stop)
+    tli, stop_tli = int(start.group(1), 16), int(stop.group(1), 16)
+    if stop_tli != tli:
+        return {**bad, "timeline": tli,
+                "error": "the WAL changes timeline between the base (timeline %d) and the target "
+                         "(timeline %d, a promote in between); this release restores only within "
+                         "one timeline" % (tli, stop_tli)}
+    if last_key < first:
+        return {**bad, "timeline": tli, "error": "the proof file %s is older than the base" % stop_file}
+    names = []
+    for line in lines or []:
+        parts = str(line).split()
+        if parts:
+            names.append(parts[0])
+    segs, keep, drop = set(), [], []
+    for name in names:
+        m, h, k = seg_re.match(name), hist_re.match(name), bkp_re.match(name)
+        if m and int(m.group(1), 16) == tli and int(m.group(3), 16) < per_log and key(m) <= last_key:
+            keep.append(name)
+            if key(m) >= first:
+                segs.add(key(m))
+        elif h and int(h.group(1), 16) <= tli:
+            keep.append(name)
+        elif k and int(k.group(1), 16) == tli and key(k) <= last_key:
+            keep.append(name)
+        else:
+            drop.append(name)
+    result = {"count": 0, "last": None, "timeline": tli, "keep": sorted(keep), "drop": sorted(drop)}
+    if str(start_file) not in names:
+        return {**result, "ok": False,
+                "error": "the first WAL file of the base (%s) was not restored" % start_file}
+    if str(stop_file) not in names:
+        return {**result, "ok": False,
+                "error": "the WAL file %s that holds the target is not archived yet" % stop_file}
+
+    def name_of(k):
+        return "%08X%08X%08X" % (tli, k[0], k[1])
+
+    cur, count = first, 1
+    while cur < last_key:
+        nxt = (cur[0], cur[1] + 1) if cur[1] + 1 < per_log else (cur[0] + 1, 0)
+        if nxt not in segs:
+            return {**result, "ok": False, "count": count, "last": name_of(cur),
+                    "error": "WAL gap after %s: %s is missing" % (name_of(cur), name_of(nxt))}
+        cur, count = nxt, count + 1
+    return {**result, "ok": True, "error": None, "count": count, "last": str(stop_file)}
+
+
 def _restore_lines(lines):
     """Tab separated lines of a psql read as (kind, fields); junk is dropped."""
     for line in lines or []:
@@ -458,6 +748,9 @@ class FilterModule:
             "bay_cron_interval_hours": bay_cron_interval_hours,
             "bay_backup_max_age": bay_backup_max_age,
             "bay_shlex_split": bay_shlex_split,
+            "bay_pitr_pick": bay_pitr_pick,
+            "bay_pitr_wal_check": bay_pitr_wal_check,
+            "bay_pitr_reached": bay_pitr_reached,
             "parse_env_file": parse_env_file,
             "to_docker_networks": to_docker_networks,
             "bay_log_rotation_spec": bay_log_rotation_spec,

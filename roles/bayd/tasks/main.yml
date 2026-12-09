@@ -182,23 +182,17 @@
         state: absent
       when: not (bayd_traefik_provider_enabled | bool)
 
-    - name: Install Postgres WAL archiving helper script
-      ansible.builtin.template:
-        src: bay-pg-wal-archive.sh.j2
-        dest: /usr/local/bin/bay-pg-wal-archive.sh
-        owner: root
-        group: root
-        mode: "0750"
-      when: bayd_pitr_wal_enabled | bool
-
-    - name: Install Postgres PITR restore helper script
-      ansible.builtin.template:
-        src: bay-pg-pitr-restore.sh.j2
-        dest: /usr/local/bin/bay-pg-pitr-restore.sh
-        owner: root
-        group: root
-        mode: "0750"
-      when: bayd_pitr_wal_enabled | bool
+    # The host-side WAL helpers of bayd_pitr_wal_enabled are gone: Postgres
+    # runs in a container and cannot call a script on the host as its
+    # archive_command. WAL archiving is now a backup role feature (bay.toml
+    # pitr, docs/backups.md). Remove the old copies from a box that has them.
+    - name: Remove the old host-side Postgres WAL helper scripts
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/local/bin/bay-pg-wal-archive.sh
+        - /usr/local/bin/bay-pg-pitr-restore.sh
 
 - name: Roll back bayd daemon to pure Bay v2 mode
   when: not (bayd_enabled | bool)
@@ -221,3 +215,11 @@
       ansible.builtin.file:
         path: "{{ bayd_traefik_dynamic_dir }}/bayd-provider.yml"
         state: absent
+
+    - name: Remove the old host-side Postgres WAL helper scripts on rollback
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/local/bin/bay-pg-wal-archive.sh
+        - /usr/local/bin/bay-pg-pitr-restore.sh

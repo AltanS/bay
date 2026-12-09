@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Bay PITR WAL shipping timer for %i
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+Persistent=true
+RandomizedDelaySec=20
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -48,6 +48,18 @@ while IFS=$'\t' read -r scratch expires; do
 done < <(docker ps -a --filter label=bay.restore_test=1 \
   --format '{{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Label "bay.restore_test.expires"{{ '}}' }}' 2>/dev/null)
 
+# The named volumes of a kept `bay backup pitr-restore --keep` carry the same
+# labels. A volume that a container still uses is refused by docker.
+while IFS=$'\t' read -r scratch expires; do
+  case "${scratch}" in bay-restore-test-*) ;; *) continue ;; esac
+  [[ "${expires}" =~ ^[0-9]{9,11}$ ]] || continue
+  if (( expires < now )); then
+    docker volume rm "${scratch}" >/dev/null 2>&1 \
+      && echo "bay-backup-freshness: removed the expired scratch volume ${scratch}"
+  fi
+done < <(docker volume ls --filter label=bay.restore_test=1 \
+  --format '{{ '{{' }}.Name{{ '}}' }}\t{{ '{{' }}.Label "bay.restore_test.expires"{{ '}}' }}' 2>/dev/null)
+
 if [[ ! -r "${MANIFEST}" ]]; then
   # The backup role has not run on this host since 2.24.0. Nothing to check.
   exit 0
@@ -62,7 +74,7 @@ alert_due() {
   local target="$1" reason="$2" state="${STATUS_DIR}/.alerted-$1" line last=""
   if [[ -f "${state}" ]]; then
     line=$(head -n 1 "${state}" 2>/dev/null || true)
-    if [[ "${line}" =~ ^(missing|stale)\ ([0-9]{1,12})$ ]] && [[ "${BASH_REMATCH[1]}" == "${reason}" ]]; then
+    if [[ "${line}" =~ ^([a-z_]+)\ ([0-9]{1,12})$ ]] && [[ "${BASH_REMATCH[1]}" == "${reason}" ]]; then
       last="${BASH_REMATCH[2]}"
     fi
   fi
@@ -145,6 +157,74 @@ Limit: ${max_age} hours. See <code>journalctl -u bay-backup@$(bay_html_escape "$
 
   rm -f "${STATUS_DIR}/.alerted-${target}"
 done < <(jq -r '.[] | [.name, (.max_age_hours // empty | tostring)] | @tsv' "${MANIFEST}" 2>/dev/null)
+
+# ── PITR targets (bay.toml pitr) ────────────────────────────────────────
+# The shipping run alerts by itself within 15 minutes; this catches the case
+# where it does not run at all (a timer gone or stopped), and a base backup
+# that is too old. State: <status dir>/.alerted-pitr-<target>.
+PITR_SHIP_MAX_SECS={{ (backup_pitr_stale_seconds | default(900) | int) * 2 }}
+PITR_BASE_MAX_SECS=$(( {{ backup_pitr_base_max_age_hours | default(30) | int }} * 3600 ))
+# The weekly maintenance prunes the repo; without it the forgotten WAL stays
+# in S3 and the bill grows.
+PITR_MAINT_MAX_SECS=$(( {{ backup_pitr_maint_max_age_days | default(9) | int }} * 86400 ))
+while IFS= read -r target; do
+  [[ "${target}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue
+  key="pitr-${target}"
+  why=""
+  for unit in "bay-pitr-ship@${target}.timer" "bay-pitr-base@${target}.timer" "bay-pitr-maintenance@${target}.timer"; do
+    enabled=$(systemctl is-enabled "${unit}" 2>/dev/null || true)
+    active=$(systemctl is-active "${unit}" 2>/dev/null || true)
+    if [[ "${enabled}" != "enabled" ]]; then
+      why="${why:+${why}, }${unit} not enabled"
+    elif [[ "${active}" != "active" ]]; then
+      why="${why:+${why}, }${unit} not active"
+    fi
+  done
+  if [[ -n "${why}" ]]; then
+    problems=$(( problems + 1 ))
+    if alert_due "${key}" missing; then
+      bay_notify backup.missing "<b>PITR not installed</b>
+Target: <code>$(bay_html_escape "${target}")</code>
+Host: <code>${BAY_HOST}</code>
+Problem: <code>$(bay_html_escape "${why}")</code>
+No WAL is shipped or no base backup is made. Fix: <code>bay up</code> or <code>bay deploy &lt;env&gt; --tags backup</code>."
+      mark_alerted "${key}" missing
+    fi
+    continue
+  fi
+  # No state yet: the clock starts at the later of the base timer install and
+  # the manifest, as for the other targets.
+  installed=$(stat -c %Y "${UNIT_DIR}/bay-pitr-base@${target}.timer" 2>/dev/null || echo "${now}")
+  if [[ "${manifest_mtime}" -gt "${installed}" ]]; then installed="${manifest_mtime}"; fi
+  ship=$(jq -r '.last_success // empty' "${STATUS_DIR}/${target}.pitr.json" 2>/dev/null || true)
+  [[ "${ship}" =~ ^[0-9]{1,12}$ ]] && [[ "${ship}" -gt 0 ]] || ship="${installed}"
+  base=$(jq -r '.at // empty' "${STATUS_DIR}/${target}.pitr-base.json" 2>/dev/null || true)
+  [[ "${base}" =~ ^[0-9]{1,12}$ ]] || base="${installed}"
+  if (( now - ship >= PITR_SHIP_MAX_SECS )); then
+    why="no WAL shipped for $(( (now - ship) / 60 )) minutes"
+  fi
+  if (( now - base >= PITR_BASE_MAX_SECS )); then
+    why="${why:+${why}, }no base backup for $(( (now - base) / 3600 )) hours"
+  fi
+  maint=$(jq -r '.last_prune // empty' "${STATUS_DIR}/${target}.pitr-maint.json" 2>/dev/null || true)
+  [[ "${maint}" =~ ^[0-9]{1,12}$ ]] || maint="${installed}"
+  if (( now - maint >= PITR_MAINT_MAX_SECS )); then
+    why="${why:+${why}, }no successful prune for $(( (now - maint) / 86400 )) days"
+  fi
+  if [[ -n "${why}" ]]; then
+    problems=$(( problems + 1 ))
+    if alert_due "${key}" stale; then
+      bay_notify backup.pitr_stale "<b>PITR stale</b>
+Target: <code>$(bay_html_escape "${target}")</code>
+Host: <code>${BAY_HOST}</code>
+Problem: <code>$(bay_html_escape "${why}")</code>
+See <code>journalctl -u bay-pitr-ship@$(bay_html_escape "${target}")</code>, <code>-u bay-pitr-base@$(bay_html_escape "${target}")</code> and <code>-u bay-pitr-maintenance@$(bay_html_escape "${target}")</code>."
+      mark_alerted "${key}" stale
+    fi
+    continue
+  fi
+  rm -f "${STATUS_DIR}/.alerted-${key}"
+done < <(jq -r '.[] | select(.pitr != null) | .name' "${MANIFEST}" 2>/dev/null)
 
 echo "bay-backup-freshness: $(jq length "${MANIFEST}" 2>/dev/null || echo 0) target(s), ${problems} problem(s)"
 exit 0

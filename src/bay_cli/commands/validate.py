@@ -793,6 +793,15 @@ def _validate_service_links(
         result.fail(f"{rel_path}  {err}")
 
 
+# A backup S3 value may come from the shared secret of the same meaning.
+_BACKUP_S3_SHARED = {
+    "backup_s3_endpoint": "S3_ENDPOINT",
+    "backup_s3_bucket": "S3_BUCKET",
+    "backup_s3_access_key_id": "S3_ACCESS_KEY_ID",
+    "backup_s3_secret_access_key": "S3_SECRET_ACCESS_KEY",
+}
+
+
 def _validate_backup_config(
     services_data: dict[str, Any],
     parsed_files: dict[str, Any],
@@ -832,6 +841,21 @@ def _validate_backup_config(
     count = len(backup_accessories)
     acc_noun = "accessories" if count != 1 else "accessory"
 
+    pitr_accessories = sorted(
+        name for name, acc in accessories.items()
+        if isinstance(acc, dict) and isinstance(acc.get("backup"), dict)
+        and "pitr" in acc["backup"]
+    )
+    if pitr_accessories and not backup_enabled:
+        # pitr archives every WAL file into a spool that only the backup role
+        # empties: without it the spool fills the disk. The plan blocks and the
+        # deploy refuses the same case.
+        result.fail(
+            f"Backup config      {', '.join(pitr_accessories)} set pitr, but backup_enabled "
+            f"is {'not set (defaults to false)' if backup_enabled is None else 'false'} "
+            f"-- nothing would ship the WAL and the spool would fill the disk. Set "
+            f"backup_enabled: true (with the S3 settings) or remove pitr"
+        )
     if not backup_enabled:
         reason = (
             "not set (defaults to false)" if backup_enabled is None else "false"
@@ -875,16 +899,32 @@ def _validate_backup_config(
         )
         return
 
-    missing = [k for k in _backup_required_keys if not vault_data.get(k)]
+    # The role reads each S3 value from secrets.backup_s3_*, then from a
+    # top-level S3_* var, then from the shared secrets.S3_* (roles/backup/defaults).
+    top_level: dict[str, Any] = {}
+    for _rel_path, data in parsed_files.items():
+        if isinstance(data, dict):
+            top_level.update({k: v for k, v in data.items() if k in _BACKUP_S3_SHARED.values()})
+
+    def _present(key: str) -> bool:
+        shared = _BACKUP_S3_SHARED.get(key)
+        return bool(
+            vault_data.get(key)
+            or (shared and (vault_data.get(shared) or top_level.get(shared)))
+        )
+
+    missing = [k for k in _backup_required_keys if not _present(k)]
     if missing:
         result.ok(
             f"Backup config      {count} {acc_noun} ({acc_list}) "
             f"with backup_enabled=true"
         )
         for key in missing:
+            shared = _BACKUP_S3_SHARED.get(key)
+            either = f" (or the shared '{shared}')" if shared else ""
             result.fail(
-                f"Backup config      missing secret: '{key}' "
-                f"-- add to vault via 'bay vault edit production'"
+                f"Backup config      missing secret: '{key}'{either} "
+                f"-- add to vault via 'bay vault edit <env>'"
             )
     else:
         result.ok(

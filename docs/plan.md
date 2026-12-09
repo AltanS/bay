@@ -495,6 +495,8 @@ Risk is set by the data that a step touches.
 | `owner` removed from a volume mount (`kind: volume`, action `update`, since 2.26.0). No container is recreated. Bay leaves the files as they are | safe |
 | Volume backup added, changed or removed (`kind: backup`, action `update`; `bay up` runs the `backup` tag on every run since 2.23.2) | safe |
 | Database backup of an accessory added, changed or removed (`[services.<x>.backup]` or a fleet resource `backup`, `kind: backup`, since 2.24.0). A change of only the `backup` block is no container `update` | safe |
+| `pitr` added to or removed from a database backup (`kind: container`, action `update`). The reason starts with "Postgres restarts once to switch WAL archiving on" (or off). No data is at risk, so the step itself is not destructive; but `bay up` still stops on a dirty fleet with exit 41 (`not in sync or dirty`) unless you pass `--allow-dirty`, as for every run. The plan stops with a blocker when the box env does not set `backup_enabled: true`. A higher `pitr` or a new `pitr_base_hour` is the safe backup step above. See [backups.md](backups.md#continuous-wal-archiving-for-postgres-pitr) | shared |
+| `pitr` days lowered on a database backup (`kind: backup`, action `update`). The reason says how many days of restore history the next base backup run deletes: those days cannot come back. Needs `bay approve` | shared |
 | Container of another project changed or removed | that project's own risk, by the rows above |
 | Container that no project owns changed | shared |
 | Container that no project owns removed | destructive |

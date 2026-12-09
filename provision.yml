@@ -82,7 +82,7 @@
         cache_valid_time: "{{ apt_cache_valid_time }}"
 
     - name: Install AWS CLI for S3 backups
-      when: (secrets.backup_s3_bucket | default(S3_BUCKET | default(''))) | length > 0
+      when: (secrets.backup_s3_bucket | default(S3_BUCKET | default(secrets.S3_BUCKET | default('')))) | length > 0
       tags: [backup]
       block:
         - name: Check if AWS CLI is installed

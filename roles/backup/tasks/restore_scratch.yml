@@ -153,8 +153,11 @@
     # loads what the dump needs.
     - name: Start the scratch container
       ansible.builtin.command:
-        argv: "{{ _scratch_run + (_accessory_config.command | bay_shlex_split if _accessory_config.command is defined else []) }}"
+        argv: "{{ _scratch_run + (_accessory_config.command | bay_shlex_split if _accessory_config.command is defined else []) + _scratch_no_archive }}"
       vars:
+        # With bay.toml pitr the command archives WAL into /bay-wal, which the
+        # scratch container does not have: switch archiving off (the last -c wins).
+        _scratch_no_archive: "{{ ['-c', 'archive_mode=off'] if (_accessory_config.backup is defined and _accessory_config.backup is mapping and 'pitr' in _accessory_config.backup) else [] }}"
         _scratch_run:
           - docker
           - run

@@ -1,0 +1,183 @@
+---
+# Continuous WAL archiving (bay.toml pitr) on this host: one restic repo, an
+# env file, three scripts and three timers per PITR target (_pitr_targets,
+# resolve.yml). Included from main.yml when backup_enabled.
+#
+# Everything here is root-owned and runs as root: the spool volume lies in the
+# Docker data root, which the app user cannot read, and a root unit must not
+# run a script that the app user can change. Nothing here touches the
+# Postgres container, its data volume or the spool contents.
+
+- name: Create the PITR folders
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ backup_pitr_dir }}", mode: "0755"}
+    - {path: "{{ backup_pitr_env_dir }}", mode: "0700"}
+    - {path: "{{ backup_pitr_cache_dir }}", mode: "0700"}
+  loop_control:
+    label: "{{ item.path }}"
+  become: true
+  become_user: root
+
+- name: Initialize the PITR restic repositories
+  ansible.builtin.include_tasks:
+    file: init-repos.yml
+  loop: "{{ _pitr_targets | map('combine', {'s3_access_key_id': backup_pitr_s3_access_key_id, 's3_secret_access_key': backup_pitr_s3_secret_access_key}) | list }}"
+  loop_control:
+    label: "{{ item.name }}-pitr"
+  no_log: true
+
+- name: Write the restic environment of each PITR target
+  ansible.builtin.template:
+    src: pitr.env.j2
+    dest: "{{ backup_pitr_env_dir }}/{{ t.name }}.env"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ _pitr_targets }}"
+  loop_control:
+    loop_var: t
+    label: "{{ t.name }}"
+  become: true
+  become_user: root
+  no_log: true
+
+- name: Write the PITR scripts of each target
+  ansible.builtin.template:
+    src: "pitr-{{ item.1 }}.sh.j2"
+    dest: "{{ backup_pitr_dir }}/{{ item.1 }}-{{ item.0.name }}.sh"
+    owner: root
+    group: root
+    mode: "0750"
+  loop: "{{ _pitr_targets | product(['ship', 'base', 'maintenance']) | list }}"
+  loop_control:
+    label: "{{ item.1 }}-{{ item.0.name }}.sh"
+  vars:
+    t: "{{ item.0 }}"
+  become: true
+  become_user: root
+
+- name: Install the PITR unit templates
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - bay-pitr-ship@.service
+    - bay-pitr-ship@.timer
+    - bay-pitr-base@.service
+    - bay-pitr-maintenance@.service
+    - bay-pitr-maintenance@.timer
+  become: true
+  become_user: root
+  register: _pitr_unit_templates
+
+# The base backup hour is per target, so its timer is one file per target.
+- name: Install the base backup timer of each PITR target
+  ansible.builtin.template:
+    src: bay-pitr-base@.timer.j2
+    dest: "/etc/systemd/system/bay-pitr-base@{{ t.name }}.timer"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ _pitr_targets }}"
+  loop_control:
+    loop_var: t
+    label: "{{ t.name }}"
+  become: true
+  become_user: root
+  register: _pitr_base_timers
+
+- name: Reload systemd for the PITR units
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  become_user: root
+  when:
+    - not ansible_check_mode
+    - _pitr_unit_templates is changed or _pitr_base_timers is changed
+
+# Check mode writes no unit file, and the systemd module fails on a timer
+# that does not exist yet: a check run skips the timers when a unit changed.
+- name: Enable and start the PITR timers
+  ansible.builtin.systemd:
+    name: "{{ item.1 }}@{{ item.0.name }}.timer"
+    enabled: true
+    state: started
+  loop: "{{ _pitr_targets | product(['bay-pitr-ship', 'bay-pitr-base', 'bay-pitr-maintenance']) | list }}"
+  loop_control:
+    label: "{{ item.1 }}@{{ item.0.name }}.timer"
+  become: true
+  become_user: root
+  when: not (ansible_check_mode and (_pitr_unit_templates is changed or _pitr_base_timers is changed))
+
+# A target with no good base yet (pitr just switched on) gets one at once,
+# so the restore window does not stay empty until pitr_base_hour. Only when
+# the container runs with archive_mode on (deploy_stack ran before this
+# role): a base without archiving could never be restored. Postgres may
+# still start after its recreate, so the check asks for up to 60 seconds;
+# then a warning says that the first base comes at the base hour. --no-block:
+# the deploy does not wait for the base.
+- name: Read the base backup state of each PITR target
+  ansible.builtin.stat:
+    path: "{{ backup_status_dir }}/{{ t.name }}.pitr-base.json"
+  loop: "{{ _pitr_targets }}"
+  loop_control:
+    loop_var: t
+    label: "{{ t.name }}"
+  register: _pitr_base_state
+  become: true
+  become_user: root
+
+- name: Check that Postgres archives the WAL of each PITR target without a base
+  ansible.builtin.command:
+    argv: [docker, exec, "{{ item.t.container }}", psql, -X, -qAt, -U, "{{ item.t.db_user }}", -d, postgres, -c, SHOW archive_mode]
+  loop: "{{ _pitr_base_state.results | rejectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.t.name }}"
+  register: _pitr_archiving
+  until: _pitr_archiving.rc == 0 and (_pitr_archiving.stdout | trim) == 'on'
+  retries: 12
+  delay: 5
+  changed_when: false
+  failed_when: false
+  become: true
+  become_user: root
+  when: not ansible_check_mode
+
+- name: Start the first base backup of a new PITR target
+  ansible.builtin.command:
+    argv: [systemctl, start, --no-block, "bay-pitr-base@{{ item.item.t.name }}.service"]
+  loop: "{{ _pitr_archiving.results | default([]) | selectattr('stdout', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.t.name }}"
+  changed_when: true
+  become: true
+  become_user: root
+  when:
+    - not ansible_check_mode
+    - item.rc == 0
+    - item.stdout | trim == 'on'
+
+- name: Warn when Postgres did not archive in time for the first base backup
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ item.item.t.name }}: Postgres did not answer archive_mode = on
+      within 60 seconds (still starting?), so the first base backup did not start
+      now. It comes at {{ '%02d' | format(item.item.t.base_hour | default(1) | int) }}:00 UTC,
+      or start it by hand: systemctl start bay-pitr-base@{{ item.item.t.name }}.service.
+      A restore needs a base backup.
+  loop: "{{ _pitr_archiving.results | default([]) | selectattr('item', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.t.name }}"
+  when:
+    - not ansible_check_mode
+    - item.skipped is not defined
+    - not (item.rc | default(1) == 0 and (item.stdout | default('') | trim) == 'on')

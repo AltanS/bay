@@ -506,6 +506,9 @@ class BackupTargetSpec:
     databases: tuple[str, ...] = ()
     schedule: str = "daily"
     retention: dict[str, int] = field(default_factory=_default_retention)
+    # Unused since bay.toml `pitr` (the backup role ships WAL itself, see
+    # docs/backups.md). Kept so that a bayd on a running box still reads
+    # manifests that carry them.
     pitr_wal_enabled: bool = False
     wal_archive_bucket: str = ""
     restore_test_schedule: str = ""

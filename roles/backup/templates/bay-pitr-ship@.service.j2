@@ -1,0 +1,14 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Bay PITR WAL shipping for %i
+After=docker.service
+
+[Service]
+Type=oneshot
+# Root: the spool volume lies in the Docker data root, which the app user
+# cannot read. Alert credentials (roles/alert_channel); `-` tolerates a host
+# that has not been re-provisioned yet.
+EnvironmentFile=-{{ alert_env_path | default('/etc/bay/alert.env') }}
+ExecStart={{ backup_pitr_dir }}/ship-%i.sh
+TimeoutStartSec={{ backup_pitr_ship_timeout }}
+Nice=5

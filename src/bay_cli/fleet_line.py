@@ -72,6 +72,7 @@ MUTATING_VERBS: frozenset[str] = frozenset(
         "backup run",
         "backup restore",
         "backup restore-test",
+        "backup pitr-restore",
         "build reset",
         "gateway add-user",
         "gateway apikey",

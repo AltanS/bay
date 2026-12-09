@@ -63,6 +63,34 @@
       {{ out }}
   when: backup_enabled | bool
 
+# WAL shipping and the base backup of a PITR target (bay.toml pitr).
+- name: Read the PITR timer state of each target
+  ansible.builtin.systemd:
+    name: "{{ item.1 }}@{{ item.0.name }}.timer"
+  loop: "{{ _pitr_targets | default([]) | product(['bay-pitr-ship', 'bay-pitr-base']) | list }}"
+  loop_control:
+    label: "{{ item.1 }}@{{ item.0.name }}.timer"
+  register: _pitr_verify_timers
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: backup_enabled | bool
+
+- name: List the PITR targets that have no running timer
+  ansible.builtin.set_fact:
+    _backup_verify_missing: >-
+      {%- set out = _backup_verify_missing | default([]) -%}
+      {%- for r in _pitr_verify_timers.results | default([]) if r.item is defined -%}
+      {%-   set st = r.status | default({}) -%}
+      {%-   if st.get('UnitFileState', '') != 'enabled' -%}
+      {%-     set _ = out.append(r.item.0.name ~ ' (' ~ r.item.1 ~ ' timer not enabled)') -%}
+      {%-   elif st.get('ActiveState', '') != 'active' -%}
+      {%-     set _ = out.append(r.item.0.name ~ ' (' ~ r.item.1 ~ ' timer not active)') -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ out }}
+  when: backup_enabled | bool
+
 - name: Warn in check mode about backup targets with no script or timer
   ansible.builtin.debug:
     msg: >-

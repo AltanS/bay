@@ -1,0 +1,24 @@
+---
+# Point-in-time restore of a bay.toml pitr database into a scratch container.
+#
+# Usage: bay backup pitr-restore <project> [env] --to <UTC time> [--keep]
+# The CLI picks the one host that ships the WAL of the target and passes:
+#   pitr_target, pitr_to ("YYYY-MM-DD HH:MM:SS+00"), pitr_to_epoch, pitr_keep,
+#   pitr_restore_out.
+# The live container, its volumes and the WAL spool are never touched.
+# roles/backup/tasks/restore_pitr.yml
+
+- name: "Point-in-time restore of {{ pitr_target | default('unset') }} on {{ target_host | default('unset') }}"
+  hosts: "{{ target_host | default('all') }}"
+  become: true
+  become_user: root
+  gather_facts: false
+
+  vars_files:
+    - "{{ playbook_dir }}/version.yml"
+
+  tasks:
+    - name: Restore to a point in time
+      ansible.builtin.include_role:
+        name: backup
+        tasks_from: restore_pitr

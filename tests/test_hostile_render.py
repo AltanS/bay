@@ -191,6 +191,11 @@ _NO_CONSUMER_INPUT: dict[str, str] = {
     # a single-quoted printf argument. Covered by tests/test_git_askpass.py.
     "roles/git_deploy/templates/git-askpass.sh.j2":
         "only the PAT, shell-quoted with `| quote`; see test_git_askpass.py",
+    # The restic helpers (restic_json, backup_from) render no variable: they
+    # read only shell variables that the including script sets with `| quote`.
+    # Covered through the backup.sh and pitr-base.sh cases that include them.
+    "roles/backup/templates/_restic_backup.sh.j2":
+        "no Jinja variable; included by backup.sh.j2 and pitr-base.sh.j2",
 }
 
 
@@ -388,6 +393,49 @@ def _bay_job_sh(payload: str, *, command: object = None) -> str:
 def _bay_job_sh_list_command(payload: str) -> str:
     """The list form of a job command: each element is quoted on its own."""
     return _bay_job_sh(payload, command=["bin/run", payload, f"--{payload}"])
+
+
+def _pitr_ctx(payload: str) -> dict:
+    return dict(
+        ansible_managed="test",
+        t={"name": payload, "container": payload, "db_user": payload, "keep_days": 7,
+           "base_hour": 1, "volume": payload, "repo": payload},
+        # The shared alert snippet renders the host label; its own cases cover it.
+        inventory_hostname="host1",
+        backup_restic_bin=payload,
+        backup_status_dir=f"/opt/{payload}/status",
+        backup_lock_dir=f"/opt/{payload}/locks",
+        backup_pitr_env_dir=f"/etc/{payload}",
+        backup_pitr_run_dir=f"/run/{payload}",
+        backup_pitr_cache_dir=f"/var/cache/{payload}",
+        backup_pitr_restic_host=payload,
+        backup_pitr_ship_retry_lock=payload,
+        backup_pitr_stale_seconds=900,
+        backup_pitr_alert_repeat_minutes=60,
+        backup_pitr_ship_batch=64,
+        backup_pitr_ship_budget_seconds=1200,
+        backup_pitr_proof_seconds=3600,
+        backup_pitr_free_min_pct=10,
+        backup_pitr_base_timeout_seconds=21600,
+        backup_pitr_base_max_rate=payload,
+        backup_pitr_base_margin_seconds=1800,
+        docker_monitor_alert_header=payload,
+        docker_monitor_alert_footer=payload,
+        region="",
+        headscale_server_tailnet_ip="",
+    )
+
+
+def _pitr_ship(payload: str) -> str:
+    return _render("roles/backup/templates/pitr-ship.sh.j2", **_pitr_ctx(payload))
+
+
+def _pitr_base(payload: str) -> str:
+    return _render("roles/backup/templates/pitr-base.sh.j2", **_pitr_ctx(payload))
+
+
+def _pitr_maintenance(payload: str) -> str:
+    return _render("roles/backup/templates/pitr-maintenance.sh.j2", **_pitr_ctx(payload))
 
 
 def _maintenance_sh(payload: str) -> str:
@@ -752,28 +800,6 @@ def _rebuild_sh_builder_names(payload: str) -> str:
     return _ansible_env().get_template("rebuild.sh.j2").render(**ctx)
 
 
-def _bay_pg_wal_archive(payload: str) -> str:
-    return _render(
-        "roles/bayd/templates/bay-pg-wal-archive.sh.j2",
-        ansible_managed="test",
-        bayd_pitr_wal_bucket=payload,
-        bayd_pitr_wal_prefix=payload,
-        bayd_pitr_wal_endpoint=payload,
-    )
-
-
-def _bay_pg_pitr_restore(payload: str) -> str:
-    return _render(
-        "roles/bayd/templates/bay-pg-pitr-restore.sh.j2",
-        ansible_managed="test",
-        bayd_pitr_wal_bucket=payload,
-        bayd_pitr_wal_prefix=payload,
-        bayd_pitr_wal_endpoint=payload,
-        bayd_pitr_wal_pg_container=payload,
-        bayd_pitr_wal_pg_data_dir=payload,
-    )
-
-
 _CASES: list[Case] = [
     Case("roles/backup/templates/backup.sh.j2", _backup_sh),
     Case("roles/backup/templates/backup.sh.j2", _backup_sh_mysql),
@@ -786,6 +812,9 @@ _CASES: list[Case] = [
     Case("roles/deploy_stack/templates/bay-job.sh.j2", _bay_job_sh),
     Case("roles/deploy_stack/templates/bay-job.sh.j2", _bay_job_sh_list_command),
     Case("roles/backup/templates/maintenance.sh.j2", _maintenance_sh),
+    Case("roles/backup/templates/pitr-ship.sh.j2", _pitr_ship),
+    Case("roles/backup/templates/pitr-base.sh.j2", _pitr_base),
+    Case("roles/backup/templates/pitr-maintenance.sh.j2", _pitr_maintenance),
     Case("roles/alert_channel/templates/_notify.sh.j2", _notify_snippet),
     Case("roles/alert_channel/templates/_notify.sh.j2", _notify_snippet_env_names),
     Case("roles/cronjobs/templates/bay-docker-builder-prune.sh.j2", _builder_prune),
@@ -832,8 +861,6 @@ _CASES: list[Case] = [
     Case("roles/git_deploy/templates/rebuild.sh.j2", _rebuild_sh_build_fields_remote),
     Case("roles/git_deploy/templates/rebuild.sh.j2", _rebuild_sh_builder_names),
     Case("roles/git_deploy/templates/select-builder.sh.j2", _select_builder),
-    Case("roles/bayd/templates/bay-pg-wal-archive.sh.j2", _bay_pg_wal_archive),
-    Case("roles/bayd/templates/bay-pg-pitr-restore.sh.j2", _bay_pg_pitr_restore),
 ]
 
 _CASE_IDS = [f"{Path(c.template).name}-{c.render.__name__}" for c in _CASES]

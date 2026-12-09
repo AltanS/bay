@@ -24,6 +24,7 @@ kinds:
   - playbook: "restore.yml"
   - playbook: "host_upgrade.yml"
   - playbook: "backup-status.yml"
+  - playbook: "pitr-restore.yml"
   - tasks: "roles/*/tasks/*.yml"
   - handlers: "roles/*/handlers/*.yml"
   - vars: "roles/*/vars/*.yml"

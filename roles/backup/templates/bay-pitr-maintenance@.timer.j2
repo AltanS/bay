@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Bay PITR repo maintenance timer for %i
+
+[Timer]
+OnCalendar=Sun *-*-* 06:30:00
+Persistent=true
+RandomizedDelaySec=1800
+
+[Install]
+WantedBy=timers.target

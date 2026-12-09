@@ -17,7 +17,13 @@ Bay uses [restic](https://restic.net/) for deduplicated, encrypted backups to S3
 - [Auto-detection](#auto-detection)
 - [Volume backups](#volume-backups)
 - [Project databases (pg_dump)](#project-databases-pg_dump)
-- [Continuous WAL archiving for Postgres (PITR, Bay v3)](#continuous-wal-archiving-for-postgres-pitr-bay-v3)
+- [Continuous WAL archiving for Postgres (PITR)](#continuous-wal-archiving-for-postgres-pitr)
+  - [How it works](#how-it-works-1)
+  - [S3 key](#s3-key)
+  - [Recovery point, cost and retention](#recovery-point-cost-and-retention)
+  - [Alerts](#alerts)
+  - [Restore to a point in time](#restore-to-a-point-in-time)
+  - [Limits](#limits)
 - [Rig infrastructure: Headscale](#rig-infrastructure-headscale)
   - [Restoring Headscale (file-method restore)](#restoring-headscale-file-method-restore)
   - [Restore test (Headscale)](#restore-test-headscale)
@@ -92,7 +98,7 @@ secrets:
   backup_restic_password: "a-strong-random-password"
 ```
 
-The backup role reads `secrets.backup_s3_*` variables, which fall back to the shared `S3_*` vars automatically. You only need `secrets.backup_s3_*` overrides if backups should use different credentials or a different bucket than other services.
+The backup role reads `secrets.backup_s3_*` first. Without one, it reads a top-level `S3_*` variable, then the shared `secrets.S3_*` value, in that order. You only need `secrets.backup_s3_*` overrides if backups should use different credentials or a different bucket than other services.
 
 ### 3. S3 endpoint reference
 
@@ -291,15 +297,240 @@ script and the timer in the same run.
 
 Only a backup that restores is a backup. Prove it with `bay backup restore-test` (see Restore).
 
-## Continuous WAL archiving for Postgres (PITR, Bay v3)
+## Continuous WAL archiving for Postgres (PITR)
 
-On boxes that run `bayd` (Bay v3), set `bayd_pitr_wal_enabled: true`, `bayd_pitr_wal_bucket` and
-`bayd_pitr_wal_prefix` to install two helpers:
+A nightly `pg_dump` loses up to a day of data. With `pitr`, Postgres also archives
+every WAL file (the log of each change), and Bay ships those files to S3 every 2
+minutes. You can then restore the database to any second inside the restore window.
 
-- `/usr/local/bin/bay-pg-wal-archive.sh`, for the Postgres `archive_command`;
-- `/usr/local/bin/bay-pg-pitr-restore.sh`, an isolated staging restore to a point in time.
+Switch it on in the `[services.<name>.backup]` table of the database service (see
+[bay-toml.md](bay-toml.md#backup-a-database-backup-of-an-internal-service)):
 
-This is optional and adds to the `pg_dump` backups above. It replaces nothing.
+```toml
+[services.postgres]
+image = "postgres:17"
+
+[services.postgres.backup]
+method = "pg_dump"
+hour = 2
+pitr = "7d"          # restore window: 1 to 35 days
+pitr_base_hour = 1   # optional, UTC hour of the daily base backup (default 1)
+pitr_owner = "999:999"  # optional, uid:gid of postgres in the image (alpine: "70:70")
+pitr_user = "backup"    # optional, Postgres user of the base backup (default: POSTGRES_USER, else postgres)
+```
+
+The `pg_dump` backup stays as it is. PITR comes on top of it.
+
+**`pitr` needs `backup_enabled: true` on the box env.** Postgres archives every WAL file
+into the spool, and only the backup role ships and empties it: without the role the
+spool fills the disk. So `bay validate` reports an error, `bay plan` stops with a
+blocker, and the deploy fails before the Postgres container changes, when a database
+with `pitr` runs on a box env where `backup_enabled` is not true (the role default is
+false). `bay plan` reads `backup_enabled` from the plain `group_vars` of the box env,
+then from `group_vars/all`; a value set only in a vault file reads as unset.
+
+A plain `bay deploy` (no `--rig`, no `--tags backup`) does not run the backup role, so it
+cannot install the shipping timer. Then the deploy also fails before the Postgres
+container changes when `bay-pitr-ship@<target>.timer` is not active on the box: run
+`bay up` or `bay deploy --rig` first.
+
+### How it works
+
+1. **Postgres writes each WAL file into a spool volume.** The compile adds a managed
+   volume `<project>-walspool` (`<project>-<env>-walspool` outside the primary env),
+   mounted at `/bay-wal`, owned by `pitr_owner`. It adds three server settings to the
+   command of the service:
+
+   ```
+   -c archive_mode=on -c archive_timeout=300
+   -c archive_command=cp %p /bay-wal/.%f.tmp && sync /bay-wal/.%f.tmp && mv -f /bay-wal/.%f.tmp /bay-wal/%f && sync /bay-wal
+   ```
+
+   The command compiles to a list, so `archive_command` reaches Postgres as one
+   argument. Postgres runs it with `/bin/sh`. A file appears under its final name only
+   after the copy is complete. Postgres may reuse a WAL file as soon as the command
+   reports success, so the command first writes the copy to disk (`sync <file>`), then
+   the rename (`sync /bay-wal`). `sync` with file arguments is in GNU coreutils 8.24 and
+   newer (the Debian images) and in busybox (the Alpine images).
+2. **`bay-pitr-ship@<target>.timer` ships the spool every 5 minutes.** It lists only
+   finished WAL files (`<24 hex>`, `<24 hex>.<8 hex>.backup`, `<8 hex>.history`) and
+   stores them in `restic backup` runs of at most 64 files each (tag `wal`,
+   `backup_pitr_ship_batch`). After each good batch it deletes exactly the files of
+   that batch. When restic fails, it deletes nothing more. A lock error gets one retry
+   after `restic unlock`, which removes only stale locks. After 20 minutes
+   (`backup_pitr_ship_budget_seconds`) a run starts no new batch, and the next run goes
+   on. A `.tmp` file older than an hour goes. A run with nothing to ship stores a small
+   proof snapshot (tag `walproof`) once an hour. When Postgres still writes the same WAL
+   file as at the last run (an idle database can leave a few bytes of standby snapshots
+   in it, and `archive_timeout` does not switch for those), the run calls
+   `pg_switch_wal()`, so Postgres archives the file and the next run ships it: a restore
+   to a time after the start of that file needs it. That needs a superuser or `GRANT
+   EXECUTE` on the function; without it the run prints a warning. Each run reads the WAL position and
+   `pg_stat_archiver` of the live Postgres; when that fails, the run fails and
+   `backup.pitr_stale` follows. It writes `<backup dir>/status/<target>.pitr.json`, with
+   the spool size and the free disk share of the Docker data root.
+3. **`bay-pitr-base@<target>.timer` takes a base backup every day** at
+   `pitr_base_hour` UTC: `pg_basebackup -Ft -X none -c spread --max-rate 50M
+   --no-manifest` (`backup_pitr_base_max_rate`), run by restic (`--stdin-from-command`,
+   tag `base`, plus `image:<image>`, `pg:<major version>` and `walseg:<segment size>`,
+   which the restore reads). Right after `pitr` is switched on, the deploy starts one
+   base at once (it does not wait for it), so the restore window opens the same day.
+   It waits up to 60 seconds for Postgres to report `archive_mode = on`; when Postgres
+   is still starting, it prints a warning, and the first base comes at the base hour. A failed or cut-off base stores no
+   snapshot. After a good base it forgets base snapshots older than the window plus one
+   day, and WAL snapshots older than the window plus two days. It does not prune.
+   `pg_basebackup` runs under `timeout` inside the container, 30 minutes below the
+   time limit of the unit (`backup_pitr_base_timeout_seconds`, default 6 hours), so a
+   hang fails the run and sends `backup.pitr_base_failed`.
+4. **`bay-pitr-maintenance@<target>.timer` runs every Sunday**: `restic prune`,
+   `restic check` and a cache cleanup of the PITR repo.
+
+Each target has its own restic repo, next to the dump repo:
+
+```
+s3:<endpoint>/<bucket>/<prefix>/<hostname>/<target>-pitr/
+```
+
+It uses the same restic password. The units run as root, because the spool lies in the
+Docker data root. Scripts: `/usr/local/lib/bay-pitr/`. Credentials:
+`/etc/bay/pitr/<target>.env` (root, 0600). Cache: `/var/cache/bay-pitr/<target>`.
+
+### S3 key
+
+The PITR repos use `backup_pitr_s3_access_key_id` and
+`backup_pitr_s3_secret_access_key`. Both default to the backup key
+(`backup_s3_access_key_id`, `backup_s3_secret_access_key`). To give one box its own
+key, set both in a vault file that applies only to that box: `host_vars/<box>.yml`, or
+the `group_vars` of a group that holds only that box. The key needs read, write, list
+and delete on `<prefix>/<hostname>/`.
+
+### Recovery point, cost and retention
+
+- **Recovery point**: about 10 minutes of changes. Postgres closes a WAL file after 5
+  minutes when something was written (`archive_timeout`), and the shipping runs every
+  5 minutes. An idle database writes no WAL and archives nothing.
+- **WAL volume**: a database with writes archives at least one file of 16 MiB every
+  5 minutes, so up to 288 files a day (about 4.5 GiB before restic compression and
+  deduplication). A busy database archives more.
+- **Base backups**: one full copy of the database each day, deduplicated by restic.
+- **Retention**: bases for `pitr` days plus one, WAL for `pitr` days plus two. The extra
+  day keeps a base that ended before the start of the window, so a time exactly `pitr`
+  days ago still restores. The restore window starts at the end of the oldest base that
+  is still kept.
+- **Cost**: S3 holds `pitr` + 2 days of WAL and `pitr` + 1 base backups (deduplicated).
+  For `pitr = "7d"` and a database that writes all day, that is about 50 to 80 GB
+  stored with the weekly prune: about 2 to 3 USD a month at common S3 prices. Each
+  full restore (a test too) reads the base and the WAL from S3 once: S3 egress costs
+  about 0.09 USD per GB at AWS prices.
+- **S3 calls**: one small restic backup every 5 minutes (one per 64 files of a
+  backlog), one base a day, one prune a
+  week.
+
+### Alerts
+
+| ID | Level | When |
+|----|-------|------|
+| `backup.pitr_stale` | warn | No good shipping run, or a spool file waits, for 15 minutes; or the disk of the spool has less than 10 % free (`backup_pitr_free_min_pct`). The freshness check also sends it when shipping stopped for 30 minutes, the newest base is older than 30 hours, or the last good prune of the weekly maintenance is older than 9 days (`backup_pitr_maint_max_age_days`). |
+| `backup.pitr_archive_failed` | critical | `pg_stat_archiver.failed_count` rose: Postgres could not write to the spool. WAL then piles up in `pg_wal` on the data volume until archiving works again. A new rise within the repeat time sends no second alert. |
+| `backup.pitr_base_failed` | critical | The daily base backup failed. The older bases stay. |
+| `backup.missing` | critical | The freshness check found a PITR timer that is not enabled or not active. |
+
+The shipping run sends one alert when a problem starts, then at most one an hour while
+it stays. The freshness check runs every 6 hours and repeats at most once a day. Logs:
+`journalctl -u bay-pitr-ship@<target>`, `-u bay-pitr-base@<target>`. A deploy waits for a
+running base backup, like for a dump.
+
+### Restore to a point in time
+
+```bash
+bay backup pitr-restore <project> [env] --to 2026-01-31T14:05:00Z [--keep] [--counts]
+```
+
+`--to` is UTC when it has no zone. A fraction of a second stays (up to microseconds), so a time read from `now()` in Postgres restores exactly to it. The command runs on the one box that ships the WAL
+of the project (`--host` when there are several). On that box:
+
+1. It picks the newest base that ended before `--to`, and the proof. Each shipping run
+   reads, at its start, the WAL file that holds the last byte Postgres wrote, and tags
+   its snapshot `cur:<WAL file>@<time>`. The first run that read it at least 10 seconds after
+   `--to` names the WAL file S: every commit up to `--to` is in S or an older file. A
+   run with nothing to ship stores a small proof snapshot (tag `walproof`) once an hour,
+   so an idle database can prove a time too. So the restore proves its coverage by WAL
+   position, not by the time a file was archived. When nothing proves `--to` yet, the
+   error names the latest time that the archive can prove.
+2. It checks that the box has the disk (the base times 1.25, plus the bytes of the
+   WAL snapshots up to an hour after the proof, plus 2 GiB) and the memory (`pitr_restore_memory_mb`, 1024) first. It restores the base
+   (`tar --numeric-owner`) and the WAL snapshots from the base on, oldest first, into two
+   new volumes, `bay-restore-test-pitr-<target>-<time>-data` and `-wal`. It stops once
+   S is there. There is no upper time limit: a backlog that ships hours late after an
+   outage still counts. It uses a restic cache of its own, removed at the end, also
+   when the restore stops before it starts (no base, no proof, too little disk).
+3. It checks the WAL: no gap from the first file of the base through S, on the one
+   timeline of the base. Then it removes every file after S and every file of another
+   timeline, so no replay can go past S. Else it stops and names the problem.
+4. It starts a scratch Postgres from the image recorded on the base (tag `image:`; the
+   current image with a warning when the base has none), with no network and no port,
+   a memory limit of `pitr_restore_memory_mb`, `shared_buffers=256MB`, `autovacuum=off`,
+   `archive_mode=off`, `recovery_target_timeline=current` (the timeline of the base; it
+   needs no `.history` file, which a base on timeline 2 or later may lack),
+   `recovery.signal`, `restore_command = cp /restore-wal/%f %p`,
+   `recovery_target_time = --to` and `recovery_target_action = promote`. When the WAL
+   up to S holds no commit after `--to`, Postgres stops with "recovery ended before
+   configured recovery target was reached". Step 3 proved that the WAL is complete
+   through S, so the command starts it again without the target time and replays the
+   same files. Then it checks where the replay ended (`pg_last_wal_replay_lsn()`): in a
+   WAL file from the first one of the base through S when the target time was reached,
+   in S itself after the second start. Else it stops: WAL was missing or not read.
+   When the base was taken with another Postgres major version (tag `pg:`) than the
+   image runs, it warns first.
+5. It prints the replay LSN and the time of the last replayed transaction. With
+   `--counts` it also counts the tables and rows of each database (this reads every
+   table). It reads them as the bootstrap superuser of the scratch copy (the socket
+   inside the container trusts local connections). A count that fails is a warning:
+   the restore itself worked. Then it removes the container (`docker rm -f -v`) and
+   both volumes, also on a failure. With `--keep` they stay for 24 hours
+   (`restore_keep_hours`); read them with `docker exec -it <container> psql -U <user>`.
+
+The live container, its volumes and the spool are never touched: every name the restore
+makes starts with `bay-restore-test-pitr-`. To bring the data back into the live
+database, dump it from the kept container and restore it, as for a scratch restore.
+
+A `--to` before the end of the oldest base stops with "no base backup ended before the
+target time". A `--to` with no shipping run after it that recorded the WAL position stops with
+"nothing proves that the archive holds the target". A `--to` whose WAL file S is not
+archived yet stops too. Wait for the next shipping run (every 5 minutes) and the next
+archive (up to 5 minutes after a write), or pick an earlier time.
+
+### Limits
+
+- **One timeline.** A restore follows the WAL on the timeline of its base only. When
+  the database was promoted (a new timeline) between the base and `--to`, the restore
+  stops and says so. Pick a time after the next base backup.
+- **One tablespace.** `pg_basebackup -Ft -D -` writes one tar stream, so a database with
+  more tablespaces cannot have `pitr`.
+- **Switching it on or off restarts Postgres once.** `bay plan` shows that as its own
+  step, risk shared, verdict `approve`. No data is at risk. A change of only `pitr`
+  days or `pitr_base_hour` restarts nothing. Fewer `pitr` days is a step of its own,
+  risk shared, verdict `approve`: the next base backup run deletes the older history.
+- **One `pitr` service per project**, because the spool volume is named after the
+  project. It needs `method = "pg_dump"`. The command may not set
+  `archive_mode`, `archive_command`, `archive_timeout`, `archive_library` or
+  `wal_level = minimal`. No other mount may use `/bay-wal` or the volume name
+  `walspool`.
+- **The database user** of the base backup and of the archiver check is `pitr_user`,
+  else `POSTGRES_USER` from `[env]`, else `postgres`. It needs the superuser or the
+  `REPLICATION` right. A user that is not a superuser also needs
+  `GRANT EXECUTE ON FUNCTION pg_switch_wal() TO <user>;`: the shipping run switches out
+  the WAL file of an idle database with it. Without it the run writes `switch_error`
+  into the state file. A `POSTGRES_USER` that comes from a secret is not seen: set
+  `pitr_user` then.
+- **Removing `pitr`** switches archiving off and removes the units. The restic repo and
+  the spool volume stay; remove them by hand.
+- `bay backup status` does not show PITR yet. On the box, read the state files
+  `<backup dir>/status/<target>.pitr.json` (last shipping run, spool count, oldest
+  spool file, archiver failures) `<target>.pitr-base.json` (last base backup) and `<target>.pitr-maint.json` (last good prune).
+
+The `bayd_pitr_wal_*` helpers of Bay v3 were removed. They ran the Postgres
+`archive_command` on the host, which a Postgres in a container cannot call.
 
 ## Rig infrastructure: Headscale
 
@@ -424,7 +655,7 @@ Retention runs after each successful backup. If pruning fails, the backup is sti
 
 ## CLI commands
 
-`bay backup --help` is the command reference (list, run, restore, restore-test, status, check — each subcommand's `--help` carries examples).
+`bay backup --help` is the command reference (list, run, restore, restore-test, pitr-restore, status, check — each subcommand's `--help` carries examples).
 
 ## Restore
 
@@ -623,6 +854,8 @@ s3:<endpoint>/<bucket>/<prefix>/<hostname>/<accessory-name>/
 The default prefix is `backups`, so a typical path looks like `s3:s3.eu-central-1.amazonaws.com/bay-ss/backups/web01/postgres/`. This keeps backup data separated from other objects in the same bucket.
 
 This provides independent locking, independent retention, and failure isolation — a corrupted repo affects only one accessory.
+
+A target with `pitr` has a second repo, `<accessory-name>-pitr/`, for its WAL and base backups (see [Continuous WAL archiving](#continuous-wal-archiving-for-postgres-pitr)).
 
 ## Defaults
 

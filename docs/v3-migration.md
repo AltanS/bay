@@ -12,7 +12,7 @@ Bay v3 introduces `bayd`, a lightweight host reconciliation daemon that applies 
   - [Phase 2: Key Provisioning and Passive `bayd` Installation](#phase-2-key-provisioning-and-passive-bayd-installation)
   - [Phase 3: Read-Only Zero-Restart Adoption Verification](#phase-3-read-only-zero-restart-adoption-verification)
   - [Phase 4: Zero-Downtime Box Cutover](#phase-4-zero-downtime-box-cutover)
-  - [Phase 5: Traefik Provider Switch and Optional Postgres WAL PITR](#phase-5-traefik-provider-switch-and-optional-postgres-wal-pitr)
+  - [Phase 5: Traefik Provider Switch](#phase-5-traefik-provider-switch)
 - [Per-Box Secret Migration](#per-box-secret-migration)
 - [Webhook Handoff (`bay-webhook` + `rebuild.sh` to `bayd`)](#webhook-handoff-bay-webhook--rebuildsh-to-bayd)
 - [Rollback at Every Phase](#rollback-at-every-phase)
@@ -144,20 +144,15 @@ Check fleet status:
 bay migrate status
 ```
 
-### Phase 5: Traefik Provider Switch and Optional Postgres WAL PITR
+### Phase 5: Traefik Provider Switch
 
 After the box has run cleanly on `bayd` through at least one routine deploy:
 
 1. **Traefik HTTP provider (optional phase-2 toggle)**: Set `bayd_traefik_provider_enabled: true` in `host_vars/eu2.yml` and run `bay deploy --limit eu2 --tags bayd`. This renders `dynamic/bayd-provider.yml` pointing Traefik v3 to `http://<bayd_bind_ip>:9443/v1/traefik/config` so cross-box HA and multi-replica routes update dynamically without container restarts.
-2. **Postgres continuous WAL archiving (optional)**: For boxes running PostgreSQL, enable PITR helpers:
-
-```yaml
-bayd_pitr_wal_enabled: true
-bayd_pitr_wal_bucket: "backups-example"
-bayd_pitr_wal_prefix: "wal/eu2"
-```
-
-This installs `/usr/local/bin/bay-pg-wal-archive.sh` (for `archive_command`) and `/usr/local/bin/bay-pg-pitr-restore.sh` (for staging point-in-time recovery into an isolated directory without touching live `PGDATA`).
+Postgres continuous WAL archiving is not a `bayd` setting. It is a key of the
+database backup in `bay.toml` (`pitr`), see [backups.md](backups.md#continuous-wal-archiving-for-postgres-pitr).
+The old `bayd_pitr_wal_*` helpers were removed: they ran `archive_command` on the host, which a
+Postgres in a container cannot call.
 
 ## Per-Box Secret Migration
 

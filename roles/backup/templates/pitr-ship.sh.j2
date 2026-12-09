@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# {{ ansible_managed }}
+# bay-pitr-ship for {{ t.name | to_json }}: ship the WAL that Postgres archived.
+#
+# Postgres copies each finished WAL file into the spool volume
+# (archive_command: cp to /bay-wal/.<name>.tmp, then mv to /bay-wal/<name>).
+# Every 5 minutes this script (bay-pitr-ship@<target>.timer, as root: the
+# volume lies in the Docker data root) lists the COMPLETE files of the spool
+# and stores them in restic snapshots (tag wal) of at most
+# backup_pitr_ship_batch files each. Only when restic exits 0 for a batch does
+# it delete exactly the files of that batch. A failed batch deletes nothing:
+# the next run ships the same files again. A lock error (exit 11) gets one
+# retry after restic unlock (stale locks only). A .tmp file is never shipped;
+# one older than an hour is deleted (Postgres copies the file again).
+#
+# The proof of coverage: before it lists the spool, each run reads the clock
+# of Postgres (rounded down to the second) and then the WAL file that holds
+# the last byte Postgres wrote (the position minus one: at a segment boundary
+# that is the full file before it, not the empty one after it), and tags its
+# snapshots cur:<WAL file>@<epoch>. Every commit before that time is in that
+# file or an older one, so `bay backup pitr-restore` restores up to that file
+# and no further. A run with nothing to ship stores a small proof snapshot (tag
+# walproof) once per backup_pitr_proof_seconds, so an idle database can prove
+# a time too. When Postgres still writes the same WAL file as at the last run
+# (an idle database: only standby snapshots, which archive_timeout does not
+# switch out), the run switches to a new WAL file (pg_switch_wal), so that
+# Postgres archives it and the next run ships it. A failed read of Postgres (the position or pg_stat_archiver)
+# fails the run: the files still ship, without a tag, and no success time is
+# recorded.
+#
+# Each run writes the state file <status dir>/<target>.pitr.json (read by the
+# freshness check and by people): last_success, last_proof, shipped,
+# spool_count, spool_bytes, oldest_spool_age_s, free_disk_pct and the archiver
+# counters of pg_stat_archiver.
+#
+# Alerts, each at most once per backup_pitr_alert_repeat_minutes while it lasts:
+#   backup.pitr_stale           no successful run, or a spool file waiting, for
+#                               backup_pitr_stale_seconds (15 minutes), or less
+#                               than backup_pitr_free_min_pct (10 %) free disk
+#                               where the spool lies
+#   backup.pitr_archive_failed  pg_stat_archiver failed_count rose since the
+#                               last run: Postgres cannot write the spool, and
+#                               WAL piles up in pg_wal
+#
+# Cost: one docker volume inspect, one find, two docker exec psql per run, one
+# restic backup (a few S3 PUTs) per batch when there are files, and one tiny
+# proof snapshot an hour when there are none.
+
+set -uo pipefail
+
+TARGET={{ t.name | quote }}
+VOLUME={{ t.volume | quote }}
+CONTAINER={{ t.container | quote }}
+DB_USER={{ t.db_user | quote }}
+RESTIC={{ backup_restic_bin | quote }}
+ENV_FILE={{ (backup_pitr_env_dir ~ '/' ~ t.name ~ '.env') | quote }}
+STATUS_DIR={{ backup_status_dir | quote }}
+STATE="${STATUS_DIR}/${TARGET}.pitr.json"
+LOCK_FILE={{ (backup_pitr_run_dir ~ '/' ~ t.name ~ '.ship.lock') | quote }}
+RESTIC_HOST={{ backup_pitr_restic_host | quote }}
+RETRY_LOCK={{ backup_pitr_ship_retry_lock | quote }}
+STALE_SECS={{ backup_pitr_stale_seconds | int }}
+REPEAT_SECS=$(( {{ backup_pitr_alert_repeat_minutes | int }} * 60 ))
+BATCH={{ backup_pitr_ship_batch | int }}
+BUDGET_SECS={{ backup_pitr_ship_budget_seconds | int }}
+PROOF_SECS={{ backup_pitr_proof_seconds | int }}
+FREE_MIN_PCT={{ backup_pitr_free_min_pct | int }}
+PROOF_DIR={{ (backup_pitr_run_dir ~ '/proof') | quote }}
+PROOF_FILE="${PROOF_DIR}/${TARGET}.walproof"
+export RESTIC_CACHE_DIR={{ (backup_pitr_cache_dir ~ '/' ~ t.name) | quote }}
+
+BAY_ALERT_HEADER={{ docker_monitor_alert_header | default('') | quote }}
+BAY_ALERT_FOOTER={{ docker_monitor_alert_footer | default('') | quote }}
+
+{% include '_notify.sh.j2' %}
+
+# One run at a time. A run that finds the lock held leaves: the next timer
+# tick comes in 5 minutes.
+mkdir -p "$(dirname "$LOCK_FILE")"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "bay-pitr-ship: ${TARGET}: the previous run still holds the lock"
+  exit 0
+fi
+
+now=$(date +%s)
+LIST=$(mktemp)
+trap 'rm -f "$LIST"' EXIT
+
+# is_wal <name>: a complete file that Postgres archived. Never .<name>.tmp.
+is_wal() {
+  [[ "$1" =~ ^[0-9A-F]{24}$ ]] \
+    || [[ "$1" =~ ^[0-9A-F]{24}\.[0-9A-F]{8}\.backup$ ]] \
+    || [[ "$1" =~ ^[0-9A-F]{8}\.history$ ]]
+}
+
+num() { [[ "${1:-}" =~ ^[0-9]{1,12}$ ]] && printf '%s' "$1" || printf '%s' "${2:-0}"; }
+
+# ── The last run ────────────────────────────────────────────────────────
+prev_success=0
+prev_proof=0
+first_seen=$now
+prev_failed=""
+prev_cur=""
+if [ -r "$STATE" ]; then
+  prev_cur=$(jq -r '.cur_wal // empty' "$STATE" 2>/dev/null)
+  [[ "$prev_cur" =~ ^[0-9A-F]{24}$ ]] || prev_cur=""
+  prev_success=$(num "$(jq -r '.last_success // 0' "$STATE" 2>/dev/null)")
+  prev_proof=$(num "$(jq -r '.last_proof // 0' "$STATE" 2>/dev/null)")
+  first_seen=$(num "$(jq -r '.first_seen // empty' "$STATE" 2>/dev/null)" "$now")
+  prev_failed=$(jq -r '.archiver.failed_count // empty' "$STATE" 2>/dev/null)
+  [[ "$prev_failed" =~ ^[0-9]{1,12}$ ]] || prev_failed=""
+fi
+
+# ── The WAL position at the start of this run ───────────────────────────
+# The time first, the position after it: the position covers the time. A
+# failed read is an error of the run (the files still ship, without a tag).
+# WAL_SQL: f = the WAL file of the last byte written (pg_walfile_name gives
+# the timeline, the position gives the segment), open = the position is
+# inside that file (Postgres still writes it). The position query returns
+# "<file> open" or "<file> closed", so the run knows without another query
+# whether a switch is needed: a user with only REPLICATION cannot call
+# pg_switch_wal at all, also not with a WHERE that matches no row.
+WAL_SQL="SELECT substr(pg_walfile_name(l), 1, 8) || lpad(upper(to_hex(div(n, p)::bigint)), 8, '0') || lpad(upper(to_hex(mod(n, p)::bigint)), 8, '0') AS f, mod(l - '0/0'::pg_lsn, s) > 0 AS open FROM (SELECT l, s, div((l - '0/0'::pg_lsn) - 1, s) AS n, div(4294967296, s) AS p FROM pg_current_wal_lsn() AS l, (SELECT setting::numeric AS s FROM pg_settings WHERE name = 'wal_segment_size') AS z) AS q"
+cur_tag=""
+cur_seg=""
+cur_open=""
+read_error=""
+pos=$(docker exec "$CONTAINER" psql -X -qAt -U "$DB_USER" -d postgres \
+  -c "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint" \
+  -c "SELECT f || CASE WHEN open THEN ' open' ELSE ' closed' END FROM (${WAL_SQL}) AS w" 2>/dev/null) || pos=""
+if [[ "$pos" =~ ^([0-9]{9,11})$'\n'([0-9A-F]{24})( (open|closed))?$ ]]; then
+  cur_seg=${BASH_REMATCH[2]}
+  [ "${BASH_REMATCH[4]}" = open ] && cur_open=1
+  cur_tag="cur:${BASH_REMATCH[2]}@${BASH_REMATCH[1]}"
+else
+  read_error="could not read the WAL position from Postgres (docker exec psql as ${DB_USER})"
+  echo "WARNING: bay-pitr-ship: ${TARGET}: ${read_error}; this run proves no restore time" >&2
+fi
+
+# ── Ship ────────────────────────────────────────────────────────────────
+error=""
+ok=0
+shipped=0
+batches=0
+mp=""
+if [ -r "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+else
+  error="the restic environment ${ENV_FILE} is not readable"
+fi
+
+if [ -z "$error" ]; then
+  mp=$(docker volume inspect --format '{{ '{{' }}.Mountpoint{{ '}}' }}' "$VOLUME" 2>/dev/null) || mp=""
+  if [ -z "$mp" ] || [ ! -d "$mp" ]; then
+    error="the spool volume ${VOLUME} is not on this host"
+    mp=""
+  fi
+fi
+
+# A .<name>.tmp that archive_command left behind (Postgres stopped during the
+# copy) is never shipped; one older than an hour goes. Postgres copies the
+# file again on its next try.
+if [ -n "$mp" ]; then
+  find "$mp" -maxdepth 1 -type f -name '.*.tmp' -mmin +60 -print -delete 2>/dev/null \
+    | sed 's/^/bay-pitr-ship: removed a stale temporary file: /' || true
+fi
+
+# restic_backup <restic backup args...>: one retry after a lock error (exit
+# 11), after restic unlock (which removes only stale locks).
+restic_backup() {
+  local rc=0
+  "$RESTIC" backup "$@" --host "$RESTIC_HOST" --retry-lock "$RETRY_LOCK" --quiet || rc=$?
+  if [ "$rc" -eq 11 ]; then
+    echo "bay-pitr-ship: ${TARGET}: the repo is locked; removing stale locks and trying once more" >&2
+    "$RESTIC" unlock >&2 || true
+    rc=0
+    "$RESTIC" backup "$@" --host "$RESTIC_HOST" --retry-lock "$RETRY_LOCK" --quiet || rc=$?
+  fi
+  return "$rc"
+}
+
+files=()
+nfiles=0
+if [ -z "$error" ]; then
+  while IFS= read -r -d '' f; do
+    if is_wal "${f##*/}"; then
+      files+=("$f")
+      nfiles=$((nfiles + 1))
+    fi
+  done < <(find "$mp" -maxdepth 1 -type f -print0 2>/dev/null | LC_ALL=C sort -z)
+  # Batches of at most BATCH files, oldest name first: a backlog after an
+  # outage ships in steps, and each batch is deleted only after its own
+  # snapshot. The run stops starting batches after BUDGET_SECS, below the
+  # time limit of the unit; the next run goes on.
+  i=0
+  while [ "$i" -lt "$nfiles" ]; do
+    if [ $(( $(date +%s) - now )) -ge "$BUDGET_SECS" ]; then
+      echo "bay-pitr-ship: ${TARGET}: time budget used, $((nfiles - i)) file(s) wait for the next run"
+      break
+    fi
+    nb=$(( nfiles - i < BATCH ? nfiles - i : BATCH ))
+    batch=("${files[@]:i:nb}")
+    printf '%s\n' "${batch[@]}" > "$LIST"
+    rc=0
+    restic_backup --files-from-verbatim "$LIST" --tag wal --tag "$TARGET" \
+      ${cur_tag:+--tag "$cur_tag"} || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      # Exit 3 also stored a snapshot, but without every file: delete nothing.
+      error="restic backup failed with exit code ${rc}"
+      break
+    fi
+    # Exactly the files this snapshot holds. A file that arrived after the
+    # listing stays for the next run.
+    rm -f -- "${batch[@]}"
+    shipped=$((shipped + nb))
+    batches=$((batches + 1))
+    i=$((i + nb))
+  done
+  [ "$shipped" -gt 0 ] && echo "bay-pitr-ship: ${TARGET}: shipped ${shipped} file(s) in ${batches} snapshot(s)"
+fi
+
+# ── The proof of an idle database ──────────────────────────────────────
+# A run with nothing to ship stores no WAL snapshot, so no position tag: an
+# idle database could prove no time. Once per PROOF_SECS such a run stores a
+# small snapshot (tag walproof) of a file with the WAL file name.
+last_proof=$prev_proof
+[ "$shipped" -gt 0 ] && [ -n "$cur_tag" ] && last_proof=$now
+if [ -z "$error" ] && [ "$nfiles" -eq 0 ] && [ -n "$cur_tag" ] \
+   && [ $((now - prev_proof)) -ge "$PROOF_SECS" ]; then
+  mkdir -p "$PROOF_DIR"
+  printf '%s\n' "$cur_seg" > "$PROOF_FILE"
+  rc=0
+  restic_backup --tag walproof --tag "$TARGET" --tag "$cur_tag" "$PROOF_FILE" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    last_proof=$now
+  else
+    error="restic backup of the proof snapshot failed with exit code ${rc}"
+  fi
+fi
+
+# ── An open WAL file that does not move ────────────────────────────────
+# A restore to any time after this run needs the file that its tag names.
+# When Postgres still writes the same file as at the last run, archive_timeout
+# did not switch it out in 5 minutes: it holds no commit, only standby
+# snapshots of an idle database (or archive_timeout is off), and it would
+# never be archived. Switch it out, so Postgres archives it and the next run
+# ships it. A database that writes switches by itself. Only when the position
+# read says the file is still open: pg_switch_wal needs a superuser or GRANT
+# EXECUTE, and a failure goes into the state file (switch_error).
+switch_error=""
+if [ -n "$cur_seg" ] && [ -n "$cur_open" ] && [ "$cur_seg" = "$prev_cur" ]; then
+  if sw_out=$(docker exec "$CONTAINER" psql -X -qAt -U "$DB_USER" -d postgres \
+       -c "SELECT pg_switch_wal()" 2>&1); then
+    echo "bay-pitr-ship: ${TARGET}: switched out the idle WAL file ${cur_seg} (open since the last run)"
+  else
+    switch_error="could not switch out the idle WAL file ${cur_seg}: $(printf '%s' "$sw_out" | tr '\n' ' ' | cut -c1-200). pg_switch_wal needs a superuser or GRANT EXECUTE ON FUNCTION pg_switch_wal() TO ${DB_USER}; a restore to a time after the start of that file waits until Postgres archives it"
+    echo "WARNING: bay-pitr-ship: ${TARGET}: ${switch_error}" >&2
+  fi
+fi
+[ -z "$error" ] && ok=1
+
+# ── What waits in the spool now ─────────────────────────────────────────
+spool_count=0
+spool_bytes=0
+oldest=0
+free_pct=""
+if [ -n "$mp" ]; then
+  while IFS=' ' read -r -d '' mtime size name; do
+    is_wal "$name" || continue
+    spool_count=$((spool_count + 1))
+    spool_bytes=$((spool_bytes + size))
+    mtime=${mtime%%.*}
+    if [ "$oldest" -eq 0 ] || [ "$mtime" -lt "$oldest" ]; then oldest=$mtime; fi
+  done < <(find "$mp" -maxdepth 1 -type f -printf '%T@ %s %f\0' 2>/dev/null)
+  # The spool lies in the Docker data root: its free share of the disk.
+  free_pct=$(df -P "$mp" 2>/dev/null | awk 'NR == 2 && $2 > 0 { printf "%d", $4 * 100 / $2 }') || free_pct=""
+  [[ "$free_pct" =~ ^[0-9]{1,3}$ ]] || free_pct=""
+fi
+oldest_age=0
+[ "$oldest" -gt 0 ] && oldest_age=$((now - oldest))
+
+# ── The archiver of Postgres ────────────────────────────────────────────
+failed=""
+last_failed=""
+archived=""
+arch=$(docker exec "$CONTAINER" psql -X -qAt -U "$DB_USER" -d postgres -c \
+  "SELECT failed_count || ' ' || coalesce(extract(epoch FROM last_failed_time)::bigint, 0) || ' ' || archived_count FROM pg_stat_archiver" \
+  2>/dev/null) || arch=""
+if [[ "$arch" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
+  failed=${BASH_REMATCH[1]}
+  last_failed=${BASH_REMATCH[2]}
+  archived=${BASH_REMATCH[3]}
+elif [ -z "$read_error" ]; then
+  read_error="could not read pg_stat_archiver from Postgres (docker exec psql as ${DB_USER})"
+fi
+
+# A failed read of Postgres fails the run: no success time, so
+# backup.pitr_stale follows after STALE_SECS, with this error.
+if [ -n "$read_error" ] && [ -z "$error" ]; then
+  error=$read_error
+  ok=0
+fi
+
+# ── State file ──────────────────────────────────────────────────────────
+last_success=$prev_success
+[ "$ok" -eq 1 ] && last_success=$now
+mkdir -p "$STATUS_DIR"
+tmp=$(mktemp "${STATUS_DIR}/.${TARGET}.pitr.XXXXXX") && {
+  jq -n \
+    --argjson at "$now" --argjson first_seen "$first_seen" \
+    --argjson last_success "$last_success" --argjson shipped "$shipped" \
+    --argjson spool_count "$spool_count" --argjson oldest "$oldest_age" \
+    --argjson spool_bytes "$spool_bytes" --argjson last_proof "$last_proof" \
+    --arg free_pct "$free_pct" \
+    --arg failed "$failed" --arg last_failed "$last_failed" --arg archived "$archived" \
+    --arg error "$error" --arg cur "$cur_seg" --arg switch_error "$switch_error" \
+    '{at: $at, first_seen: $first_seen, last_success: $last_success, shipped: $shipped,
+      spool_count: $spool_count, spool_bytes: $spool_bytes, oldest_spool_age_s: $oldest,
+      free_disk_pct: (if $free_pct == "" then null else ($free_pct | tonumber) end),
+      last_proof: $last_proof,
+      cur_wal: (if $cur == "" then null else $cur end),
+      switch_error: (if $switch_error == "" then null else $switch_error end),
+      archiver: (if $failed == "" then null else
+        {failed_count: ($failed | tonumber), last_failed_time: ($last_failed | tonumber),
+         archived_count: ($archived | tonumber)} end),
+      error: (if $error == "" then null else $error end)}' > "$tmp" \
+    && chmod 0644 "$tmp" && mv -f "$tmp" "$STATE"
+} || echo "WARNING: could not write ${STATE}" >&2
+
+# ── Alerts ──────────────────────────────────────────────────────────────
+# due <key>: no alert for this key within REPEAT_SECS. The file holds one
+# epoch, read with a strict regex and never sourced.
+due() {
+  local f="${STATUS_DIR}/.alerted-${TARGET}.$1" last=""
+  [ -f "$f" ] && last=$(head -n 1 "$f" 2>/dev/null)
+  [[ "$last" =~ ^[0-9]{1,12}$ ]] || return 0
+  [ $((now - last)) -ge "$REPEAT_SECS" ]
+}
+mark() { printf '%s\n' "$now" > "${STATUS_DIR}/.alerted-${TARGET}.$1"; }
+clear_mark() { rm -f "${STATUS_DIR}/.alerted-${TARGET}.$1"; }
+
+since=$last_success
+[ "$since" -gt 0 ] || since=$first_seen
+why=""
+if [ $((now - since)) -ge "$STALE_SECS" ]; then
+  why="no successful shipping for $(( (now - since) / 60 )) minutes${error:+ (${error})}"
+elif [ "$oldest_age" -ge "$STALE_SECS" ]; then
+  why="the oldest WAL file waits in the spool for $((oldest_age / 60)) minutes"
+fi
+if [ -n "$free_pct" ] && [ "$free_pct" -lt "$FREE_MIN_PCT" ]; then
+  why="${why:+${why}; }the disk of the spool (the Docker data root) has only ${free_pct}% free"
+fi
+if [ -n "$why" ]; then
+  # Every run says it in the journal, also when the alert is rate limited or
+  # the host has no alert recipient.
+  echo "WARNING: bay-pitr-ship: ${TARGET}: shipping behind: ${why}" >&2
+  if due pitr-stale; then
+    bay_notify backup.pitr_stale "<b>WAL shipping behind</b>
+Target: <code>$(bay_html_escape "${TARGET}")</code>
+Host: <code>${BAY_HOST}</code>
+Problem: <code>$(bay_html_escape "${why}")</code>
+Spool: ${spool_count} file(s) waiting. A restore can reach only the WAL that was shipped. See <code>journalctl -u bay-pitr-ship@$(bay_html_escape "${TARGET}")</code>."
+    mark pitr-stale
+  fi
+else
+  clear_mark pitr-stale
+fi
+
+if [ -n "$failed" ] && [ -n "$prev_failed" ] && [ "$failed" -gt "$prev_failed" ]; then
+  echo "WARNING: bay-pitr-ship: ${TARGET}: Postgres failed to archive $((failed - prev_failed)) time(s) since the last check (failed_count ${failed}); see docker logs ${CONTAINER}" >&2
+  if due pitr-archive; then
+    bay_notify backup.pitr_archive_failed "<b>WAL archiving failed</b>
+Target: <code>$(bay_html_escape "${TARGET}")</code>
+Host: <code>${BAY_HOST}</code>
+Postgres failed to archive $((failed - prev_failed)) time(s) since the last check (failed_count ${failed}). WAL stays in pg_wal until archiving works, and the disk fills. See <code>docker logs $(bay_html_escape "${CONTAINER}")</code>."
+    mark pitr-archive
+  fi
+fi
+# The archive mark is not cleared when failed_count stays: it runs out after
+# REPEAT_SECS (due), so a failure that comes back soon does not page again.
+
+if [ -n "$error" ]; then
+  echo "ERROR: bay-pitr-ship: ${TARGET}: ${error}" >&2
+  exit 1
+fi
+exit 0

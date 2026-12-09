@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Bay PITR repo maintenance for %i
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-{{ alert_env_path | default('/etc/bay/alert.env') }}
+ExecStart={{ backup_pitr_dir }}/maintenance-%i.sh
+Nice=15
+IOSchedulingClass=idle
