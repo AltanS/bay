@@ -8,6 +8,7 @@ command also finds the fleet you stand in.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -478,4 +479,46 @@ def ls() -> None:
         # soft_wrap: Rich would word-wrap a long path with real newlines, which breaks
         # copy-paste and scripts. One logical line leaves the display to the terminal.
         console.console.print(f"  {row['name']}  {where}{mark}", soft_wrap=True, markup=False)
+
+
+@app.command("validate")
+def validate(
+    path: Annotated[
+        Path,
+        typer.Argument(help="The bay.fleet.toml file to check."),
+    ] = Path(FLEET_FILE),
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help='Print {"ok": bool, "violations": [{"path", "message", ...}]}.',
+        ),
+    ] = False,
+) -> None:
+    """Check a standalone bay.fleet.toml file; print one line per violation.
+
+    Reads only that file: no fleet checkout, inventory, vault or network.
+    Exit 0 and no output when the file is valid; otherwise one line per
+    violation and exit 1.
+
+    Examples:
+
+        bay fleet validate
+        bay fleet validate path/to/bay.fleet.toml --json
+    """
+    from bay_cli import fleet as _fleet
+
+    violations = _fleet.validate_fleet_file(path)
+    if console.want_json(json_output):
+        typer.echo(
+            json.dumps(
+                {"ok": not violations, "violations": [v.to_dict() for v in violations]},
+                indent=2,
+            )
+        )
+    else:
+        for v in violations:
+            typer.echo(str(v))
+    if violations:
+        raise typer.Exit(1)
 

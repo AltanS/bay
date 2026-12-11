@@ -227,9 +227,17 @@ def validate_fleet(doc: dict[str, Any]) -> list[Violation]:
     """Every violation in a parsed bay.fleet.toml, sorted."""
     found = set(bay_toml.schema_violations_for(doc, FLEET_SCHEMA_PATH))
     boxes = doc.get("boxes") if isinstance(doc.get("boxes"), dict) else {}
+    box_names = tuple(sorted(boxes)) if boxes else None
     default_box = doc.get("default_box")
     if isinstance(default_box, str) and boxes and default_box not in boxes:
-        found.add(Violation("default_box", f"there is no [boxes.{default_box}]"))
+        found.add(
+            Violation(
+                "default_box",
+                f"there is no [boxes.{default_box}]",
+                validator="rule",
+                allowed=box_names,
+            )
+        )
     raw_resources = doc.get("resources")
     resources: dict[str, Any] = raw_resources if isinstance(raw_resources, dict) else {}
     for key, res in resources.items():
@@ -238,10 +246,77 @@ def validate_fleet(doc: dict[str, Any]) -> list[Violation]:
         placed = res.get("box", default_box)
         for box in placed if isinstance(placed, list) else [placed]:
             if isinstance(box, str) and boxes and box not in boxes:
-                found.add(Violation(f"resources.{key}.box", f"there is no [boxes.{box}]"))
+                found.add(
+                    Violation(
+                        f"resources.{key}.box",
+                        f"there is no [boxes.{box}]",
+                        validator="rule",
+                        allowed=box_names,
+                    )
+                )
         if "expose" in res and "port" not in res:
-            found.add(Violation(f"resources.{key}.port", "is required when expose is set"))
+            found.add(
+                Violation(
+                    f"resources.{key}.port",
+                    "is required when expose is set",
+                    validator="rule",
+                )
+            )
     return sorted(found)
+
+
+def validate_fleet_file(path: str | Path) -> list[Violation]:
+    """Load and validate one standalone bay.fleet.toml file."""
+    try:
+        doc = bay_toml.load(path)
+    except bay_toml.BayTomlError as exc:
+        return [Violation(str(path), str(exc), validator=exc.kind)]
+    problems = list(validate_fleet(doc))
+    found = fleet_format(doc)
+    if found > FLEET_FORMAT:
+        problems.append(
+            Violation(
+                "format",
+                f"is {found}, but this Bay knows formats up to {FLEET_FORMAT}; "
+                "run `bay self update`",
+                validator="maximum",
+                expected=f"<= {FLEET_FORMAT}",
+            )
+        )
+    boxes = doc.get("boxes") if isinstance(doc.get("boxes"), dict) else {}
+    box_names = tuple(sorted(boxes)) if boxes else None
+    raw_tailnet = doc.get("tailnet")
+    if isinstance(raw_tailnet, dict):
+        ingress_box = raw_tailnet.get("ingress_box")
+        if isinstance(ingress_box, str) and boxes and ingress_box not in boxes:
+            problems.append(
+                Violation(
+                    "tailnet.ingress_box",
+                    f"there is no [boxes.{ingress_box}]",
+                    validator="rule",
+                    allowed=box_names,
+                )
+            )
+        routes = raw_tailnet.get("routes")
+        if isinstance(routes, dict) and routes:
+            if not ingress_box:
+                problems.append(
+                    Violation(
+                        "tailnet.ingress_box",
+                        "is required when [tailnet.routes] is set",
+                        validator="rule",
+                        allowed=box_names,
+                    )
+                )
+            if not raw_tailnet.get("cert_domain"):
+                problems.append(
+                    Violation(
+                        "tailnet.cert_domain",
+                        "is required when [tailnet.routes] is set",
+                        validator="rule",
+                    )
+                )
+    return sorted(set(problems))
 
 
 def load_fleet_file(fleet_root: Path) -> dict[str, Any]:

@@ -121,6 +121,7 @@ QUIET_VERBS: frozenset[str] = frozenset(
         "fleet ls",
         "fleet link",
         "fleet status",
+        "fleet validate",
         "secret missing",
         "route ls",
         "alerts list",

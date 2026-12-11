@@ -193,6 +193,7 @@ to reproduce it. The flags that change what a command *means*:
 - `bay fleet pull` — Fetch and fast-forward the fleet. Never merges: a diverged fleet refuses.
 - `bay fleet push` — Push the fleet. When the remote moved: git pull --rebase once, then push again.
 - `bay fleet status` — Show the fleet checkout against its remote. Exit 0 when in sync and clean, else 41.
+- `bay fleet validate [path]` — Check a standalone bay.fleet.toml file; print one line per violation.
 - `bay self` — Show or change the Bay version installed on this machine.
 - `bay self update` — Move this machine to the newest Bay release, or to the tag given by --to.
 - `bay self version` — Print the installed Bay version and where the checkout lives.

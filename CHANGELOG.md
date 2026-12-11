@@ -8,6 +8,20 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [3.4.0] - 2026-12-11
+
+### Added
+- **Per-release JSON Schema publishing.** Every release now attaches `bay_toml.schema.json` and `bay_fleet.schema.json` to the GitHub Release (`scripts/release.sh`), and the GitHub Pages docs builder (`scripts/build_docs_site.py`, `.github/workflows/docs.yml`) publishes both schemas plus a SHA-256 `manifest.json` under `schemas/vX.Y.Z/` and `schemas/latest/`.
+- **Standalone `bay fleet validate [path] [--json]`.** Validates a single `bay.fleet.toml` file with no fleet checkout, inventory, vault, or network access. Exits 0 silently on valid files, prints one `<path>: <message>` line per violation (exit 1) on invalid files, and emits `{"ok", "violations": [{"path", "message", ...}]}` with `--json`. Checks `bay_fleet.schema.json`, `format <= 2`, `default_box`, `resources.*.box`/`port`, and `tailnet.ingress_box`/`cert_domain`.
+- **Single-file `unsupported` detection in `bay toml validate --json`.** `bay toml validate --json` now includes `"unsupported": [{"path", "feature"}]`, surfacing single-file schema-valid features that Bay cannot deploy yet before a fleet exists (schema-valid files still return `ok: true` and exit 0).
+
+### Changed
+- **Structured violation metadata in `--json` validation.** `bay toml validate --json` and `bay fleet validate --json` now include optional `validator`, `allowed`, and `expected` fields on violations alongside `path` and `message`, so agents and external generators can fix config errors on the first try.
+
+### Upgrade notes
+- No breaking changes for existing fleets or human output (`bay toml validate` remains silent on valid files).
+- After releasing from a local `main` checkout, run `bay skill update` on operator machines so installed `SKILL.md` files include `bay fleet validate`.
+
 ## [3.3.0] - 2026-12-09
 
 ### Added

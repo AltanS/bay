@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "src/bay_cli/schemas/**"
       - "scripts/build_docs_site.py"
       - "scripts/leak-scan.sh"
       - "version.yml"

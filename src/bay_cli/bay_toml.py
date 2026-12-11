@@ -23,8 +23,8 @@ import ipaddress
 import json
 import re
 import tomllib
-from collections.abc import Iterator
-from dataclasses import asdict, dataclass
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,16 +56,46 @@ class Violation:
 
     path: str
     message: str
+    validator: str | None = field(default=None, compare=False)
+    allowed: tuple[Any, ...] | None = field(default=None, compare=False)
+    expected: str | tuple[str, ...] | None = field(default=None, compare=False)
 
-    def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"path": self.path, "message": self.message}
+        if self.validator is not None:
+            out["validator"] = self.validator
+        if self.allowed is not None:
+            out["allowed"] = list(self.allowed)
+        if self.expected is not None:
+            out["expected"] = (
+                list(self.expected) if isinstance(self.expected, tuple) else self.expected
+            )
+        return out
 
     def __str__(self) -> str:
         return f"{self.path}: {self.message}"
 
 
+@dataclass(frozen=True, order=True)
+class UnsupportedFeature:
+    """One schema-valid bay.toml feature that Bay cannot deploy yet."""
+
+    path: str
+    feature: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"path": self.path, "feature": self.feature}
+
+    def __str__(self) -> str:
+        return f"{self.path}: {self.feature}"
+
+
 class BayTomlError(Exception):
     """The file could not be read or parsed, so no rule could be checked."""
+
+    def __init__(self, message: str, *, kind: str = "parse") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 def load(path: str | Path) -> dict[str, Any]:
@@ -74,15 +104,15 @@ def load(path: str | Path) -> dict[str, Any]:
     try:
         raw = p.read_bytes()
     except FileNotFoundError as exc:
-        raise BayTomlError("file not found") from exc
+        raise BayTomlError("file not found", kind="io") from exc
     except OSError as exc:
-        raise BayTomlError(f"cannot read the file ({exc.strerror})") from exc
+        raise BayTomlError(f"cannot read the file ({exc.strerror})", kind="io") from exc
     try:
         return tomllib.loads(raw.decode("utf-8"))
     except UnicodeDecodeError as exc:
-        raise BayTomlError("the file is not UTF-8 text") from exc
+        raise BayTomlError("the file is not UTF-8 text", kind="parse") from exc
     except tomllib.TOMLDecodeError as exc:
-        raise BayTomlError(f"the file is not valid TOML: {exc}") from exc
+        raise BayTomlError(f"the file is not valid TOML: {exc}", kind="parse") from exc
 
 
 @functools.lru_cache(maxsize=16)
@@ -150,7 +180,10 @@ def validate(
     on a single file: such a rule then gives the file the benefit of the doubt.
     """
     found = set(_schema_violations(doc))
-    found.update(_file_rules(doc, fleet_defaults))
+    for violation in _file_rules(doc, fleet_defaults):
+        found.add(
+            violation if violation.validator is not None else replace(violation, validator="rule")
+        )
     return sorted(found)
 
 
@@ -159,8 +192,19 @@ def validate_file(path: str | Path) -> list[Violation]:
     try:
         doc = load(path)
     except BayTomlError as exc:
-        return [Violation(str(path), str(exc))]
+        return [Violation(str(path), str(exc), validator=exc.kind)]
     return validate(doc)
+
+
+def validate_file_report(
+    path: str | Path,
+) -> tuple[list[Violation], list[UnsupportedFeature]]:
+    """Load and validate one file, also reporting single-file unsupported features."""
+    try:
+        doc = load(path)
+    except BayTomlError as exc:
+        return [Violation(str(path), str(exc), validator=exc.kind)], []
+    return validate(doc), detect_unsupported(doc)
 
 
 # ── Path formatting ──────────────────────────────────────────────────────────
@@ -201,6 +245,47 @@ def schema_violations(doc: Any, schema: dict[str, Any]) -> Iterator[Violation]:
         yield from _translate(error)
 
 
+def _schema_error_meta(
+    error: Any,
+) -> tuple[str | None, tuple[Any, ...] | None, str | tuple[str, ...] | None]:
+    """Extract structured validator, allowed values, and expected form from a schema error."""
+    v = str(error.validator) if error.validator is not None else None
+    val = error.validator_value
+    allowed: tuple[Any, ...] | None = None
+    expected: str | tuple[str, ...] | None = None
+
+    if v == "enum" and isinstance(val, list):
+        allowed = tuple(val)
+    elif v == "const":
+        allowed = (val,)
+    elif v == "type":
+        expected = tuple(str(w) for w in val) if isinstance(val, list) else str(val)
+    elif v == "pattern":
+        expected = str(val)
+    elif v == "minimum":
+        expected = f">= {val}"
+    elif v == "maximum":
+        expected = f"<= {val}"
+    elif v == "minLength":
+        expected = f"length >= {val}"
+    elif v == "minItems":
+        expected = f"items >= {val}"
+    elif v == "minProperties":
+        expected = f"keys >= {val}"
+    elif v == "oneOf" and isinstance(val, list):
+        types = tuple(
+            dict.fromkeys(
+                str(opt["type"])
+                for opt in val
+                if isinstance(opt, dict) and isinstance(opt.get("type"), str)
+            )
+        )
+        if types:
+            expected = types
+
+    return v, allowed, expected
+
+
 def _translate(error: Any) -> Iterator[Violation]:
     schema = error.schema if isinstance(error.schema, dict) else {}
     messages: dict[str, str] = schema.get("x-messages", {})
@@ -211,26 +296,50 @@ def _translate(error: Any) -> Iterator[Violation]:
     # A propertyNames failure is reported at the parent table, with the
     # offending key as the instance. Point at the key instead.
     if "propertyNames" in error.absolute_schema_path:
-        yield Violation(_join(base, str(error.instance)), custom or _default_message(error))
+        _, allowed_meta, expected_meta = _schema_error_meta(error)
+        yield Violation(
+            _join(base, str(error.instance)),
+            custom or _default_message(error),
+            validator="propertyNames",
+            allowed=allowed_meta,
+            expected=expected_meta,
+        )
         return
 
     if error.validator == "additionalProperties":
-        allowed = list(schema.get("properties", {}))
+        allowed = sorted(schema.get("properties", {}))
         extras = sorted(k for k in error.instance if k not in allowed)
+        allowed_tuple = tuple(allowed) if allowed else None
         for key in extras:
-            yield Violation(_join(base, key), custom or _unknown_key_message(key, base, allowed))
+            yield Violation(
+                _join(base, key),
+                custom or _unknown_key_message(key, base, allowed),
+                validator="additionalProperties",
+                allowed=allowed_tuple,
+            )
         return
 
     if error.validator == "required":
         missing = [k for k in error.validator_value if k not in error.instance]
         for key in missing:
-            yield Violation(_join(base, key), custom or "is required")
+            yield Violation(
+                _join(base, key),
+                custom or "is required",
+                validator="required",
+            )
         return
 
     if "x-at" in schema:
         base = _join(base, schema["x-at"])
 
-    yield Violation(base, custom or _default_message(error))
+    validator_name, allowed_meta, expected_meta = _schema_error_meta(error)
+    yield Violation(
+        base,
+        custom or _default_message(error),
+        validator=validator_name,
+        allowed=allowed_meta,
+        expected=expected_meta,
+    )
 
 
 def _unknown_key_message(key: str, base: str, allowed: list[str]) -> str:
@@ -1268,3 +1377,150 @@ def _domain_rules(
                 f"is required, because deploy.{missing_domain[0]} also has no domain and "
                 "both would get the same default domain",
             )
+
+
+# ── Single-file unsupported feature detection ───────────────────────────────
+
+
+def _needs_map(raw: Any) -> dict[str, dict[str, Any]]:
+    if isinstance(raw, list):
+        return {str(name): {} for name in raw if isinstance(name, str)}
+    if isinstance(raw, dict):
+        return {str(k): _dict(v) for k, v in raw.items()}
+    return {}
+
+
+def _effective_runtime(doc: dict[str, Any], deploy: dict[str, Any]) -> dict[str, Any]:
+    """Top-level runtime keys merged with one ``[deploy.<env>]`` table."""
+    eff = dict(doc)
+    for key in ("image", "port", "command", "release", "health", "replicas", "memory",
+                "shm_size", "cpus", "dns", "update", "zero_downtime", "logs"):
+        if key in deploy:
+            eff[key] = deploy[key]
+    if "image" in deploy:
+        eff.pop("build", None)
+    if "build" in deploy and isinstance(deploy["build"], dict):
+        base_build = _dict(doc.get("build"))
+        merged_build = {**base_build, **deploy["build"]}
+        if "args" in base_build or "args" in deploy["build"]:
+            merged_build["args"] = {
+                **_dict(base_build.get("args")),
+                **_dict(deploy["build"].get("args")),
+            }
+        eff["build"] = merged_build
+        eff.pop("image", None)
+    return eff
+
+
+def detect_unsupported(
+    doc: dict[str, Any],
+    *,
+    fleet_defaults: Mapping[str, Any] | None = None,
+) -> list[UnsupportedFeature]:
+    """Return single-file schema-valid features that Bay cannot deploy yet.
+
+    Mirrors the single-file ``self._todo(...)`` checks in :mod:`bay_cli.compiler`
+    so ``bay toml validate --json`` surfaces them before a fleet exists. Cross-box
+    resource checks require the fleet and remain in ``bay plan`` / ``bay compile``.
+    """
+    if not isinstance(doc, dict):
+        return []
+
+    found: set[UnsupportedFeature] = set()
+    defaults = fleet_defaults or {}
+    envs = _envs(doc)
+    env_items: list[tuple[str, dict[str, Any]]] = (
+        list(envs.items()) if envs else [("", {})]
+    )
+    main_needs = _needs_map(doc.get("needs"))
+    services = _dict(doc.get("services"))
+
+    def add(path: str, feature: str) -> None:
+        found.add(UnsupportedFeature(path, feature))
+
+    for env_name, deploy in env_items:
+        eff = _effective_runtime(doc, deploy)
+        eff_access = {**_dict(doc.get("access")), **_dict(deploy.get("access"))}
+        mode = eff_access.get("mode", "public")
+        routed = mode in ("public", "tailnet")
+        main_build = eff.get("build") if isinstance(eff.get("build"), dict) else None
+
+        if main_build is not None and "memory" in main_build:
+            if main_build["memory"] != defaults.get("build_memory"):
+                add("build.memory", "a build memory cap per project")
+        if "postgres" in main_needs and main_needs["postgres"].get("extensions"):
+            add("needs.postgres.extensions", "postgres extensions")
+
+        if not routed:
+            if main_build is not None:
+                add("access.mode", "an internal container that builds from source")
+            else:
+                if "postgres" in main_needs:
+                    add("needs.postgres", "a database for an internal container")
+                health = eff.get("health")
+                if isinstance(health, str) and health.startswith("/") and health != "/":
+                    add("health", "a health path on an internal container")
+                if eff.get("zero_downtime") or eff.get("replicas", 1) != 1:
+                    add("access.mode", "zero_downtime or replicas on an internal container")
+        else:
+            if env_name:
+                aliases = deploy.get("aliases")
+                if (
+                    isinstance(aliases, list)
+                    and aliases
+                    and deploy.get("redirect", True) is not False
+                ):
+                    add(
+                        f"deploy.{env_name}.aliases",
+                        "alias redirect (HTTP 308); the aliases are served instead",
+                    )
+            if eff_access.get("open") and "password" in eff_access:
+                add("access.open", "open paths that skip the password")
+            if "identity" in eff_access:
+                add("access.identity", "the tailnet identity header")
+
+        for svc_name, raw_svc in services.items():
+            if not isinstance(raw_svc, dict):
+                continue
+            base = f"services.{svc_name}"
+            inherit = raw_svc.get("inherit", True) is not False
+            svc_routed = "path" in raw_svc or "domain" in raw_svc
+            own_build = raw_svc.get("build") if isinstance(raw_svc.get("build"), dict) else None
+            own_image = raw_svc.get("image")
+            shares_project_build = (
+                own_build is None and own_image is None and inherit and main_build is not None
+            )
+
+            if own_build is not None and "memory" in own_build:
+                if own_build["memory"] != defaults.get("build_memory"):
+                    add(f"{base}.build.memory", "a build memory cap per project")
+
+            svc_needs = (
+                {**main_needs, **_needs_map(raw_svc.get("needs"))}
+                if inherit
+                else _needs_map(raw_svc.get("needs"))
+            )
+            if "postgres" in svc_needs and svc_needs["postgres"].get("extensions"):
+                add(f"{base}.needs.postgres.extensions", "postgres extensions")
+
+            if not svc_routed:
+                if shares_project_build:
+                    add(base, "an internal service that shares the project build")
+                if own_build is not None:
+                    add(base, "an internal container that builds from source")
+                else:
+                    if "postgres" in svc_needs:
+                        add(f"{base}.needs.postgres", "a database for an internal container")
+                    health = raw_svc.get("health")
+                    if isinstance(health, str) and health.startswith("/") and health != "/":
+                        add(f"{base}.health", "a health path on an internal container")
+                    if raw_svc.get("zero_downtime") or raw_svc.get("replicas", 1) != 1:
+                        add(base, "zero_downtime or replicas on an internal container")
+            else:
+                svc_access = _dict(raw_svc.get("access"))
+                if svc_access.get("open") and "password" in svc_access:
+                    add(f"{base}.access.open", "open paths that skip the password")
+                if "identity" in svc_access:
+                    add(f"{base}.access.identity", "the tailnet identity header")
+
+    return sorted(found)

@@ -18,15 +18,24 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
+import json
 import posixpath
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
+SCHEMAS_DIR = ROOT / "src" / "bay_cli" / "schemas"
+PUBLISHED_SCHEMAS: tuple[str, ...] = (
+    "bay_toml.schema.json",
+    "bay_fleet.schema.json",
+)
 REPO_URL = "https://github.com/AltanS/bay"
+RAW_REPO_URL = "https://raw.githubusercontent.com/AltanS/bay"
 
 MD_EXTENSIONS = [
     "fenced_code",
@@ -404,6 +413,44 @@ def read_version() -> str:
     return "v3"
 
 
+def publish_schemas(
+    out_dir: Path,
+    version: str,
+    schemas_dir: Path = SCHEMAS_DIR,
+) -> dict[str, Any]:
+    """Copy pinned JSON Schemas into ``schemas/<version>/`` and ``schemas/latest/``."""
+    versioned_dir = out_dir / "schemas" / version
+    latest_dir = out_dir / "schemas" / "latest"
+    versioned_dir.mkdir(parents=True, exist_ok=True)
+    latest_dir.mkdir(parents=True, exist_ok=True)
+
+    entries: dict[str, dict[str, str]] = {}
+    for filename in PUBLISHED_SCHEMAS:
+        src = schemas_dir / filename
+        if not src.is_file():
+            raise SystemExit(f"Required schema missing on disk: {src}")
+        raw = src.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        (versioned_dir / filename).write_bytes(raw)
+        (latest_dir / filename).write_bytes(raw)
+        entries[filename] = {
+            "sha256": digest,
+            "path": f"schemas/{version}/{filename}",
+            "latest_path": f"schemas/latest/{filename}",
+            "raw_url": f"{RAW_REPO_URL}/{version}/src/bay_cli/schemas/{filename}",
+            "release_asset_url": f"{REPO_URL}/releases/download/{version}/{filename}",
+        }
+
+    manifest: dict[str, Any] = {
+        "version": version,
+        "schemas": entries,
+    }
+    manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    (versioned_dir / "manifest.json").write_text(manifest_text, encoding="utf-8")
+    (latest_dir / "manifest.json").write_text(manifest_text, encoding="utf-8")
+    return manifest
+
+
 def build_site(out_dir: Path, docs_dir: Path = DOCS) -> int:
     nav = load_nav_from_readme(docs_dir)
     flat: list[tuple[str, str]] = [item for _, items in nav for item in items]
@@ -491,6 +538,7 @@ def build_site(out_dir: Path, docs_dir: Path = DOCS) -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(page_html, encoding="utf-8")
 
+    publish_schemas(out_dir, version)
     return len(flat)
 
 

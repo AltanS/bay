@@ -1,7 +1,9 @@
 """Tests for scripts/build_docs_site.py (static GitHub Pages docs builder)."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import posixpath
 import re
 import sys
@@ -75,3 +77,37 @@ def test_all_internal_markdown_links_resolve() -> None:
             if resolved not in on_disk:
                 broken.append(f"{rel} -> {href} ({resolved})")
     assert not broken, f"Broken internal doc links: {broken}"
+
+
+def test_publish_schemas_writes_versioned_and_latest_with_manifest(tmp_path: Path) -> None:
+    version = site_builder.read_version()
+    manifest = site_builder.publish_schemas(tmp_path, version)
+    assert manifest["version"] == version
+
+    schemas_src = ROOT / "src" / "bay_cli" / "schemas"
+    for filename in ("bay_toml.schema.json", "bay_fleet.schema.json"):
+        expected_bytes = (schemas_src / filename).read_bytes()
+        expected_sha = hashlib.sha256(expected_bytes).hexdigest()
+
+        versioned = tmp_path / "schemas" / version / filename
+        latest = tmp_path / "schemas" / "latest" / filename
+        assert versioned.read_bytes() == expected_bytes
+        assert latest.read_bytes() == expected_bytes
+
+        entry = manifest["schemas"][filename]
+        assert entry["sha256"] == expected_sha
+        assert entry["path"] == f"schemas/{version}/{filename}"
+        assert entry["latest_path"] == f"schemas/latest/{filename}"
+        assert entry["raw_url"].endswith(f"/{version}/src/bay_cli/schemas/{filename}")
+        assert entry["release_asset_url"].endswith(f"/releases/download/{version}/{filename}")
+
+    v_manifest = json.loads((tmp_path / "schemas" / version / "manifest.json").read_text())
+    l_manifest = json.loads((tmp_path / "schemas" / "latest" / "manifest.json").read_text())
+    assert v_manifest == manifest
+    assert l_manifest == manifest
+
+
+def test_release_script_attaches_published_schemas() -> None:
+    text = (ROOT / "scripts" / "release.sh").read_text(encoding="utf-8")
+    assert "src/bay_cli/schemas/bay_toml.schema.json#bay_toml.schema.json" in text
+    assert "src/bay_cli/schemas/bay_fleet.schema.json#bay_fleet.schema.json" in text

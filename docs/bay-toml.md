@@ -50,6 +50,7 @@ pass `--allow-unsupported`, and then the container runs without that feature. Th
 bay toml validate              # checks ./bay.toml
 bay toml validate path/to/bay.toml
 bay toml validate --json bay.toml
+bay fleet validate path/to/bay.fleet.toml --json
 ```
 
 - A valid file prints nothing and exits 0.
@@ -58,11 +59,21 @@ bay toml validate --json bay.toml
 - Paths use dots for tables and `[n]` for arrays. Array indexes count from 0, so
   `mounts[0]` is the first `[[mounts]]` block.
 - A file that is not valid TOML gives one line that starts with the file name.
-- `--json` prints `{"ok": true|false, "violations": [{"path": ..., "message": ...}]}`
-  with the same exit codes.
+- `bay toml validate --json` prints
+  `{"ok": true|false, "violations": [...], "unsupported": [{"path": ..., "feature": ...}]}`
+  with the same exit codes. Each violation carries `path` and `message`, plus
+  optional `validator`, `allowed` and `expected` fields when a schema or rule
+  names the accepted values or type. `unsupported` lists single-file keys that
+  are valid in the schema but not deployed yet.
+- `bay fleet validate` checks one `bay.fleet.toml` file on its own, with no
+  fleet folder or network, and prints `{"ok": true|false, "violations": [...]}`
+  with `--json`.
 
 The check reads only the file. It needs no fleet, no network and no repo checkout. The
-schema itself is `src/bay_cli/schemas/bay_toml.schema.json` (JSON Schema draft 2020-12).
+schemas live at `src/bay_cli/schemas/bay_toml.schema.json` and
+`src/bay_cli/schemas/bay_fleet.schema.json` (JSON Schema draft 2020-12), and each
+release publishes both files under `schemas/vX.Y.Z/` and `schemas/latest/` on the
+docs site as well as GitHub Release assets.
 
 ## Import a fleet from today's YAML files
 

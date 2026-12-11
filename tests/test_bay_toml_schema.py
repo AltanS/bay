@@ -673,10 +673,155 @@ def test_cli_json(fixture, ok):
     assert payload["ok"] is ok
     if ok:
         assert payload["violations"] == []
+        unsupported_paths = {u["path"] for u in payload["unsupported"]}
+        assert {
+            "needs.postgres.extensions",
+            "build.memory",
+            "access.open",
+            "access.identity",
+            "deploy.production.aliases",
+            "services.worker",
+        } <= unsupported_paths
     else:
-        assert payload["violations"] == [
-            {"path": "memmory", "message": "unknown key; did you mean memory?"}
-        ]
+        assert len(payload["violations"]) == 1
+        v = payload["violations"][0]
+        assert v["path"] == "memmory"
+        assert v["message"] == "unknown key; did you mean memory?"
+        assert v["validator"] == "additionalProperties"
+        assert "memory" in v["allowed"]
+        assert payload["unsupported"] == []
+
+
+def test_cli_json_structured_violation_fields(tmp_path: Path):
+    """Structured metadata (validator, allowed, expected) helps agents fix errors in one shot."""
+    bad_toml = tmp_path / "bay.toml"
+    bad_toml.write_text(
+        'name = "Bad_Name"\n'
+        'fleet = "myfleet"\n'
+        'image = "ghcr.io/org/app:1"\n'
+        'port = "3000"\n'
+        'cpus = true\n'
+        'replicas = 0\n'
+        '\n'
+        '[access]\n'
+        'mode = "private"\n'
+        '\n'
+        '[deploy.production]\n'
+        'domain = "app.example.com"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(app, ["toml", "validate", "--json", str(bad_toml)])
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert payload["ok"] is False
+    by_path = {v["path"]: v for v in payload["violations"]}
+
+    assert by_path["access.mode"]["validator"] == "enum"
+    assert by_path["access.mode"]["allowed"] == ["public", "tailnet", "internal"]
+
+    assert by_path["port"]["validator"] == "type"
+    assert by_path["port"]["expected"] == "integer"
+
+    assert by_path["name"]["validator"] == "pattern"
+    assert isinstance(by_path["name"]["expected"], str)
+
+    assert by_path["replicas"]["validator"] == "minimum"
+    assert by_path["replicas"]["expected"] == ">= 1"
+
+    assert by_path["cpus"]["validator"] == "oneOf"
+    assert by_path["cpus"]["expected"] == ["number", "string"]
+
+
+def test_cli_json_clean_file_has_empty_unsupported(tmp_path: Path):
+    clean = tmp_path / "bay.toml"
+    clean.write_text(
+        'name = "cleanapp"\n'
+        'fleet = "myfleet"\n'
+        'image = "ghcr.io/org/app:1"\n'
+        'port = 3000\n'
+        '\n'
+        '[access]\n'
+        'mode = "public"\n'
+        '\n'
+        '[deploy.production]\n'
+        'domain = "clean.example.com"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(app, ["toml", "validate", "--json", str(clean)])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload == {"ok": True, "violations": [], "unsupported": []}
+
+
+def test_cli_json_parse_and_io_validators(tmp_path: Path):
+    missing = runner.invoke(app, ["toml", "validate", "--json", str(tmp_path / "nope.toml")])
+    assert missing.exit_code == 1
+    payload = json.loads(missing.output)
+    assert payload["violations"][0]["validator"] == "io"
+    assert payload["unsupported"] == []
+
+    broken = tmp_path / "broken.toml"
+    broken.write_text("name = [\n", encoding="utf-8")
+    parse_res = runner.invoke(app, ["toml", "validate", "--json", str(broken)])
+    assert parse_res.exit_code == 1
+    parse_payload = json.loads(parse_res.output)
+    assert parse_payload["violations"][0]["validator"] == "parse"
+
+
+def test_fleet_validate_cli(tmp_path: Path):
+    """Standalone `bay fleet validate` checks one bay.fleet.toml with no fleet checkout."""
+    good = tmp_path / "bay.fleet.toml"
+    good.write_text(
+        'name = "homelab"\n'
+        'format = 2\n'
+        'default_box = "main"\n'
+        'default_domain = "example.com"\n'
+        '\n'
+        '[boxes.main]\n'
+        'env = "production"\n',
+        encoding="utf-8",
+    )
+    ok_res = runner.invoke(app, ["fleet", "validate", str(good)])
+    assert ok_res.exit_code == 0
+    assert ok_res.output == ""
+
+    ok_json = runner.invoke(app, ["--json", "fleet", "validate", str(good)])
+    assert ok_json.exit_code == 0
+    assert json.loads(ok_json.output) == {"ok": True, "violations": []}
+
+    bad = tmp_path / "bad.fleet.toml"
+    bad.write_text(
+        'name = "homelab"\n'
+        'format = 99\n'
+        'default_box = "ghost"\n'
+        'default_domain = "example.com"\n'
+        'unknown_key = true\n'
+        '\n'
+        '[boxes.main]\n'
+        'env = "production"\n'
+        '\n'
+        '[defaults]\n'
+        'build_strategy = "magic"\n',
+        encoding="utf-8",
+    )
+    bad_res = runner.invoke(app, ["fleet", "validate", "--json", str(bad)])
+    assert bad_res.exit_code == 1
+    payload = json.loads(bad_res.output)
+    assert payload["ok"] is False
+    by_path = {v["path"]: v for v in payload["violations"]}
+
+    assert by_path["default_box"]["validator"] == "rule"
+    assert by_path["default_box"]["allowed"] == ["main"]
+    assert by_path["format"]["validator"] == "maximum"
+    assert by_path["format"]["expected"] == "<= 2"
+    assert by_path["unknown_key"]["validator"] == "additionalProperties"
+    assert "boxes" in by_path["unknown_key"]["allowed"]
+    assert by_path["defaults.build_strategy"]["validator"] == "enum"
+    assert by_path["defaults.build_strategy"]["allowed"] == ["local", "remote", "registry"]
+
+    missing = runner.invoke(app, ["fleet", "validate", "--json", str(tmp_path / "missing.toml")])
+    assert missing.exit_code == 1
+    assert json.loads(missing.output)["violations"][0]["validator"] == "io"
 
 
 def test_validate_rejects_access_on_internal():

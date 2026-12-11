@@ -31,7 +31,10 @@ def validate(
         bool,
         typer.Option(
             "--json",
-            help='Print {"ok": bool, "violations": [{"path", "message"}]}.',
+            help=(
+                'Print {"ok", "violations": [{"path", "message", ...}], '
+                '"unsupported": [{"path", "feature"}]}.'
+            ),
         ),
     ] = False,
 ) -> None:
@@ -39,11 +42,15 @@ def validate(
     # Imported here: jsonschema is not needed by every `bay` invocation.
     from bay_cli import bay_toml
 
-    violations = bay_toml.validate_file(path)
+    violations, unsupported = bay_toml.validate_file_report(path)
     if console.want_json(json_output):
         typer.echo(
             json.dumps(
-                {"ok": not violations, "violations": [v.to_dict() for v in violations]},
+                {
+                    "ok": not violations,
+                    "violations": [v.to_dict() for v in violations],
+                    "unsupported": [u.to_dict() for u in unsupported],
+                },
                 indent=2,
             )
         )
