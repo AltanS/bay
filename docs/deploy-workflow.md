@@ -45,30 +45,33 @@ Before deploying, Bay fast-forwards a fleet that is behind its remote and pushes
 
 ## Bay v3 Direct Control Plane (`bay v3`)
 
-With `bayd` enabled on your boxes (see [architecture.md](architecture.md) and [security.md](security.md)), `bay v3` talks directly to `bayd` over HTTP (with automatic fallback to multiplexed SSH via `SshBridgeClient` → `bay_reconcile` when `bayd` is unreachable), skipping Ansible for app-layer operations:
+With `bayd` enabled on your boxes (see [architecture.md](architecture.md), [security.md](security.md), and [reference-v3.md](reference-v3.md)), `bay v3` compiles `bay.fleet.toml` + `bay.toml` directly into signed `HostManifest` payloads and talks to `bayd` over HTTP (falling back to multiplexed SSH via `SshBridgeClient` → `bay_reconcile` when `bayd` is unreachable):
 
 ```bash
 bay v3 plan <env>                  # fan out POST /v1/plan and check PolicySpec guardrails
-bay v3 up <env>                    # sign HostManifest (Ed25519), seal secrets (X25519), push /v1/apply
+bay v3 up <env> [--stream]         # sign HostManifest (Ed25519), seal secrets (X25519), push /v1/apply
 bay v3 status <env>                # parallel GET /v1/status & /metrics across boxes
 ```
 
-See `bay v3 --help` for `top`, `rollback`, `forensics`, `acl`, and `keys`.
+> **Important:** `bay v3 plan` / `bay v3 up` do **not** read or update `projects/*/bay.lock`, `group_vars/all/services.yml`, `bay.compat.json`, or `plans/`. Do not casually mix `bay up` and `bay v3 up` on the same box without reconciling pins.
+
+Per-box `bayd` transport settings (`transport`, `bayd_url`, `bayd_port`, `bayd_scheme`, `bearer_token`, `tailnet_device`, `tailnet_ip`) and `[policy]` (`PolicySpec`) live in `bay.fleet.toml` (see [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py) and [`src/bay_spec/models.py`](../src/bay_spec/models.py)). See `bay v3 --help` for `top`, `rollback`, `forensics`, `acl`, and `keys`.
 
 ### Workstation Signer Keys
 
-Each operator workstation keeps its own local Ed25519 signing private key in `.bay-keys/signers/<name>.ed25519.key` (`0600`, gitignored). Private signing keys never leave the workstation; only public keys are committed in `bay.v3.keys.json` and deployed into each box's `/etc/bay/bayd.toml`:
+Each operator workstation keeps its own local Ed25519 signing private key in `.bay-keys/signers/<name>.ed25519.key` (`0600`, gitignored). Private signing keys never leave the workstation; public keys are recorded in `bay.v3.keys.json` and deployed into `/etc/bay/bayd.toml` via `bayd_authorized_signers` in `group_vars/*/bayd.yml` + `bay deploy --tags bayd <env>`:
 
 ```bash
-bay v3 keys add-signer <name> --generate   # generate local key & register pubkey
-bay v3 keys revoke-signer <name>           # revoke one workstation without touching others
+bay v3 keys add-signer <name> --generate   # generate local key & register pubkey in bay.v3.keys.json
+bay v3 keys revoke-signer <name>           # revoke one workstation in bay.v3.keys.json
 ```
 
 ## When to Use `bay deploy` vs `bay up` / `bay v3`
 
 | Task | Command |
 |---|---|
-| Ship app config / version changes | `bay plan` → `bay up` (or `bay v3 plan` → `bay v3 up`) |
+| Ship app config / version changes (v2 pinned workflow) | `bay plan` → `bay up` |
+| Ship app config directly to `bayd` (v3 direct control plane) | `bay v3 plan` → `bay v3 up` |
 | Re-apply host rig (Traefik, CrowdSec, Headscale, nftables, `bayd`) | `bay deploy --rig <env>` or `bay deploy --tags <role> <env>` |
 | Initial server hardening or OS-level roles (`provision.yml`) | `bay provision <env>` |
 | Dry run Ansible + container plan | `bay deploy <env> -- --check --diff` |

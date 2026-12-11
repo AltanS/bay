@@ -17,7 +17,7 @@
   - [Check mode (`-- --check --diff`)](#check-mode------check---diff)
   - [Config-hash dependency (one-time restamp)](#config-hash-dependency-one-time-restamp)
 - [Rollout (complete)](#rollout-complete)
-- [Known gaps](#known-gaps)
+- [Recreate rollback safety](#recreate-rollback-safety)
 <!-- /toc -->
 
 ## Why
@@ -196,21 +196,6 @@ The reconciler container pass is fast regardless of fleet size; the remaining
 deploy wall-clock (connection/bootstrap, rig roles) is addressed by the rig-skip
 fix and, ultimately, a persistent-connection daemon.
 
-## Known gaps
+## Recreate rollback safety
 
-- **A Recreate removes before it creates.** `_apply` in `executor.py` calls
-  `client.remove` and then `client.create`, so a create that the daemon rejects
-  leaves the service with no container at all. On 2026-09-10 a postgres
-  healthcheck written in compose syntax (`interval: 5s`) reached the daemon
-  unconverted, the create returned 400, and postgres was gone for about ten
-  minutes. Every service on that host that talks to it went down too. The
-  conversion is fixed: `bundle.spec_from_dict` now converts every healthcheck
-  duration to nanoseconds as the bundle is loaded, and a duration it cannot
-  parse fails the run there, naming the service, the key and the value. Load
-  time is before the fleet is observed and before any action is planned, which
-  is the only point at which a rejected duration costs nothing. The ordering
-  itself is not fixed, so any other create the daemon rejects still leaves the
-  service with no container. A create-before-remove sequence, or a dry create
-  checked against the daemon before the remove, would remove the whole class of
-  failure. Zero-downtime services already avoid it through the canary path;
-  everything else is exposed.
+Non-zero-downtime `Recreate` actions use rename-to-rollback in [`src/bay_reconcile/executor.py`](../src/bay_reconcile/executor.py) (`_recreate`): the live container is stopped and renamed to `<name>-bay-rollback` before `client.create(spec)` runs. If `create()` or `start()` fails, `<name>-bay-rollback` is renamed back to `<name>` and restarted automatically; it is removed only after the replacement starts cleanly. Zero-downtime `CanarySwap` fails closed by removing only `<name>-new` when health checks fail, leaving the live container untouched.

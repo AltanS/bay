@@ -34,16 +34,25 @@ test-python:
 docs-alerts:
 	uv run python scripts/gen_alert_docs.py
 
+docs-ref:
+	uv run python scripts/gen_reference_docs.py
+
 docs-skill:
 	uv run python scripts/gen_skill.py
 
-docs: docs-alerts docs-skill
+docs: docs-alerts docs-ref docs-skill toc
+
+docs-check:
+	uv run python scripts/gen_alert_docs.py --check
+	uv run python scripts/gen_reference_docs.py --check
+	uv run python scripts/gen_skill.py --check
+	python3 -I scripts/docs-toc.py --check
 
 # Regenerate the contents lists in README.md and the long docs.
 toc:
 	python3 -I scripts/docs-toc.py
 
-# Point git at .githooks/ so the SKILL.md pre-commit hook runs. Per-clone
+# Point git at .githooks/ so the doc-sync pre-commit hook runs. Per-clone
 # config, so every checkout needs it once; `make install` does it for you.
 hooks:
 	git config core.hooksPath .githooks
@@ -55,4 +64,4 @@ ifndef VERSION
 endif
 	bash scripts/release.sh $(VERSION)
 
-.PHONY: install hooks toc lint lint-cli typecheck test test-framework test-bootstrap test-python docs docs-alerts docs-skill release
+.PHONY: install hooks toc lint lint-cli typecheck test test-framework test-bootstrap test-python docs docs-alerts docs-ref docs-skill docs-check release

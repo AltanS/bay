@@ -21,29 +21,17 @@ an end-to-end operation, not a sequence of per-host successes.
    that owns the shared resource first (e.g. demo EU for postgres).
    Verify the resource is healthy on that region before touching peers.
 
-3. **Port-drift requires manual recreation in some cases.**
-   `roles/container_lifecycle/tasks/deploy_accessory.yml:16` has a
-   "Remove container with stale port bindings" task that *should* fire
-   when an accessory's host-IP changes, but today it silently no-opped
-   on both demo postgres instances after an `expose: tailnet`
-   migration. Until this is fixed, after any accessory IP change verify
-   by hand:
-   ```bash
-   ssh debugbot@<host> "docker ps --filter name=<acc> --format '{{.Ports}}'"
-   # if old IP still bound:
-   ssh argo-admin@<host> "sudo docker stop <acc> && sudo docker rm <acc> && sudo docker compose -f /opt/<stack>/docker-compose.yml up -d <acc>"  # kept-argo: live host account value
-   ```
+3. **Port-binding drift is reconciled automatically.**
+   [`bay_reconcile.planner`](../src/bay_reconcile/planner.py) compares
+   `desired_port_tuples(spec.ports)` against live Docker `port_bindings` and
+   triggers a rollback-safe `Recreate` on drift (the old Ansible
+   `deploy_accessory.yml` loop was retired in v0.97.0).
 
 4. **Post-deploy audit must hit user-facing URLs**, not just `docker ps`
-   and `ss -tlnp`. Container-up with unhealthy-healthcheck is not the
-   same as "service is serving 2xx to users". For each domain in
-   `services.yml`:
-   ```bash
-   curl -sS -o /dev/null -w 'HTTP %{http_code}\n' --max-time 10 https://<domain>/
-   ```
-   A 4xx/5xx means the service is broken *right now*, regardless of
-   whether the breakage predates your work. Until
-   `bay healthcheck` is added, do this by hand.
+   and `ss -tlnp`. `bay healthcheck <env>` ([`src/bay_cli/commands/healthcheck.py`](../src/bay_cli/commands/healthcheck.py))
+   runs automatically after every `bay deploy` and `bay up` (unless
+   `--skip-healthcheck` is passed). A 4xx/5xx means the service is broken
+   *right now*, regardless of whether the breakage predates your work.
 
 5. **Pre-existing unhealthy containers are still your problem during a
    rollout.** If a container is `Up N days (unhealthy)` when you finish

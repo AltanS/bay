@@ -5,9 +5,9 @@
 Hardened Docker fleet management combining **Ansible host provisioning** with **Bay v3's signed, direct-to-box control plane (`bayd`)**.
 
 - **Declarative apps:** Each app defines its runtime in `bay.toml`; one git-backed fleet repo holds boxes, domains, locks, and secrets.
-- **Fast, signed v3 deploys (`bayd`):** Workstations sign `HostManifest` payloads with independent local **Ed25519** keys and seal secrets per target box with **X25519 + AES-256-GCM**. `bayd` verifies fail-closed and reconciles containers in ~1–3 seconds with zero-downtime canary swaps and automatic rollback.
+- **Fast, signed v3 deploys (`bayd`):** Workstations sign `HostManifest` payloads with independent local **Ed25519** keys and seal secrets per target box with **X25519 + AES-256-GCM**. With `bayd_require_signed_manifests: true`, `bayd` verifies fail-closed and reconciles containers in ~1–3 seconds with zero-downtime canary swaps and automatic rollback.
 - **Hardened out of the box:** Traefik (host networking), self-hosted Headscale with automatic split-DNS, `nftables` + CrowdSec IDS/IPS, encrypted restic backups with automated scratch restore testing, and fail-open alerting.
-- **Agent-native:** Built-in `bay mcp` (stdio MCP server), `bay skill install` (`SKILL.md` for Claude Code, Codex, OpenCode, Pi), and `--json` output everywhere.
+- **Agent-native:** Built-in `bay mcp` (stdio MCP server), `bay skill install` (`SKILL.md` for Claude Code, Codex, OpenCode, Pi), JSON Schemas (`schemas/latest/`), `llms-full.txt`, and `--json` output across inspection and deploy commands (see [docs/reference-v3.md](docs/reference-v3.md)).
 
 **Docs site:** [https://altans.github.io/bay/](https://altans.github.io/bay/) · **Local index:** [docs/README.md](docs/README.md)
 
@@ -34,10 +34,11 @@ See [docs/architecture.md](docs/architecture.md) and [docs/security.md](docs/sec
 git clone https://github.com/AltanS/bay ~/.local/share/bay/framework
 ~/.local/share/bay/framework/bootstrap.sh
 
-# 2. Create (or clone) a fleet
-bay fleet init prod --scaffold
+# 2. Create (or clone) a fleet, then fill in real host IPs, domains, and users.yml
+bay fleet init prod --scaffold --domain example.com --email ops@example.com
+cd ~/.config/bay/fleets/prod
 
-# 3. Provision and deploy host infrastructure
+# 3. Verify machine + fleet, then provision and deploy host infrastructure
 bay doctor
 bay provision production
 bay deploy --rig production
@@ -72,7 +73,8 @@ Run `make install` once in a fresh clone to populate `vendor/` roles and enable 
 | `make install` | Install Galaxy `vendor/` roles/collections and set `core.hooksPath` |
 | `make lint` | `mypy` (`--strict` on `bay_spec`/`bayd`), `ruff`, and `ansible-lint` |
 | `make test` | Python, framework, and bootstrap test suites |
-| `make docs` | Regenerate alert registry table and `SKILL.md` |
+| `make docs` | Regenerate alert registry table, reference docs, `SKILL.md`, and TOCs |
+| `make docs-check` | CI check that all generated docs and TOCs are up to date |
 
 Releases are cut exclusively via `make release VERSION=X.Y.Z` (never tag manually — `version.yml`, `pyproject.toml`, and `CHANGELOG.md` stay locked together). See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 

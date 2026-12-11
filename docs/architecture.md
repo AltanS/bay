@@ -45,7 +45,7 @@ flowchart LR
 | Rig services (Traefik, Headscale, Zot, Watchtower, restic timers, `bayd.service`) | **Ansible** (`bay deploy --rig`) | Host infrastructure changes rarely and requires root orchestration |
 | App container reconciliation (`plan`, `apply`, `rollback`) | **`bayd`** + `bay_reconcile` | ~1–3s deploys, Ed25519 signature gate, zero SSH/Ansible overhead |
 | Live telemetry, Prometheus `/metrics`, crash forensics, streaming logs | **`bayd`** | Always-on host visibility without polling over SSH |
-| GitHub push webhooks & pull signals | **`bayd`** (`/v1/webhook/*`) or `bay-webhook` | HMAC-verified, circuit-broken, deduplicated |
+| GitHub push webhooks & pull signals | **`bay-webhook`** (`roles/git_deploy`) | HMAC-verified, path-filtered, circuit-broken, deduplicated (`bayd` `/v1/webhook/*` endpoints exist in [`src/bayd/builder.py`](../src/bayd/builder.py) but `bayd.__main__` does not yet wire a live buildx runner) |
 
 ## Core Packages (`src/`)
 
@@ -76,37 +76,25 @@ sequenceDiagram
   D-->>Op: Apply receipt (verified_signer, actions, duration)
 ```
 
-## `bayd` HTTP API Surface
+## `bayd` HTTP API, Metrics & MCP Surface
 
-`bayd` binds to `gateway_bind_ip` (the box's tailnet IP) when set, or `127.0.0.1` on `bayd_port: 9443` otherwise (never `0.0.0.0`). Every endpoint except `GET /v1/health` (unauthenticated liveness) and `POST /v1/webhook/github` (HMAC-SHA256 verified) requires auth (`Bearer` token or allowed `X-Tailnet-Device`); manifest endpoints (`POST /v1/plan`, `POST /v1/apply`) enforce fail-closed Ed25519 verification when `require_signed_manifests = true`.
+`bayd` binds to `gateway_bind_ip` (the box's tailnet IP) when set, or `127.0.0.1` on `bayd_port: 9443` otherwise (never `0.0.0.0`). Every endpoint except `GET /v1/health` (unauthenticated liveness) and `POST /v1/webhook/github` (HMAC-SHA256 verified) requires auth (`Bearer` token or allowed `X-Tailnet-Device`); manifest endpoints (`POST /v1/plan`, `POST /v1/apply`, `POST /v1/adopt`) enforce fail-closed Ed25519 verification when `require_signed_manifests = true` (default `false` in [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml)). Note: `verified_signer` is returned by `/v1/plan`, `/v1/apply`, `/v1/adopt`, and persisted in `state.json` (not `GET /v1/status`).
 
-| Method & Path | Purpose |
-|---|---|
-| `GET /v1/health` | Liveness check (`ok`, `status`, `version`, `box`) |
-| `GET /v1/status` | Live containers, last deploy receipt (`receipt_version: 1`), `verified_signer` |
-| `GET /metrics` | Prometheus text exposition (container states, reconcile durations, breaker state) |
-| `GET /v1/traefik/config` | Optional dynamic Traefik v3 HTTP provider JSON |
-| `GET /v1/forensics` & `/v1/forensics/<id>` | Crash forensic bundles captured on container failures |
-| `GET /v1/logs/<container>` | Bounded tail of container logs (`max_log_lines`) |
-| `POST /v1/plan` | Dry-run reconcile plan against live Docker state |
-| `POST /v1/apply` | Verify signature, unseal secrets, reconcile containers, write receipt (supports `application/x-ndjson` streaming) |
-| `POST /v1/rollback` | Revert box to its previous healthy manifest |
-| `POST /v1/webhook/github` | HMAC-SHA256 verified push build & swap |
-| `POST /v1/webhook/pull-image` | Cross-region pull signal from remote builder |
+The complete, machine-compiled lists of **`bayd` HTTP routes** (including `POST /v1/adopt`), **Prometheus `/metrics`**, **7 native MCP tools (`bay mcp`)**, and the **CLI `--json` matrix** live in [reference-v3.md](reference-v3.md) (source: [`src/bayd/server.py`](../src/bayd/server.py), [`src/bayd/telemetry.py`](../src/bayd/telemetry.py), [`src/bay_cli/v3_mcp.py`](../src/bay_cli/v3_mcp.py)).
 
 ## Container Identity & Receipts
 
-- **Config-hash gate (`com.bay.config-hash`):** SHA-256 over the normalized container spec plus a digest of its rendered `.env` file. If container name, hash, and resolved `image_id` match, the reconciler emits `NoOp` — zero restarts.
-- **Zero-downtime swaps:** Services with `zero_downtime = true` start `<name>-new` alongside the live container, wait for its container health check, then stop the old container (failing closed if the canary never turns healthy). Services with `zero_downtime = false` rename the old container aside before starting the new one so a failed health check restores the previous container automatically.
-- **Versioned receipts (`/var/lib/bay/receipts/<env>.json`):** Written atomically under `flock` with `<env>.prev.json` rotation in `receipt_version: 1` format, readable by `bay status --json`, `bay plan --remote`, and `bay v3 status`.
+Reconciler hash/canary/rollback semantics live in [reconciler.md](reconciler.md) ([`src/bay_reconcile/executor.py`](../src/bay_reconcile/executor.py), [`src/bay_spec/compiler.py`](../src/bay_spec/compiler.py)); versioned `receipt_version: 1` format lives in [deploy-receipt.md](deploy-receipt.md).
 
 ## Host Files Owned by `bayd`
+
+Source of truth: [`roles/bayd/tasks/main.yml`](../roles/bayd/tasks/main.yml) and [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml) (see [reference-roles.md#bayd](reference-roles.md#bayd)).
 
 | Path | Mode | Purpose |
 |---|---|---|
 | `/opt/<stack>/.bayd/` | `0750` | Version-stamped `bay_spec`, `bayd`, `bay_reconcile` runtime |
-| `/etc/bay/bayd.toml` | `0600` | Daemon config, `[auth.authorized_signers]`, bearer token, box X25519 key |
-| `/etc/bay/env/` | `0700` | Rendered per-service environment files (`0600`) |
-| `/var/lib/bay/bayd/` | `0700` | Manifest history (`current` / `previous`) & circuit-breaker state |
+| `/etc/bay/bayd.toml` & `/etc/bay/bayd.env` | `0600` | Daemon config, `[auth.authorized_signers]`, bearer token, box X25519 key |
+| `/etc/bay/env/` & `/etc/bay/config/` | `0700` | Rendered per-service `.env` files (`0600`) and mounted config files |
+| `/var/lib/bay/bayd/` | `0700` | Manifest history (`current` / `previous`), `state.json`, circuit-breaker state |
 | `/var/lib/bay/receipts/` | `0755` | Version-1 deploy receipts (`<env>.json`, `<env>.prev.json`) |
 | `/var/lib/bay/forensics/` | `0750` | Automatic crash forensic snapshots |

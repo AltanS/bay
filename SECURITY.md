@@ -41,21 +41,18 @@ When reporting, please include:
 
 ## Scope
 
-Bay is an Ansible + Python framework for provisioning internet-facing VPS
-hosts. It sets up a hardened Docker host and deploys a stack including
-Traefik (reverse proxy / TLS), CrowdSec (intrusion detection/prevention),
-Headscale (self-hosted VPN coordination), Watchtower (image update
-monitoring), and a Zot container registry.
+Bay is an Ansible + Python framework and Bay v3 signed host control plane (`bayd`) for provisioning and operating internet-facing Linux servers. It sets up a hardened Docker host and deploys a stack including Traefik (reverse proxy / TLS), CrowdSec (intrusion detection/prevention), Headscale (self-hosted VPN coordination), Watchtower (image update monitoring), a Zot container registry, and `bayd` (Ed25519 manifest verification, X25519 sealed secrets, and `bay mcp` policy-gated automation).
 
 **In scope:**
 
 - Insecure defaults shipped by the framework itself — for example, a role
   that opens a port, weakens a firewall rule, or generates a weak secret by
   default.
-- Vulnerabilities in the framework's own code (Ansible roles, the Python CLI,
-  templates, generated configuration) that would let an attacker bypass
-  access control, escalate privileges, or exfiltrate secrets on a host
-  provisioned with Bay.
+- Vulnerabilities in the framework's own code (Ansible roles, `bay_cli`,
+  `bay_spec`, `bayd`, `bay_reconcile`, `bay mcp` policy gates, templates,
+  generated configuration) that would let an attacker bypass signature/auth
+  verification, access control, escalate privileges, or exfiltrate secrets on
+  a host provisioned with Bay.
 
 **Out of scope:**
 

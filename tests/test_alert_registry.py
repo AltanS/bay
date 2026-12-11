@@ -256,18 +256,13 @@ def test_alert_table_in_docs_is_in_sync_with_the_registry():
     """
     import subprocess
 
-    doc = _REPO_ROOT / "docs" / "alerting.md"
-    before = doc.read_text()
-    subprocess.run(
-        ["uv", "run", "python", "scripts/gen_alert_docs.py"],
-        cwd=_REPO_ROOT, capture_output=True, text=True, check=True,
+    result = subprocess.run(
+        ["uv", "run", "python", "scripts/gen_alert_docs.py", "--check"],
+        cwd=_REPO_ROOT, capture_output=True, text=True,
     )
-    after = doc.read_text()
-    if before != after:
-        doc.write_text(before)
-    assert before == after, (
+    assert result.returncode == 0, (
         "docs/alerting.md is out of sync with alerts/registry.yml. "
-        "Run `make docs-alerts` and commit the result."
+        f"Run `make docs-alerts` and commit the result.\n{result.stderr}"
     )
 
 

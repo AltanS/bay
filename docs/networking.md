@@ -35,7 +35,7 @@ In a multi-region fleet, set `headscale_control_region` to the single region tha
 Tailnet-only apps and non-Bay devices (laptops, NAS boxes) can get trusted HTTPS certificates without exposing port 80 publicly by configuring a `[tailnet]` block in `bay.fleet.toml` with a Cloudflare DNS-01 token for `*.ts.example.com`:
 
 - Managed via `bay route add`, `bay route ls`, `bay route rm`.
-- `tailnet_identity_enabled` + `identity_inject` injects the verified calling device's `given_name` into `X-Tailnet-Device` on tailnet requests and **strips** the header on all non-tailnet requests.
+- `tailnet_identity_enabled` + `identity_inject: true` on a `[tailnet.routes]` entry attaches the `tailnet-identity` ForwardAuth middleware to that route, injecting the verified calling device's `given_name` into `X-Tailnet-Device` (only on opted-in `tailnet_proxies` routes — there is no global Traefik header-stripping middleware on unrelated routes; see [`roles/traefik/templates/dynamic/tailnet-proxies.yml.j2`](../roles/traefik/templates/dynamic/tailnet-proxies.yml.j2)).
 - `expose = "tailnet"` binds directly to the box's tailnet IP (never `0.0.0.0`).
 
 ## Headscale Naming & ACL Rules (Critical)
@@ -56,4 +56,4 @@ Headscale uses **three distinct name layers** — never confuse them:
 
 ## ForwardAuth Pattern
 
-Bay does not bundle an opinionated SSO server into the framework. To place ForwardAuth (Authelia, Authentik, oauth2-proxy, etc.) in front of a service, deploy the auth app as a normal Bay service and reference its Traefik middleware via service labels — keeping auth upgrades decoupled from framework upgrades.
+Bay does not bundle an opinionated SSO server into the framework. In Bay v3, Traefik ForwardAuth (including `passkey_auth` and custom middlewares) is compiled directly by [`src/bay_spec/traefik.py`](../src/bay_spec/traefik.py) (`compile_traefik_dynamic_config`); for tailnet device identity on v2/v3 routes, use the `tailnet_identity` sidecar ([`roles/tailnet_identity/`](../roles/tailnet_identity/)).

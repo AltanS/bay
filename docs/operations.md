@@ -52,7 +52,7 @@ bay host upgrade production --box eu -- --check   # dry run
 
 What `bay host upgrade` guarantees:
 
-- Refuses immediately if a deploy is already active (exit `43`) and holds the box deploy lock while running so concurrent deploys stop cleanly.
+- Refuses immediately if a deploy is already active (exit `43`) and holds the box `.deploy.lock` while running so concurrent Ansible deploys (`deploy.yml` / `provision.yml` via [`roles/host_upgrade/tasks/guard.yml`](../roles/host_upgrade/tasks/guard.yml)) stop cleanly. *(Note: `bay v3 up` / `bayd /v1/apply` do not currently check `.deploy.lock`, so avoid running `bay v3 up` during an active OS upgrade.)*
 - Runs `apt-get dist-upgrade` non-interactively in a detached systemd unit (survives SSH drops).
 - Repairs and verifies `nftables` + CrowdSec bouncer rules immediately if `nftables` was upgraded (an `nftables` package reload can otherwise wipe active sets).
 - Verifies Docker containers and core systemd units return healthy after reboot.

@@ -24,7 +24,7 @@ This guide walks through migrating an existing production Bay v2 fleet to Bay v3
 
 A fleet does not have to switch from v2 to v3 all at once. Bay v2 (`engine = "ansible"`) and Bay v3 (`engine = "bayd"`) are designed to coexist in the same fleet repository indefinitely:
 
-- **Per-box engine routing (`bay.v3.state.json`)**: Each box records its active deploy engine (`"ansible"` or `"bayd"`). Boxes not listed in `bay.v3.state.json` default to `"ansible"`.
+- **Per-box migration tracking (`bay.v3.state.json`)**: `bay migrate` records each box's migrated engine (`"ansible"` or `"bayd"`) in `bay.v3.state.json`. Note that `bay up` (v2 Ansible) and `bay v3 up` (direct `bayd`) are explicit operator choices — neither command auto-routes based on `bay.v3.state.json` ([`src/bay_cli/v3_migrate.py`](../src/bay_cli/v3_migrate.py)).
 - **Identical container identity (`com.bay.config-hash`)**: `bay_spec.compiler.compile_spec_hash` computes the exact SHA-256 hash used by Bay v2's `bay_spec_hash` filter. Running v2 containers match their v3 desired state with `NoOp` — zero stops, zero removes, zero restarts.
 - **v2-compatible deploy receipts**: `bayd` writes `/var/lib/bay/receipts/<env>.json` in version-1 receipt format (`receipt_version: 1`) and rotates `<env>.prev.json`, so `bay status`, v2 tooling, and rollback commands continue reading receipts seamlessly.
 - **Unmodified v2 fleet files**: `bay.fleet.toml`, `projects/*/bay.lock`, and `group_vars/all/services.yml` remain intact throughout migration, making rollback to v2 a single state flip.
@@ -64,13 +64,9 @@ Provision the fleet Ed25519 manifest-signing keypair and the target box's X25519
 bay migrate prepare eu2 --endpoint http://100.64.0.22:9443
 ```
 
-This creates:
-- `.bay-keys/` (mode `0700`, with `.bay-keys/.gitignore` containing `*`) holding private keys at mode `0600`:
-  - `.bay-keys/signing.ed25519.key` (fleet signing private key — stays on operator workstation / CI signer)
-  - `.bay-keys/boxes/eu2.x25519.key` (box decryption private key — store in Ansible Vault for `eu2` only)
-- `bay.v3.keys.json` (mode `0644`, safe to commit) holding **public keys only**.
+This creates `.bay-keys/` (mode `0700`, gitignored) and `bay.v3.keys.json` (public keys only, safe to commit). For multi-workstation setups, add independent per-operator Ed25519 keys with `bay v3 keys add-signer <name> --generate` (stored in `.bay-keys/signers/<name>.ed25519.key`).
 
-Next, enable the `bayd` role on that single box (e.g. in `host_vars/eu2.yml`):
+Next, enable the `bayd` role in `group_vars/<env>/bayd.yml` or `host_vars/<box>.yml` (all variables & defaults live in [reference-roles.md#bayd](reference-roles.md#bayd) / [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml)):
 
 ```yaml
 bayd_enabled: true
@@ -78,17 +74,18 @@ bayd_box_name: eu2
 bayd_bind_ip: "{{ gateway_bind_ip | default('127.0.0.1', true) }}"
 bayd_port: 9443
 bayd_auth_mode: "bearer"
-bayd_bearer_token: "{{ secrets.BAYD_BEARER_TOKEN_EU2 }}"
-bayd_signing_public_key_b64: "<signing_public_key_b64 from bay.v3.keys.json>"
+bayd_bearer_token: "{{ secrets.bayd_bearer_token_eu2 }}"
 bayd_require_signed_manifests: true
-bayd_box_private_key_b64: "{{ secrets.BAYD_BOX_PRIVATE_KEY_EU2 }}"
+bayd_authorized_signers:
+  workstation-a: "<ed25519_pub_b64 from bay.v3.keys.json>"
+bayd_box_private_key_b64: "{{ secrets.bayd_box_private_key_eu2 }}"
 bayd_traefik_provider_enabled: false
 ```
 
-Deploy only the `bayd` role:
+Deploy only the `bayd` role to that box (note the `--` passthrough for `--limit`):
 
 ```bash
-bay deploy --limit eu2 --tags bayd
+bay deploy --tags bayd production -- --limit eu2
 ```
 
 What this does on `eu2`:
@@ -148,11 +145,13 @@ bay migrate status
 
 After the box has run cleanly on `bayd` through at least one routine deploy:
 
-1. **Traefik HTTP provider (optional phase-2 toggle)**: Set `bayd_traefik_provider_enabled: true` in `host_vars/eu2.yml` and run `bay deploy --limit eu2 --tags bayd`. This renders `dynamic/bayd-provider.yml` pointing Traefik v3 to `http://<bayd_bind_ip>:9443/v1/traefik/config` so cross-box HA and multi-replica routes update dynamically without container restarts.
+1. **Traefik HTTP provider (optional phase-2 toggle)**: Set `bayd_traefik_provider_enabled: true` in `host_vars/eu2.yml` and run `bay deploy --tags bayd production -- --limit eu2`. This renders `dynamic/bayd-provider.yml` pointing Traefik v3 to `http://<bayd_bind_ip>:9443/v1/traefik/config` so cross-box HA and multi-replica routes update dynamically without container restarts.
 Postgres continuous WAL archiving is not a `bayd` setting. It is a key of the
 database backup in `bay.toml` (`pitr`), see [backups.md](backups.md#continuous-wal-archiving-for-postgres-pitr).
 The old `bayd_pitr_wal_*` helpers were removed: they ran `archive_command` on the host, which a
 Postgres in a container cannot call.
+
+Note on env var naming: `bay migrate` reads `BAYD_BEARER_TOKEN` (`--token`), whereas `bay v3` reads `BAYD_TOKEN` (or `bearer_token` in `bay.fleet.toml`) — see [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py) and [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py).
 
 ## Per-Box Secret Migration
 
@@ -161,18 +160,10 @@ Bay v2 encrypts all environment secrets together in Ansible Vault (`group_vars/<
 - A compromised host key on `eu2` **cannot** decrypt envelopes compiled for `na` or `infra`.
 - Private keys live only in `.bay-keys/` (gitignored, mode `0600`) and on the single target host in `/etc/bay/bayd.toml` (`0600 root:root`).
 - During migration, keep your existing v2 Ansible Vault files untouched so rollback works immediately. Once every box in an environment has migrated and soaked, you can retire legacy shared vault secrets box by box.
-- Use dual-window secret rotation (`DualWindowRotation`) when rotating bearer tokens or webhook secrets so active and previous credentials overlap cleanly during cutover.
 
 ## Webhook Handoff (`bay-webhook` + `rebuild.sh` to `bayd`)
 
-In Bay v2, GitHub push webhooks hit the `bay-webhook` container, which triggers `rebuild.sh` via systemd units. In Bay v3, `bayd` serves `POST /v1/webhook/github` directly with HMAC-SHA256 verification, build deduplication, sibling fan-out, circuit-breaker protection, and M123/01 held-build tracking.
-
-To hand off webhooks with zero dropped deliveries:
-
-1. Populate `bayd_github_webhook_secrets` in the box's `bayd` config with the same HMAC secret already configured in GitHub (or use dual-window rotation).
-2. Confirm `bayd` accepts a test delivery at `/v1/webhook/github` while `bay-webhook` remains running.
-3. Update the Traefik route (or GitHub webhook URL) for the build endpoint to target `bayd`'s `/v1/webhook/github`.
-4. Leave `rebuild.sh` on disk during the soak period so rolling back to v2 restores the v2 webhook path immediately.
+Keep `bay-webhook` + `rebuild.sh` (`roles/git_deploy`) as the active GitHub push build pipeline for now. While `bayd` exposes `POST /v1/webhook/github` and `POST /v1/webhook/pull-image` (see [`src/bayd/builder.py`](../src/bayd/builder.py)), `bayd.__main__.main()` does not yet wire a live git/buildx `build_runner`, and `BuildTargetSpec` does not yet implement `build.watch` / `build.ignore` path filtering.
 
 ## Rollback at Every Phase
 
@@ -181,10 +172,10 @@ Rollback is zero-downtime and leaves all running containers untouched at every s
 | Phase | How to roll back | Container impact |
 | --- | --- | --- |
 | **Phase 1 (Preflight)** | Nothing was modified; stop here. | None |
-| **Phase 2 (`bayd` installed passively)** | Set `bayd_enabled: false` and run `bay deploy --limit <box> --tags bayd`. Stops/disables `bayd.service` and removes `bayd-provider.yml`. | None |
+| **Phase 2 (`bayd` installed passively)** | Set `bayd_enabled: false` and run `bay deploy --tags bayd <env> -- --limit <box>`. Stops/disables `bayd.service` and removes `bayd-provider.yml`. | None |
 | **Phase 3 (Adoption verification)** | `POST /v1/adopt` is strictly read-only. Fix drift or set `bayd_enabled: false`. | None |
-| **Phase 4 (After cutover)** | Run `bay migrate rollback <box> --reason "<why>"`. Atomically reverts `bay.v3.state.json` to `engine = "ansible"` and verifies v2 `bay.lock` + `services.yml` are intact. Optionally set `bayd_enabled: false` and run `bay deploy --limit <box> --tags bayd`. | None |
-| **Phase 5 (Traefik provider / webhooks)** | Set `bayd_traefik_provider_enabled: false` (or `bayd_enabled: false`), revert webhook route to `bay-webhook`, and run `bay migrate rollback <box>`. | None |
+| **Phase 4 (After cutover)** | Run `bay migrate rollback <box> --reason "<why>"`. Atomically reverts `bay.v3.state.json` to `engine = "ansible"` and verifies v2 `bay.lock` + `services.yml` are intact. Optionally set `bayd_enabled: false` and run `bay deploy --tags bayd <env> -- --limit <box>`. | None |
+| **Phase 5 (Traefik provider)** | Set `bayd_traefik_provider_enabled: false` (or `bayd_enabled: false`) and run `bay migrate rollback <box>`. | None |
 
 Example rollback command:
 
@@ -192,4 +183,4 @@ Example rollback command:
 bay migrate rollback eu2 --reason "investigating post-cutover telemetry"
 ```
 
-After rollback, the next `bay up` deploys only the boxes it needs and automatically routes `eu2` through the standard Bay v2 Ansible path using the preserved `bay.lock`, `services.yml`, and `/var/lib/bay/receipts/<env>.json`.
+After rollback, resume standard v2 deploys with `bay up` (which deploys only the boxes it needs using the preserved `bay.lock`, `services.yml`, and `/var/lib/bay/receipts/<env>.json`).

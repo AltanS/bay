@@ -24,7 +24,7 @@ Be honest with yourself about what you are enabling. This is **not a sandbox**, 
 
 - Read files under the allowlisted log directories (`/var/log`, the stack `logs/` directory), including root-owned ones, through `sudo bay-readlog`.
 - Read the journal and unit state through `sudo bay-journal` / `sudo bay-systemctl-ro`.
-- List containers, read container logs, and inspect container configuration through `sudo bay-docker-ro`. **Container `inspect` output includes environment variables**, so any secret you pass to a container as an env var is visible to this account.
+- List containers, read container logs, and inspect allowlisted container metadata through `sudo bay-docker-ro`. Bare `docker inspect` is rejected; `bay-docker-ro` requires `--format` matching the 26-item `BAY_INSPECT_FORMAT_ALLOW` whitelist in [`roles/debug_agent/templates/bay-docker-ro.j2`](../roles/debug_agent/templates/bay-docker-ro.j2), which explicitly **excludes** `.Config.Env`, `.Config.Cmd`, and `.Config.Entrypoint` so env-var secrets are not exposed via `inspect` (note that any secret an app prints to stdout/stderr is still visible via `docker logs`).
 - Read the CrowdSec decision/alert lists and the nftables ruleset.
 - Write into its own home directory (`~/tmp`), and run any unprivileged command a normal shell user can run.
 

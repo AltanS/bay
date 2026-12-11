@@ -6,7 +6,9 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "SKILL.md"
       - "src/bay_cli/schemas/**"
+      - "roles/*/defaults/main.yml"
       - "scripts/build_docs_site.py"
       - "scripts/leak-scan.sh"
       - "version.yml"

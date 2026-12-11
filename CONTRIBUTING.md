@@ -42,19 +42,9 @@ Bay is a Python + Ansible project managed with [uv](https://docs.astral.sh/uv/).
    or point any command at one with `bay --fleet <path> <command>`. Run the
    tests with `make test`.
 
-## Running tests and lint
+## Running tests, lint, and doc checks
 
-```bash
-make test         # Full test suite: framework, bootstrap, and Python tests
-make test-python   # Python unit tests only (pytest)
-make test-framework # Playbook syntax, role structure, ansible-lint, YAML validity
-make test-bootstrap # End-to-end test of bootstrap.sh into throwaway directories
-make lint          # mypy + ruff (typecheck) and ansible-lint
-make typecheck      # mypy + ruff only
-```
-
-Run `make test` and `make lint` before opening a pull request. CI runs the
-same targets and will not merge a red build.
+All dev targets live in [`Makefile`](Makefile) (`make test`, `make lint`, `make lint-cli`, `make typecheck`, `make docs`, `make docs-check`, `make toc`). Run `make test`, `make lint`, and `make docs-check` before opening a pull request. CI runs the same targets and will not merge a red build.
 
 ## Commit convention
 
@@ -71,19 +61,7 @@ for vpn-only services`).
 
 ## Ansible conventions
 
-The Ansible roles and playbooks in this repo follow a consistent style:
-
-- Use fully qualified collection names (FQCN) for modules, e.g.
-  `ansible.builtin.apt`, never bare `apt`.
-- Role names and variable names are `lowercase_underscore`
-  (e.g. `deploy_stack`, `docker_users`).
-- Every task has a `name` field.
-- YAML files use the `.yml` extension (not `.yaml`) and start with `---`.
-- Indentation is 2 spaces.
-- Templates use `.j2` and are rendered with Jinja2.
-
-`make lint` enforces most of this via `ansible-lint`; please run it locally
-before pushing.
+Ansible style rules (FQCN modules, `lowercase_underscore` names, `.yml` extension, task names) are enforced mechanically by `make lint` via [`.ansible-lint`](.ansible-lint).
 
 ## Opening an issue
 

@@ -49,7 +49,7 @@ alone is not enough to deploy: the roles and collections in `vendor/` are not in
 without step 2 `bay plan --remote`, `bay up`, `bay deploy` and `bay provision` stop on a
 missing role. `bay self update` runs steps 1 to 3 again. In a fresh clone of the framework,
 run `bay self update` or `make install` before the first `bay provision`: both fill
-`vendor/roles`. `bay doctor` does not check them.
+`vendor/roles` (verified by `bay doctor` via its `Galaxy deps` check in [`src/bay_cli/commands/doctor.py`](../src/bay_cli/commands/doctor.py)).
 
 If your shell cannot find `bay`, run `uv tool update-shell` and open a new shell.
 
@@ -313,35 +313,17 @@ builds it again; the repo cache is cloned again on the next plan.
 
 ## Local dev, PR previews and the MCP server (Bay v3)
 
-These commands belong to Bay v3 and are optional.
+These commands belong to Bay v3 and are optional:
 
-- `bay dev` compiles the `./bay.toml` of your repo into a local Docker Compose file, with local Postgres and Redis stand-ins, so local development has the same shape as production.
-- `bay preview` builds and removes an isolated environment for one pull request, reachable at `pr-<n>.preview.<domain>`. It talks to `bayd` on the box directly.
-- `bay mcp` runs a stdio JSON-RPC 2.0 MCP server. It gives MCP clients read-only fleet inspection, planning, status and forensics tools, and policy-gated apply tools.
+- `bay dev [--write-compose] [--out-dir <dir>]` compiles `./bay.toml` into `compose.bay-dev.yml` + `.env.bay-dev` (`BAY_DEV=1`, auto `postgres`/`redis` from `needs`, `--profile release` for release commands). Without `--write-compose`, Compose YAML prints to stdout ([`src/bay_cli/v3_dev.py`](../src/bay_cli/v3_dev.py)).
+- `bay preview up|down --project <p> --image <img> --domain <d> [--ttl-hours 72] [--apply]` generates an isolated `pr-<n>.preview.<domain>` manifest (with isolated DB/schema) and applies it to `bayd` only when `--apply` is passed.
+- `bay mcp` runs a stdio JSON-RPC 2.0 MCP server exposing 7 read-only & `PolicySpec`-gated SRE tools (full generated tool reference in [reference-v3.md](reference-v3.md)).
 
-See [features.md](features.md) and [v3-migration.md](v3-migration.md).
+See [architecture.md](architecture.md), [v3-migration.md](v3-migration.md), and [reference-v3.md](reference-v3.md).
 
 ## Check a machine and a fleet: bay doctor
 
-`bay doctor [env]` answers the questions to ask before a deploy. It prints one
-line per check, each `ok`, `warn` or `fail`, and exits 1 when a check fails:
-
-| Check | What it says |
-|---|---|
-| Fleet | The fleet Bay picked, its real path (a fleet may be a symlink), and why: `--fleet`, `BAY_FLEET`, the `fleet` line of a `bay.toml`, `BAY_FLEET_NAME`, the fleet folder you stand in, or the only fleet nearby (rule 5b). |
-| Fleet format | The `format` of `bay.fleet.toml`. Format 1 is a warning; a format newer than the CLI knows fails. |
-| CLI | The installed version and the checkout it runs from, as `bay self version`. |
-| Vault | Whether the secrets of the environment open with `.vault_pass`. No name and no value is printed. |
-| Box | Whether each box answers. Bay reads its receipt the way `bay status` does, with a short timeout. |
-| Repo | Whether each app repo's pinned commit can be read: in the checkout you stand in, in the repo cache, else after one fetch that never asks for a password. |
-| Fleet clone | Whether the fleet clone is behind its remote. Pull first: a stale clone reverts config on the next deploy. |
-| v1 leftovers | The `bin/` folder, the old copy of Bay and the old pin file of a Bay 1 fleet. Bay 2 does not use them; remove them. |
-| Plans | Plan files in `plans/` that are not committed. `bay plan` saves every plan, `bay up` commits only the one it applies. |
-
-Then come the older checks: the inventory, SSH, DNS, the gateway and the
-webhook. `--no-remote` asks no box and fetches no app repo. `--json` prints the
-lines as one document: `{"doctor_version": 1, "ok", "env", "fleet", "lines":
-[{"check", "status", "detail"}]}`.
+`bay doctor [env] [--no-remote] [--json]` probes the local workstation and fleet (fleet discovery, `Galaxy deps` in `vendor/`, format version, CLI checkout, vault open, box receipts, app repo commits, fleet git sync, v1 leftovers, uncommitted plans, inventory, SSH, DNS, gateway, webhook). Full check list: [`src/bay_cli/commands/doctor.py`](../src/bay_cli/commands/doctor.py).
 
 ## Uninstall
 

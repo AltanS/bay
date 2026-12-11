@@ -42,8 +42,8 @@ A separate daily timer at **00:00 UTC** (not 04:15) rotates `live.log` into `YYY
 Permissions:
 - Dirs: `0750 bay:argo-logreaders`  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
 - Files: `0640 bay:argo-logreaders`  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
-- `mode: sensitive` → `0600 root:root` on both, `argo-logreaders` cannot read  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
-- Archiver runs as `bay` with `UMask=0027`
+- `mode: sensitive` → dirs `0700 root:root` (enforced by `assert_sensitive`), files `0600 root:root`; `argo-logreaders` cannot read  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
+- Archiver systemd unit ([`roles/log_archive/templates/bay-logarchive@.service.j2`](../../roles/log_archive/templates/bay-logarchive@.service.j2)) runs as `root` with `UMask=0027` (so `bay_reconcile` and `rebuild.sh` can trigger flushes via `sudo -n systemctl start --no-block bay-logarchive@<svc>.service`)
 - `argo-logreaders` is a new group; `debugbot` is **not** added by default — operators must opt in explicitly per host  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
 
 Container recreation sentinel: when a tick detects a new container ID for a known service name, the archiver appends a single line to `live.log` before the first line of the new container's output:
@@ -129,13 +129,4 @@ Why rejected unanimously by all five counsel advisors: produces **both gaps and 
 
 Out of scope for v1. Bay is self-hosted single-operator-per-fleet infrastructure; adding a network-attached log aggregator introduces availability dependencies (what if Loki is down during an incident on its own host?) and access-control surface. Host-side archives with `grep` remain the fastest path to "what did this service log five days ago" for the target operator profile. Can be revisited as a separate milestone if the operator profile changes.
 
-## Follow-ups
-
-- **S2** — schema + JSON schema + `validate.yml` driver/budget assertions
-- **S3** — `archive-logs.sh`, systemd unit templates, `log_archival` role skeleton
-- **S4** — daily rotation timer, prune-with-manifest, alert-before-prune wiring
-- **S5** — `bay logs <svc> --path`
-- **S6** — `bay logs --scrub <svc> --pattern <regex> --yes`
-- **S7** — docs: schema reference, GDPR note, `debugbot` PII warning, `log_retention` + `log_rotation` duplication guidance
-- **S8** — tests (unit + sandbox integration covering write-recreate-write-assert)
-- **S9** — framework release v0.84.0
+<!-- All S2-S9 implementation items shipped in roles/log_archive/ and src/bay_cli/commands/ops.py. -->

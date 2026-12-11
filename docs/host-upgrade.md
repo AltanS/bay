@@ -18,7 +18,6 @@ flushed it, reboots on request, and checks the box. It replaces the manual
 - [Dry run](#dry-run)
 - [The JSON result](#the-json-result)
 - [Settings](#settings)
-- [Not tested without a real box](#not-tested-without-a-real-box)
 <!-- /toc -->
 
 ## Why a command
@@ -192,15 +191,16 @@ Before it starts, the upgrade refuses when:
 - the unit `bay-host-upgrade` still runs from an earlier upgrade
   (`upgrade_running`, exit 43).
 
-While the upgrade runs, a deploy stops:
+While the upgrade runs, Ansible deploys stop:
 
 - `deploy.yml` and `provision.yml` start with a guard
-  (`roles/host_upgrade/tasks/guard.yml`). It stops the run before any role
+  ([`roles/host_upgrade/tasks/guard.yml`](../roles/host_upgrade/tasks/guard.yml)). It stops the run before any role
   touches the box, when the lock holds `"kind": "host_upgrade"` and is fresh,
   or when the unit `bay-host-upgrade` is active. The message says that a host
   upgrade runs and names its log.
 - `deploy_stack` still checks the lock as before, and its message now says
   when a host upgrade holds it.
+- **Bay v3 caveat:** `bay v3 up` / `bayd /v1/apply` do **not** inspect `.deploy.lock` or `bay-host-upgrade.service`; avoid running `bay v3 up` against a box while an OS upgrade is in flight.
 
 How the lock is released:
 
@@ -287,33 +287,4 @@ The apt fields:
 
 ## Settings
 
-Set these in `group_vars` to change the defaults
-(`roles/host_upgrade/defaults/main.yml`):
-
-| Variable | Default | Meaning |
-|----------|---------|---------|
-| `host_upgrade_timeout` | `2400` | Seconds the poll waits for the apt unit. Keep it below `deploy_lock_timeout`. |
-| `host_upgrade_container_wait` | `300` | Seconds the checks wait for the containers. |
-| `host_upgrade_restart_window` | `30` | Seconds the checks watch the containers for a restart loop after they are back. |
-| `host_upgrade_log_lines` | `20` | Log lines printed for a container in a restart loop. |
-| `host_upgrade_reboot_timeout` | `900` | Seconds to wait for the box after a reboot. |
-| `host_upgrade_dpkg_lock_timeout` | `600` | Seconds apt waits for a dpkg lock that another process holds. |
-| `host_upgrade_crowdsec_wait` | `60` | Seconds the repair pass waits for `cscli lapi status` to answer. |
-| `host_upgrade_docker_chains` | `nat/DOCKER`, `filter/DOCKER` | The Docker chains the repair and the check look for. |
-
-## Not tested without a real box
-
-The tests run the role on the test machine with fake commands. These steps
-need a live trial on a test box:
-
-- a real `apt-get dist-upgrade` in the transient unit, and the rc file;
-- a dropped SSH session during the poll (a tailscale upgrade), and the next
-  round that reconnects;
-- the reboot with `ansible.builtin.reboot` and the checks after it, with a
-  real restart loop and a real `tailscale ip -4` right after the boot;
-- the real flush by the nftables package, the reload, and Docker writing its
-  rules again;
-- the repair pass after the CrowdSec bouncer race: the wait for
-  `cscli lapi status`, `apt-get -f install` and the second `dist-upgrade`;
-- a `bay up` or `bay deploy` started during the upgrade, which must stop at
-  the guard.
+All `host_upgrade_*` variables and defaults are compiled in [reference-roles.md#host-upgrade](reference-roles.md#host-upgrade) ([`roles/host_upgrade/defaults/main.yml`](../roles/host_upgrade/defaults/main.yml)). Live-host verification scenarios live in [`tests/test_host_upgrade_role.py`](../tests/test_host_upgrade_role.py).

@@ -40,15 +40,27 @@ def render_table() -> str:
     return "\n".join(rows)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    check = "--check" in (argv if argv is not None else sys.argv[1:])
     text = DOC.read_text()
     if BEGIN not in text or END not in text:
         print(f"markers not found in {DOC}", file=sys.stderr)
         return 1
     head, rest = text.split(BEGIN, 1)
     _, tail = rest.split(END, 1)
-    DOC.write_text(f"{head}{BEGIN}\n\n{render_table()}\n\n{END}{tail}")
-    print(f"regenerated {len(render_table().splitlines()) - 2} alert rows in {DOC}")
+    table = render_table()
+    updated = f"{head}{BEGIN}\n\n{table}\n\n{END}{tail}"
+    if check:
+        if updated != text:
+            print(
+                f"{DOC.relative_to(ROOT)} is stale — run `make docs-alerts`",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{DOC.relative_to(ROOT)} alert table is up to date")
+        return 0
+    DOC.write_text(updated)
+    print(f"regenerated {len(table.splitlines()) - 2} alert rows in {DOC}")
     return 0
 
 

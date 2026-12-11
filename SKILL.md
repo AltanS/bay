@@ -70,9 +70,11 @@ bay status --json --env <env>                         # read the receipt right a
 - `bay up --json` lists what the deploy did in `applied`. Its `steps` field
   is the plan, not the result.
 - `bay rollback <env> --project <p>` returns to the previous pin and freezes it.
-- With `--json`, stdout is one JSON document. Pass `--log <file>` (or redirect
-  stderr): Ansible refuses to run when stderr is non-blocking, which is common
-  in agent shells.
+- With `--json`, stdout is one JSON document (pass global `bay --json <cmd>`
+  for commands without a local `--json` flag — see `docs/reference-v3.md` for
+  the exact per-command matrix). Pass `--log <file>` (or redirect stderr):
+  Ansible refuses to run when stderr is non-blocking, which is common in agent
+  shells.
 - **Prefer `bay plan` then `bay up` for app changes.** Use `bay deploy` and
   `bay provision` for infrastructure work.
 - **Ask the operator first** before `bay up`, `bay deploy`, `bay provision`,
@@ -111,14 +113,19 @@ bay status --json --env <env>                         # read the receipt right a
   pass — a role can sit broken for months this way. Check the CHANGELOG's
   *Upgrade notes* for `bay provision --tags <role>` instructions.
 - **Bay v3 (`bayd`) & multi-signer keys.** Boxes with `bayd` enabled run
-  `bayd.service` on `gateway_bind_ip` or `127.0.0.1:9443` with fail-closed Ed25519
-  verification (`[auth.authorized_signers]`) and per-box X25519 sealed secrets.
-  Each workstation keeps its own local signing private key under
+  `bayd.service` on `gateway_bind_ip` or `127.0.0.1:9443`. Fail-closed Ed25519
+  verification requires setting `bayd_require_signed_manifests: true` (defaults
+  to `false` in `roles/bayd/defaults/main.yml`) and syncing public keys into
+  `bayd_authorized_signers` (`[auth.authorized_signers]`). Each workstation
+  keeps its own local signing private key under
   `.bay-keys/signers/<name>.ed25519.key` (gitignored, `0600`) — never copy
   signing private keys between hosts. Always persist `bayd_enabled: true`,
+  `bayd_require_signed_manifests: true`, `bayd_authorized_signers`,
   `bayd_bearer_token`, and `bayd_box_private_key_b64` in `group_vars/*/bayd.yml`
-  (sourced from lowercase vault keys) so Ansible deploys never disable `bayd`.
-  See `docs/architecture.md` and `docs/security.md`.
+  (sourced from lowercase vault keys) so Ansible deploys never disable `bayd`
+  or downgrade signature enforcement. Note that `bay v3 up` compiles directly
+  into `HostManifest` and does **not** update `bay.lock` or `services.yml`.
+  See `docs/architecture.md`, `docs/security.md`, and `docs/reference-v3.md`.
 - **Enrolling a tailnet node does not grant it access.** Under a default-deny
   ACL an unlisted node is dead on arrival; rules are **directional** (a node
   that is reachable still cannot initiate); failures are silent, because
@@ -148,24 +155,6 @@ bay status --json --env <env>                         # read the receipt right a
   with an ID registered in `alerts/registry.yml` — never add a private curl to
   the notification API of the day.
 
-## Common tasks
-
-| Goal | Command |
-|---|---|
-| First-time setup | Install Bay (`docs/install.md`), then `bay fleet init <name>`, then `bay init` in an app repo |
-| Ship an app change | `bay plan production --project <p> --remote`, then `bay up production --project <p>` |
-| Bay v3 direct deploy / status | `bay v3 plan production`, `bay v3 up production`, `bay v3 status production`, `bay v3 top production` |
-| Teach the coding agents on this machine | `bay skill install`, then `bay skill status` |
-| Deploy services (playbook) | `bay deploy production` |
-| Deploy including infra roles | `bay deploy --rig production` |
-| Recreate containers | `bay deploy --tags deploy_stack production` |
-| Dry run | `bay deploy production -- --check --diff` |
-| Provision a fresh server | `bay provision production` |
-| Upgrade the OS packages of one box | `bay host upgrade production --box <box>` (add `--reboot`; never run apt by hand) |
-| Edit secrets | `bay vault edit production` |
-| Check config before deploying | `bay validate` |
-| Add a machine to the tailnet | `bay gateway enroll --user <name>`, then the ACL |
-
 ## CLI reference
 
 One line per command — the inventory, not the manual. Run any command with
@@ -177,8 +166,18 @@ to reproduce it. The flags that change what a command *means*:
 - `deploy --tags <tag>` — restrict to one role. `deploy_stack` recreates
   containers; `traefik` rewrites routing config without touching containers.
 - `-- <args>` — everything after `--` goes straight to `ansible-playbook`
-  (`-- --check --diff` for a dry run).
+  (`-- --check --diff` for a dry run, `-- --limit <box>` to target one host).
 - `deploy --skip-validate` — bypasses the pre-deploy guards. Emergency use only.
+- `up --all-boxes` / `--take-over` / `--allow-dirty` / `--allow-older-bay` / `--force-code` —
+  override box scoping, stale claim takeover, dirty-tree check, newer-Bay guard,
+  or code-pin enforcement.
+- `v3 up --stream` / `--approval-token` / `--remove-orphans` — NDJSON streaming,
+  PolicySpec approval bypass, and orphan container cleanup.
+- `dev --write-compose` — writes `compose.bay-dev.yml` + `.env.bay-dev` instead
+  of printing YAML to stdout.
+- `preview up|down --apply` — dry-run manifest generation unless `--apply` is passed.
+- `fleet init --scaffold` — generates `hosts/`, `group_vars/`, encrypted `secrets.yml`,
+  and `0600` `.vault_pass`.
 - `logs --scrub` — destructive: GDPR erasure that rewrites live and archived
   logs on the host. Dry-run preview unless you add `--yes`.
 
@@ -343,11 +342,10 @@ Paths are relative to the framework root (`~/.local/share/bay/framework`).
 
 **Start Here**
 
-- `docs/architecture.md` — Bay v3 system architecture, Mermaid diagrams, Ansible vs `bayd` split, HTTP API, receipts, and container identity.
-- `docs/security.md` — Multi-signer Ed25519 manifests, per-box X25519 sealed secrets, host hardening, CrowdSec, and lockout recovery.
-- `docs/features.md` — Overview of Bay's capabilities: declarative services, VPN-aware access, Headscale, multi-region, the security stack, and Bay v3.
+- `docs/architecture.md` — Bay v3 system architecture, Mermaid diagrams, Ansible vs `bayd` split, receipts, and host files.
+- `docs/security.md` — Multi-signer Ed25519 manifests, per-box X25519 sealed secrets, host hardening, and CrowdSec guardrails.
 - `docs/install.md` — Install `bay` once per machine, manage fleets, `bay skill`, `bay doctor`, `bay dev`/`preview`, and `bay mcp`.
-- `docs/onboarding.md` — Stand up a fleet, provision your first server, and ship your first app.
+- `docs/onboarding.md` — Stand up a fleet (`bay fleet init --scaffold`), provision your first server, and ship your first app.
 
 **Configuration & Deploys**
 
@@ -362,26 +360,28 @@ Paths are relative to the framework root (`~/.local/share/bay/framework`).
 - `docs/alerting.md` — `alert_recipients` (Telegram & declarative webhooks), severity ladder, default-off `info`, muting, and the generated alert registry.
 - `docs/operations.md` — Multi-region deploys, rollout order, `bay host upgrade`, `debugbot`, performance/Mitogen, and `bay doctor`.
 
+**Generated Reference**
+
+- `docs/reference-v3.md` — Generated `bayd` HTTP routes, Prometheus `/metrics`, 7 native MCP tools (`bay mcp`), and CLI `--json` support matrix.
+- `docs/reference-roles.md` — Generated inventory of all top-level playbooks and all 33 Ansible roles (`roles/*/defaults/main.yml`).
+
 **Deep reference**
 
-- `docs/services.md` — The `services.yml` schema, the compiled form of your app surface: services, accessories, access modes, env/secrets, ports, build, backups, update policy. Generated by `bay compile`, never hand-edited.
-- `docs/layout-scenarios.md` — Where every file lives, in fifteen scenarios: one box, an app with its own repo, two environments, a box move, rollback, a tailnet route and a fresh machine.
+- `docs/services.md` — Compiled `services.yml` form (generated by `bay compile`, never hand-edited): schema table, runtime semantics, and cross-links.
+- `docs/layout-scenarios.md` — Fleet & app directory layout mental model (`box`, `box-env`, `group`, `deploy-env`, and where every file lives).
 - `docs/access-gateways.md` — VPN backends for `access: vpn` services: WireGuard vs self-hosted Headscale, traffic flow, split-DNS, multi-region Headscale, and the adapter contract.
 - `docs/tailnet-ingress.md` — Trusted HTTPS for tailnet-only services on self-hosted Headscale: DNS-01 wildcard certs, default-deny ACL, per-device identity injection.
-- `docs/tailnet-naming.md` — Naming and authorization on a Headscale tailnet: users vs node names vs `hosts:` aliases, ACL tags as classes, the hybrid pattern, onboarding, verification, rollback.
-- `docs/crowdsec.md` — CrowdSec IDS/IPS: log parsing, the nftables bouncer, trusted IPs, and lockout recovery.
-- `docs/forward-auth.md` — The ForwardAuth SSO gateway for putting an auth layer in front of services.
-- `docs/build-strategies.md` — Choosing a build strategy: registry pull vs local build vs remote/cloud build, plus registry accounts and time limits.
-- `docs/build-pipeline.md` — Operator reference for the webhook, build and deploy flow: trigger files, circuit breaker, troubleshooting. The CI-checked exit-path map is `tests/fixtures/rebuild_exit_paths.md`.
+- `docs/tailnet-naming.md` — Naming and authorization on a Headscale tailnet: users vs node names vs `hosts:` aliases, ACL tags as classes, and the hybrid pattern.
+- `docs/crowdsec.md` — CrowdSec IDS/IPS: bouncer priority, VPN 403 allowlist parser, trusted IPs, and lockout recovery runbook.
+- `docs/build-pipeline.md` — Operator reference for the webhook, build and deploy flow: trigger files, circuit breaker, troubleshooting. CI-checked exit-path map: `tests/fixtures/rebuild_exit_paths.md`.
 - `docs/reconciler.md` — The server-side Python reconciler (`bay_reconcile`), the sole container-deploy path since v0.97.0.
-- `docs/plan.md` — The daily verbs of Bay v2: `bay init`, `plan`, `approve`, `up`, `show` and `rollback`, the plan JSON and its verdicts (exit 0, 10, 20, 30), the risk table and the lockfile deploy record.
+- `docs/plan.md` — Bay v2 plan/up state machine, risk verdicts (exit 0, 10, 20, 30), scoping, lockfile invariants, and generated plan JSON fields.
 - `docs/deploy-receipt.md` — The receipt each box writes after a deploy, the `bay status --json` document, and the missing-secret check. Both JSON formats are versioned and stable.
-- `docs/rollout-playbook.md` — Multi-host deploy playbook: deploy order, port-drift recreation, and the post-deploy audit checklist.
-- `docs/v3-migration.md` — Zero-downtime v2-to-v3 server migration: opt-in `bayd` rollout, zero-restart container adoption, box-by-box cutover, and instant rollback to v2.
-- `docs/host-upgrade.md` — `bay host upgrade`: OS package upgrades of one box, the deploy lock it holds, the firewall repair after an nftables upgrade, the checks and the reboot.
-- `docs/multi-region.md` — Deploying one stack to multiple regional servers from a single fleet.
-- `docs/debug-agent.md` — The `debugbot` limited-permission SSH user for AI-assisted read-only debugging.
-- `docs/performance.md` — How fast a deploy is and why: Mitogen, SSH pipelining, and the `--profile` flag.
+- `docs/rollout-playbook.md` — Multi-host deploy playbook: deploy order, data-port verification, and the post-deploy audit checklist.
+- `docs/v3-migration.md` — Zero-downtime v2-to-v3 server migration: opt-in `bayd` rollout, zero-restart container adoption, box-by-box cutover, and rollback.
+- `docs/host-upgrade.md` — `bay host upgrade`: OS package upgrades of one box, the deploy lock it holds, firewall repair after an nftables upgrade, checks and reboot.
+- `docs/debug-agent.md` — The `debugbot` limited-permission SSH user and read-only wrappers for AI-assisted debugging.
+- `docs/performance.md` — How fast a deploy is and why: Mitogen, SSH pipelining, `--profile`, and `bayd`.
 
 **Decisions & ADRs**
 
