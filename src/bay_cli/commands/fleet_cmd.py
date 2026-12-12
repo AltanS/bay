@@ -59,7 +59,7 @@ _SCAFFOLD_HOSTS = """\
 [production]
 # Replace this documentation IP (RFC 5737) with your server's IP address.
 # `bay validate` warns until you replace it.
-203.0.113.10
+main ansible_host=203.0.113.10
 """
 
 _SCAFFOLD_ALL_MAIN = """\
@@ -93,6 +93,37 @@ _SCAFFOLD_ACCESS_GATEWAY = """\
 access_gateway: none
 """
 
+_SCAFFOLD_SECURITY = """\
+---
+# Host hardening & CrowdSec settings.
+# Disable fail2ban so geerlingguy.security and crowdsec do not fight on provision.
+security_fail2ban_enabled: false
+security_autoupdate_enabled: false
+
+# Add your admin/VPN exit CIDRs before provisioning so CrowdSec never locks you out.
+crowdsec_trusted_ips: []
+"""
+
+_SCAFFOLD_USERS = """\
+---
+# User accounts and SSH public keys (required by `bay provision`).
+# Replace the placeholder below with your SSH public key or GitHub keys URL before provisioning.
+users:
+  - name: "{{ admin_user }}"
+    groups:
+      - sudo
+      - ssh-access
+      - docker
+    keys:
+      - https://github.com/CHANGE-ME.keys
+
+  - name: "{{ app_user }}"
+    groups:
+      - "{{ app_user_group }}"
+      - docker
+    keys: []
+"""
+
 _SCAFFOLD_PROD_MAIN = """\
 ---
 # Production-specific overrides.
@@ -124,6 +155,8 @@ _SCAFFOLD_PATHS = [
     "hosts/production",
     "group_vars/all/main.yml",
     "group_vars/all/access_gateway.yml",
+    "group_vars/all/security.yml",
+    "group_vars/all/users.yml",
     "group_vars/production/main.yml",
     "group_vars/production/domains.yml",
     "group_vars/production/secrets.yml",
@@ -199,6 +232,8 @@ def _write_scaffold(dest: Path, *, name: str, domain: str, email: str) -> bool:
     (dest / "hosts" / "production").write_text(_SCAFFOLD_HOSTS)
     (dest / "group_vars" / "all" / "main.yml").write_text(_SCAFFOLD_ALL_MAIN.format(name=name))
     (dest / "group_vars" / "all" / "access_gateway.yml").write_text(_SCAFFOLD_ACCESS_GATEWAY)
+    (dest / "group_vars" / "all" / "security.yml").write_text(_SCAFFOLD_SECURITY)
+    (dest / "group_vars" / "all" / "users.yml").write_text(_SCAFFOLD_USERS)
     (dest / "group_vars" / "production" / "main.yml").write_text(_SCAFFOLD_PROD_MAIN)
     (dest / "group_vars" / "production" / "domains.yml").write_text(
         _SCAFFOLD_PROD_DOMAINS.format(domain=domain, email=email)
@@ -355,7 +390,8 @@ def init(
         console.info(line)
     if scaffold:
         console.info(
-            "Next: set your server IP in hosts/production, set letsencrypt_email in "
+            "Next: set your server IP in hosts/production, add your SSH key in "
+            "group_vars/all/users.yml, set letsencrypt_email in "
             "group_vars/production/domains.yml, then run `bay validate`."
         )
 
@@ -483,10 +519,11 @@ def ls() -> None:
 
 @app.command("validate")
 def validate(
+    ctx: typer.Context,
     path: Annotated[
-        Path,
+        Path | None,
         typer.Argument(help="The bay.fleet.toml file to check."),
-    ] = Path(FLEET_FILE),
+    ] = None,
     json_output: Annotated[
         bool,
         typer.Option(
@@ -498,17 +535,34 @@ def validate(
     """Check a standalone bay.fleet.toml file; print one line per violation.
 
     Reads only that file: no fleet checkout, inventory, vault or network.
+    Honors global ``--fleet`` / ``BAY_FLEET`` when no explicit path is given.
     Exit 0 and no output when the file is valid; otherwise one line per
     violation and exit 1.
 
     Examples:
 
         bay fleet validate
+        bay --fleet /path/to/fleet fleet validate --json
         bay fleet validate path/to/bay.fleet.toml --json
     """
     from bay_cli import fleet as _fleet
+    from bay_cli.context import FLEET_ENV, GlobalOptions
 
-    violations = _fleet.validate_fleet_file(path)
+    target = path
+    if target is None:
+        opts = ctx.obj if isinstance(ctx.obj, GlobalOptions) else None
+        fleet_override = opts.fleet if opts is not None else None
+        if fleet_override is None:
+            env_val = os.environ.get(FLEET_ENV, "").strip()
+            if env_val:
+                fleet_override = Path(env_val)
+        target = (
+            fleet_override.expanduser() / FLEET_FILE
+            if fleet_override is not None
+            else Path(FLEET_FILE)
+        )
+
+    violations = _fleet.validate_fleet_file(target)
     if console.want_json(json_output):
         typer.echo(
             json.dumps(

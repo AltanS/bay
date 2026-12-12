@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 from collections.abc import Callable
@@ -522,13 +523,20 @@ def _environment_checks(cx: Context, env: str, report: Report) -> None:
     # ── SSH connectivity ─────────────────────────────────────────────
     if hosts:
         host = hosts[0]
+        host_vars = _inventory_host_vars(inventory_file, host)
+        ssh_target = host_vars.get("ansible_host") or host
+        extra_ssh_args = shlex.split(host_vars.get("ansible_ssh_common_args", ""))
         candidates = _ssh_users(root, host=host, inventory_file=inventory_file)
-        connected, connected_as, reason = _probe_ssh(host, candidates)
+        connected, connected_as, reason = (
+            _probe_ssh(ssh_target, candidates, extra_args=extra_ssh_args)
+            if extra_ssh_args
+            else _probe_ssh(ssh_target, candidates)
+        )
         if connected:
-            who = _describe_user(connected_as, host)
+            who = _describe_user(connected_as, ssh_target)
             report.add("SSH connectivity", "ok", f"connected as {who}")
         else:
-            attempted = ", ".join(_describe_user(u, host) for u in candidates)
+            attempted = ", ".join(_describe_user(u, ssh_target) for u in candidates)
             report.add("SSH connectivity", "fail", f"cannot reach {attempted} ({reason})")
     else:
         report.add("SSH connectivity", "warn", "skipped (no hosts in inventory)")
@@ -564,7 +572,11 @@ def _environment_checks(cx: Context, env: str, report: Report) -> None:
             else:
                 hint = ""
                 if hosts:
-                    hint = f" — create a wildcard A record: *.{domain_base} -> {hosts[0]}"
+                    first_addr = (
+                        _inventory_host_vars(inventory_file, hosts[0]).get("ansible_host")
+                        or hosts[0]
+                    )
+                    hint = f" — create a wildcard A record: *.{domain_base} -> {first_addr}"
                 report.add("DNS", "fail", f"{probe_domain} NXDOMAIN{hint}")
     else:
         report.add("DNS", "info", "main domain skipped (no domain_base in config)")
@@ -733,7 +745,59 @@ def _describe_user(user: str | None, host: str) -> str:
     return f"{user}@{host}" if user else f"{host} (ssh default user)"
 
 
-def _probe_ssh(host: str, users: list[str | None]) -> tuple[bool, str | None, str]:
+def _inventory_host_vars(inventory_file: Path | None, host: str) -> dict[str, str]:
+    """Return inline + group/all inventory vars (``ansible_host``, ``ansible_ssh_common_args``, etc.)."""
+    if inventory_file is None or not inventory_file.exists():
+        return {}
+    section = ""
+    host_groups: list[str] = []
+    group_vars: dict[str, dict[str, str]] = {}
+    inline_vars: dict[str, str] = {}
+
+    for raw in inventory_file.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            section = line.strip("[]").strip()
+            continue
+        if section.endswith(":vars"):
+            key, sep, value = line.partition("=")
+            if sep and key.strip() and value.strip():
+                gname = section[: -len(":vars")]
+                val = value.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                group_vars.setdefault(gname, {})[key.strip()] = val
+            continue
+        if section.endswith(":children"):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        if not tokens or tokens[0] != host:
+            continue
+        host_groups.append(section)
+        for tok in tokens[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                inline_vars[k] = v
+
+    merged: dict[str, str] = {}
+    merged.update(group_vars.get("all", {}))
+    for group in host_groups:
+        merged.update(group_vars.get(group, {}))
+    merged.update(inline_vars)
+    return merged
+
+
+def _probe_ssh(
+    host: str,
+    users: list[str | None],
+    *,
+    extra_args: list[str] | None = None,
+) -> tuple[bool, str | None, str]:
     """Try each user in turn.
 
     Returns (connected, the user that connected, failure reason). The user
@@ -741,6 +805,7 @@ def _probe_ssh(host: str, users: list[str | None]) -> tuple[bool, str | None, st
     user value.
     """
     reason = "connection failed"
+    extra = list(extra_args or [])
     for user in users:
         target = f"{user}@{host}" if user else host
         try:
@@ -750,6 +815,7 @@ def _probe_ssh(host: str, users: list[str | None]) -> tuple[bool, str | None, st
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
                     "-o", "StrictHostKeyChecking=accept-new",
+                    *extra,
                     target,
                     "true",
                 ],
@@ -877,17 +943,23 @@ def _get_control_host_ip(inventory_file: Path, control_region: str | None = None
 def _parse_inventory(inventory_file: Path) -> list[str]:
     """Extract hosts from an INI-format Ansible inventory file.
 
-    Returns IP addresses or hostnames, skipping section headers, comments,
-    and blank lines.
+    Returns inventory host names/IPs, skipping section headers, comments,
+    blank lines, and ``:vars``/``:children`` sections.
     """
     if not inventory_file.exists():
         return []
 
     hosts: list[str] = []
+    section = ""
     for line in inventory_file.read_text().splitlines():
         line = line.strip()
-        # Skip empty lines, comments, and section headers
-        if not line or line.startswith("#") or line.startswith("["):
+        # Skip empty lines and comments
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            section = line.strip("[]").strip()
+            continue
+        if section.endswith((":vars", ":children")):
             continue
         # Take the first token (host may have ansible vars after it)
         host = re.split(r"\s+", line)[0]

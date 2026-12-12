@@ -3233,6 +3233,7 @@ def _validate_admin_ssh_keys(
         return
 
     keyless: list[str] = []
+    placeholders: list[str] = []
     checked = 0
     for user in users_data:
         if not isinstance(user, dict):
@@ -3242,8 +3243,11 @@ def _validate_admin_ssh_keys(
             continue
         checked += 1
         keys = user.get("keys")
-        if not isinstance(keys, list) or not [k for k in keys if str(k).strip()]:
+        cleaned = [str(k).strip() for k in keys if str(k).strip()] if isinstance(keys, list) else []
+        if not cleaned:
             keyless.append(str(user.get("name", "<unnamed>")))
+        elif any("change-me" in k.lower() for k in cleaned):
+            placeholders.append(str(user.get("name", "<unnamed>")))
 
     if keyless:
         for name in keyless:
@@ -3251,6 +3255,12 @@ def _validate_admin_ssh_keys(
                 f"Admin SSH keys     {users_rel}: user '{name}' is in the "
                 f"ssh-access group with no keys -- provisioning disables root "
                 f"login and password auth, so this locks you out of the server"
+            )
+    elif placeholders:
+        for name in placeholders:
+            result.warn(
+                f"Admin SSH keys     {users_rel}: user '{name}' still has a "
+                f"placeholder SSH key -- replace CHANGE-ME before provisioning"
             )
     elif checked:
         result.ok(f"Admin SSH keys     {checked} ssh-access user(s) have keys")

@@ -651,6 +651,134 @@ def _load_local_secrets(fleet_dir: Path, env: str) -> dict[str, dict[str, str]]:
     return out
 
 
+def _read_vault_secrets_map(fleet_dir: Path, env: str) -> dict[str, str]:
+    """Read ``secrets:`` mapping from ``group_vars/<env>/secrets.yml`` (decrypting if vaulted)."""
+    secrets_file = fleet_dir / "group_vars" / env / "secrets.yml"
+    if not secrets_file.is_file():
+        return {}
+    try:
+        raw_text = secrets_file.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+
+    yaml_text = raw_text
+    if raw_text.lstrip().startswith("$ANSIBLE_VAULT"):
+        vault_pass = fleet_dir / ".vault_pass"
+        if not vault_pass.is_file():
+            return {}
+        try:
+            from bay_cli import ansible as _ansible
+
+            vault_bin = _ansible.tool("ansible-vault")
+            proc = subprocess.run(
+                [vault_bin, "view", "--vault-password-file", str(vault_pass), str(secrets_file)],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return {}
+            yaml_text = proc.stdout
+        except (OSError, subprocess.SubprocessError):
+            return {}
+
+    try:
+        from ruamel.yaml import YAML
+
+        parsed = YAML(typ="safe").load(yaml_text)
+    except Exception:  # noqa: BLE001 - malformed vault YAML falls back cleanly
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    raw_secrets = parsed.get("secrets")
+    if not isinstance(raw_secrets, Mapping):
+        return {}
+    return {str(k): str(v) for k, v in raw_secrets.items() if v is not None}
+
+
+def _extract_vault_secrets_for_projects(
+    fleet_dir: Path,
+    env: str,
+    project_docs: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, str]]:
+    """Map declared ``secrets`` / ``fleet_secrets`` from ``bay.toml`` to Ansible Vault values."""
+    vault_map = _read_vault_secrets_map(fleet_dir, env)
+    if not vault_map:
+        return {}
+
+    def _collect(
+        svc_name: str,
+        prefix: str,
+        level: Mapping[str, Any],
+        target: dict[str, dict[str, str]],
+    ) -> None:
+        resolved: dict[str, str] = {}
+        raw_sec = level.get("secrets")
+        if isinstance(raw_sec, Sequence) and not isinstance(raw_sec, str | bytes):
+            for key in raw_sec:
+                k = str(key)
+                prefixed = f"{prefix}_{k}"
+                if prefixed in vault_map:
+                    resolved[k] = vault_map[prefixed]
+                elif k in vault_map:
+                    resolved[k] = vault_map[k]
+        raw_fleet = level.get("fleet_secrets")
+        if isinstance(raw_fleet, Sequence) and not isinstance(raw_fleet, str | bytes):
+            for key in raw_fleet:
+                k = str(key)
+                if k in vault_map:
+                    resolved[k] = vault_map[k]
+        elif isinstance(raw_fleet, Mapping):
+            for env_var, vault_key in raw_fleet.items():
+                vk = str(vault_key)
+                if vk in vault_map:
+                    resolved[str(env_var)] = vault_map[vk]
+        if resolved:
+            target.setdefault(svc_name, {}).update(resolved)
+
+    out: dict[str, dict[str, str]] = {}
+    for doc in project_docs:
+        pname = str(doc.get("name") or "")
+        if not pname:
+            continue
+        prefix = re.sub(r"[^A-Za-z0-9]+", "_", pname).upper()
+        _collect(pname, prefix, doc, out)
+        deploy_map = doc.get("deploy")
+        if isinstance(deploy_map, Mapping) and isinstance(deploy_map.get(env), Mapping):
+            _collect(pname, prefix, deploy_map[env], out)
+        services_map = doc.get("services")
+        if isinstance(services_map, Mapping):
+            for sub_name, sub_cfg in services_map.items():
+                if isinstance(sub_cfg, Mapping):
+                    _collect(f"{pname}-{sub_name}", prefix, sub_cfg, out)
+    return out
+
+
+def _load_v3_state_endpoints(fleet_dir: Path) -> dict[str, str]:
+    """Read migrated box ``endpoint`` URLs from ``bay.v3.state.json`` if present."""
+    state_file = fleet_dir / "bay.v3.state.json"
+    if not state_file.is_file():
+        return {}
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    boxes = raw.get("boxes")
+    if not isinstance(boxes, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for bname, entry in boxes.items():
+        if isinstance(entry, Mapping):
+            ep = str(entry.get("endpoint") or "").strip()
+            if ep:
+                out[str(bname)] = ep
+    return out
+
+
 def _normalize_health(raw_health: Any, port: int) -> tuple[str, dict[str, Any] | None]:
     if isinstance(raw_health, Mapping):
         return "", healthcheck_to_sdk(raw_health)
@@ -975,11 +1103,18 @@ def target_boxes_for_env(
     env: str,
     *,
     box_filter: str | None = None,
+    fleet_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return ``{box_name: box_cfg}`` for boxes belonging to ``env``."""
+    """Return ``{box_name: box_cfg}`` for boxes belonging to ``env``.
+
+    When ``fleet_dir`` is supplied and a box omits ``bayd_url`` in
+    ``bay.fleet.toml``, any ``endpoint`` recorded by ``bay migrate`` in
+    ``bay.v3.state.json`` is inherited automatically.
+    """
     raw_boxes = fleet_doc.get("boxes")
     if not isinstance(raw_boxes, Mapping):
         return {}
+    state_endpoints = _load_v3_state_endpoints(fleet_dir) if fleet_dir is not None else {}
     selected: dict[str, dict[str, Any]] = {}
     for bname, bcfg in sorted(raw_boxes.items()):
         if not isinstance(bcfg, Mapping):
@@ -988,7 +1123,10 @@ def target_boxes_for_env(
             continue
         if box_filter and bname != box_filter:
             continue
-        selected[str(bname)] = dict(bcfg)
+        entry = dict(bcfg)
+        if not entry.get("bayd_url") and str(bname) in state_endpoints:
+            entry["bayd_url"] = state_endpoints[str(bname)]
+        selected[str(bname)] = entry
     if box_filter and not selected:
         raise BayError(
             f"box {box_filter!r} not found in environment {env!r}",
@@ -1017,8 +1155,8 @@ def compile_fleet_manifests(
     default_box = str(fleet_doc.get("default_box") or "")
     default_domain = str(fleet_doc.get("default_domain") or "")
 
-    all_env_boxes = target_boxes_for_env(fleet_doc, env)
-    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    all_env_boxes = target_boxes_for_env(fleet_doc, env, fleet_dir=root)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box, fleet_dir=root)
     if not selected_boxes:
         raise BayError(
             f"no boxes configured for environment {env!r} in {root / 'bay.fleet.toml'}",
@@ -1027,6 +1165,7 @@ def compile_fleet_manifests(
 
     env_box_names = list(all_env_boxes.keys())
     compiled_projects: list[dict[str, Any]] = []
+    discovered_docs: list[Mapping[str, Any]] = []
 
     # Shared fleet resources (Postgres/Redis/containers)
     if not project:
@@ -1041,6 +1180,7 @@ def compile_fleet_manifests(
         pname = str(proj_doc.get("name") or "")
         if project and pname != project:
             continue
+        discovered_docs.append(proj_doc)
         compiled_projects.extend(
             _project_dict_from_bay_toml(
                 proj_doc,
@@ -1077,7 +1217,9 @@ def compile_fleet_manifests(
     if box_public_keys:
         eff_box_pubs.update({str(k): str(v) for k, v in box_public_keys.items()})
 
-    merged_secrets = _load_local_secrets(root, env)
+    merged_secrets = _extract_vault_secrets_for_projects(root, env, discovered_docs)
+    for svc, kv in _load_local_secrets(root, env).items():
+        merged_secrets.setdefault(svc, {}).update(kv)
     if secrets:
         for svc, kv in secrets.items():
             merged_secrets.setdefault(str(svc), {}).update(
@@ -1459,7 +1601,7 @@ def direct_plan(
     """Fan out ``/v1/plan`` concurrently across all boxes in ``env`` and evaluate ``PolicySpec``."""
     root = Path(fleet_dir)
     fleet_doc = load_fleet_doc(root)
-    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box, fleet_dir=root)
     manifests = compile_fleet_manifests(
         root,
         env,
@@ -1541,16 +1683,36 @@ def direct_plan(
             }
         )
     elif policy_eval["requires_human_approval"]:
-        next_actions.append(
-            {
-                "id": "approve_and_apply",
-                "description": (
-                    "Human approval required by PolicySpec. Review plan and supply an "
-                    "approval token or signed approval record to apply."
-                ),
-                "argv": [*base_argv, "--approval-token", str(policy_eval["approval_digest"])],
-            }
+        pub_keys_doc = load_v3_keys(root)
+        has_signer = bool(
+            pub_keys_doc.get("signing_public_key_b64")
+            or pub_keys_doc.get("authorized_signers")
         )
+        if has_signer:
+            next_actions.append(
+                {
+                    "id": "approve_and_apply",
+                    "description": (
+                        "Human approval required by PolicySpec. A fleet signing key is "
+                        "configured, so supply an Ed25519-signed approval record (JSON or "
+                        "base64url) bound to approval_digest."
+                    ),
+                    "requires_signed_approval_record": True,
+                    "approval_digest": str(policy_eval["approval_digest"]),
+                    "argv": [*base_argv, "--approval-token", "<signed-approval-record>"],
+                }
+            )
+        else:
+            next_actions.append(
+                {
+                    "id": "approve_and_apply",
+                    "description": (
+                        "Human approval required by PolicySpec. Review plan and supply an "
+                        "approval token or signed approval record to apply."
+                    ),
+                    "argv": [*base_argv, "--approval-token", str(policy_eval["approval_digest"])],
+                }
+            )
     else:
         next_actions.append(
             {
@@ -1594,7 +1756,7 @@ def direct_up(
     """Verify policy approval, sign & seal manifests, and push directly to ``bayd`` in parallel."""
     root = Path(fleet_dir)
     fleet_doc = load_fleet_doc(root)
-    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box, fleet_dir=root)
     manifests = compile_fleet_manifests(
         root,
         env,
@@ -1792,7 +1954,7 @@ def direct_status(
     """Fan out ``/v1/status`` and ``/metrics`` concurrently across all boxes in ``env``."""
     root = Path(fleet_dir)
     fleet_doc = load_fleet_doc(root)
-    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box, fleet_dir=root)
     if not selected_boxes:
         raise BayError(f"no boxes configured for env {env!r}", code=ErrorCode.NOT_FOUND)
 
@@ -1882,7 +2044,7 @@ def direct_rollback(
     """Fan out ``/v1/rollback`` across target boxes in ``env``."""
     root = Path(fleet_dir)
     fleet_doc = load_fleet_doc(root)
-    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box, fleet_dir=root)
     if not selected_boxes:
         raise BayError(f"no boxes configured for env {env!r}", code=ErrorCode.NOT_FOUND)
 
@@ -1927,7 +2089,7 @@ def direct_forensics(
     """List or fetch crash ``ForensicBundle`` records from target boxes."""
     root = Path(fleet_dir)
     fleet_doc = load_fleet_doc(root)
-    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box, fleet_dir=root)
     if not selected_boxes:
         raise BayError(f"no boxes configured for env {env!r}", code=ErrorCode.NOT_FOUND)
 
@@ -1986,7 +2148,7 @@ def direct_logs(
     """Fetch (optionally scrubbed) container logs directly from ``bayd``."""
     root = Path(fleet_dir)
     fleet_doc = load_fleet_doc(root)
-    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box)
+    selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box, fleet_dir=root)
     if not selected_boxes:
         raise BayError(f"no boxes configured for env {env!r}", code=ErrorCode.NOT_FOUND)
 

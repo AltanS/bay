@@ -355,7 +355,10 @@ def _fleet_from_fleets_dir() -> Path | None:
 
 
 def fleets_root() -> Path:
-    """``~/.config/bay/fleets``, the directory that holds every fleet on this machine."""
+    """``$XDG_CONFIG_HOME/bay/fleets`` (default ``~/.config/bay/fleets``)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "bay" / "fleets"
     return Path.home() / _FLEETS_DIR
 
 

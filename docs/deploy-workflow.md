@@ -55,7 +55,7 @@ bay v3 status <env>                # parallel GET /v1/status & /metrics across b
 
 > **Important:** `bay v3 plan` / `bay v3 up` do **not** read or update `projects/*/bay.lock`, `group_vars/all/services.yml`, `bay.compat.json`, or `plans/`. Do not casually mix `bay up` and `bay v3 up` on the same box without reconciling pins.
 
-Per-box `bayd` transport settings (`transport`, `bayd_url`, `bayd_port`, `bayd_scheme`, `bearer_token`, `tailnet_device`, `tailnet_ip`) and `[policy]` (`PolicySpec`) live in `bay.fleet.toml` (see [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py) and [`src/bay_spec/models.py`](../src/bay_spec/models.py)). See `bay v3 --help` for `top`, `rollback`, `forensics`, `acl`, and `keys`.
+Per-box `bayd` transport settings (`transport`, `bayd_url`, `bayd_port`, `bayd_scheme`, `bearer_token`, `tailnet_device`, `tailnet_ip`) and `[policy]` (`PolicySpec`) live in `bay.fleet.toml` (when `bayd_url` is omitted, `bay v3` inherits any `endpoint` recorded by `bay migrate` in `bay.v3.state.json`; declared `bay.toml` `secrets`/`fleet_secrets` are loaded automatically from Ansible Vault `group_vars/<env>/secrets.yml` and overridden by `.bay-secrets.<env>.json`; `POST /v1/apply` uses a 180s timeout and never auto-falls back to SSH after a read timeout). See [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py) and [`src/bay_spec/models.py`](../src/bay_spec/models.py), and `bay v3 --help` for `top`, `rollback`, `forensics`, `acl`, and `keys`.
 
 ### Workstation Signer Keys
 

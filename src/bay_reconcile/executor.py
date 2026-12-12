@@ -242,7 +242,11 @@ def _recreate(spec: ContainerSpec, client: DockerClient, cfg: ReconcilerConfig) 
     except Exception:
         if renamed:
             try:
-                client.rename(rollback_name, name)
+                try:
+                    client.rename(rollback_name, name)
+                except Exception:  # noqa: BLE001 - 409 Conflict when failed replacement exists
+                    client.remove(name)
+                    client.rename(rollback_name, name)
                 client.start(name)
             except Exception as restore_exc:  # noqa: BLE001 - never mask create error
                 print(

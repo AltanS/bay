@@ -159,7 +159,7 @@ Run `bay service catalog` (and `bay service catalog <id> --toml`) to inspect the
 
 ## Fleet Files
 
-Run `bay fleet init <name> --scaffold --domain <domain> --email <email>` to bootstrap a complete fleet skeleton (`hosts/`, `group_vars/`, encrypted `secrets.yml`, `0600` `.vault_pass`), or copy templates from [`example/`](../example/) (which includes `example/bay.fleet.toml`, `hosts/`, and `group_vars/`, but not Bay v3's `group_vars/production/bayd.yml` or `bay.v3.keys.json` — generate those via `bay v3 keys init` / `bay migrate prepare`). Do not copy `example/group_vars/all/services.yml` — `bay compile` generates it.
+Run `bay fleet init <name> --scaffold --domain <domain> --email <email>` to bootstrap a complete fleet skeleton (`hosts/production`, `group_vars/all/{main,access_gateway,security,users}.yml`, `group_vars/production/{main,domains,secrets}.yml` encrypted in-place, and `0600` `.vault_pass`), or copy templates from [`example/`](../example/) (which includes `example/bay.fleet.toml`, `hosts/`, and `group_vars/`, but not Bay v3's `group_vars/production/bayd.yml` or `bay.v3.keys.json` — generate those via `bay v3 keys init` / `bay migrate prepare`). Do not copy `example/group_vars/all/services.yml` — `bay compile` generates it.
 
 Key files to edit in a new fleet:
 

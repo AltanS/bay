@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import difflib
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -95,24 +96,25 @@ class InventoryConfig:
                     lines.append(_Line(kind="group", raw=raw_line, group=group_spec))
                 continue
 
-            # Host line
-            host_match = _HOST_RE.match(stripped)
-            if host_match:
-                hostname = host_match.group(1)
-                vars_str = host_match.group(2).strip()
-                variables: dict[str, str] = {}
-                if vars_str:
-                    for pair in vars_str.split():
-                        if "=" in pair:
-                            k, v = pair.split("=", 1)
-                            variables[k] = v
-                host = HostEntry(name=hostname, variables=variables)
-                lines.append(
-                    _Line(kind="host", raw=raw_line, group=current_group, host=host)
-                )
-                continue
+            # Host line (supports quoted values like ansible_ssh_common_args='-o ProxyJump=...')
+            if not current_group.endswith((":vars", ":children")):
+                try:
+                    tokens = shlex.split(stripped)
+                except ValueError:
+                    tokens = []
+                if tokens and "=" not in tokens[0] and all("=" in t for t in tokens[1:]):
+                    hostname = tokens[0]
+                    variables: dict[str, str] = {}
+                    for pair in tokens[1:]:
+                        k, v = pair.split("=", 1)
+                        variables[k] = v
+                    host = HostEntry(name=hostname, variables=variables)
+                    lines.append(
+                        _Line(kind="host", raw=raw_line, group=current_group, host=host)
+                    )
+                    continue
 
-            # Fallback: treat as comment
+            # Fallback: treat as comment (or group:vars / group:children body)
             lines.append(_Line(kind="comment", raw=raw_line))
 
         return lines

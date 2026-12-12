@@ -766,6 +766,10 @@ def deploy(
             console.info(
                 f"Skipping post-deploy healthcheck (--tags={tags} did not include deploy_stack)."
             )
+        elif not (root / "group_vars" / "all" / "services.yml").is_file():
+            console.info(
+                "Skipping post-deploy healthcheck (no group_vars/all/services.yml yet)."
+            )
         else:
             _run_post_deploy_healthcheck(env, root, bay_dir, report_dir=report_dir)
     finally:

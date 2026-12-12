@@ -35,6 +35,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("BAY_FLEET", raising=False)
     monkeypatch.delenv("BAY_FLEET_NAME", raising=False)
     for who in ("AUTHOR", "COMMITTER"):
@@ -73,6 +74,8 @@ def test_fleet_init_scaffold_creates_ready_skeleton(isolated_home: Path) -> None
         "hosts/production",
         "group_vars/all/main.yml",
         "group_vars/all/access_gateway.yml",
+        "group_vars/all/security.yml",
+        "group_vars/all/users.yml",
         "group_vars/production/main.yml",
         "group_vars/production/domains.yml",
         "group_vars/production/secrets.yml",

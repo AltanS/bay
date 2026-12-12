@@ -34,6 +34,7 @@ SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 DEFAULT_BAYD_PORT = 9443
 DEFAULT_TIMEOUT = 30.0
+DEFAULT_APPLY_TIMEOUT = 180.0
 
 
 class BaydClientError(BayError):
@@ -48,12 +49,14 @@ class BaydClientError(BayError):
         box_name: str = "",
         payload: dict[str, Any] | None = None,
         hint: str | None = None,
+        timed_out: bool = False,
     ) -> None:
         super().__init__(message, code=ErrorCode.REMOTE_ERROR, hint=hint)
         self.status_code = status_code
         self.endpoint = endpoint
         self.box_name = box_name
         self.payload = payload
+        self.timed_out = timed_out
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -111,6 +114,7 @@ class BaydClient:
         bearer_token: str | None = None,
         tailnet_device: str | None = None,
         timeout: float = DEFAULT_TIMEOUT,
+        apply_timeout: float | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.base_url = _normalize_base_url(base_url)
@@ -118,6 +122,9 @@ class BaydClient:
         self.bearer_token = bearer_token
         self.tailnet_device = tailnet_device
         self.timeout = timeout
+        self.apply_timeout = (
+            apply_timeout if apply_timeout is not None else max(timeout, DEFAULT_APPLY_TIMEOUT)
+        )
         self.ssl_context = ssl_context
 
     def _headers(self, *, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -140,14 +147,18 @@ class BaydClient:
         *,
         body: bytes | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
         headers = self._headers(extra=extra_headers)
         if body is not None:
             headers.setdefault("Content-Type", "application/json; charset=utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        effective_timeout = self.timeout if timeout is None else timeout
         try:
-            return urllib.request.urlopen(req, timeout=self.timeout, context=self.ssl_context)
+            return urllib.request.urlopen(
+                req, timeout=effective_timeout, context=self.ssl_context
+            )
         except urllib.error.HTTPError as exc:
             raw_err = exc.read()
             payload: dict[str, Any] | None = None
@@ -169,13 +180,26 @@ class BaydClient:
                 box_name=self.box_name,
                 payload=payload,
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except TimeoutError as exc:
+            raise BaydClientError(
+                f"bayd {method} {path} timed out after {effective_timeout:g}s at {self.base_url}",
+                status_code=None,
+                endpoint=path,
+                box_name=self.box_name,
+                hint="Inspect live box state via `bay v3 status` before retrying.",
+                timed_out=True,
+            ) from exc
+        except (urllib.error.URLError, OSError) as exc:
+            is_timeout = isinstance(exc, urllib.error.URLError) and isinstance(
+                exc.reason, TimeoutError
+            )
             raise BaydClientError(
                 f"bayd {method} {path} unreachable at {self.base_url}: {exc}",
                 status_code=None,
                 endpoint=path,
                 box_name=self.box_name,
                 hint="Check Tailnet connectivity, bayd service health, or fall back to SSH bridge.",
+                timed_out=is_timeout,
             ) from exc
 
     def _request_json(
@@ -185,14 +209,31 @@ class BaydClient:
         *,
         json_body: Mapping[str, Any] | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         encoded = (
             json.dumps(json_body, sort_keys=True).encode("utf-8")
             if json_body is not None
             else None
         )
-        with self._open(method, path, body=encoded, extra_headers=extra_headers) as resp:
-            raw = resp.read()
+        try:
+            with self._open(
+                method,
+                path,
+                body=encoded,
+                extra_headers=extra_headers,
+                timeout=timeout,
+            ) as resp:
+                raw = resp.read()
+        except TimeoutError as exc:
+            raise BaydClientError(
+                f"bayd {method} {path} timed out reading response from {self.base_url}",
+                status_code=None,
+                endpoint=path,
+                box_name=self.box_name,
+                hint="Inspect live box state via `bay v3 status` before retrying.",
+                timed_out=True,
+            ) from exc
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
@@ -248,44 +289,57 @@ class BaydClient:
             "remove_orphans": remove_orphans,
         }
         if stream_cb is None:
-            return self._request_json("POST", "/v1/apply", json_body=payload)
+            return self._request_json(
+                "POST", "/v1/apply", json_body=payload, timeout=self.apply_timeout
+            )
 
         encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
         final_result: dict[str, Any] | None = None
-        with self._open(
-            "POST",
-            "/v1/apply",
-            body=encoded,
-            extra_headers={"Accept": "application/x-ndjson"},
-        ) as resp:
-            while True:
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError as exc:
-                    raise BaydClientError(
-                        f"bayd streaming /v1/apply returned invalid NDJSON: {line[:120]}",
-                        endpoint="/v1/apply",
-                        box_name=self.box_name,
-                    ) from exc
-                if not isinstance(event, dict):
-                    continue
-                stream_cb(event)
-                ev_type = event.get("event")
-                if ev_type == "error":
-                    raise BaydClientError(
-                        f"bayd streaming apply error: {event.get('error', 'unknown error')}",
-                        endpoint="/v1/apply",
-                        box_name=self.box_name,
-                        payload=event,
-                    )
-                if ev_type == "result" and isinstance(event.get("data"), dict):
-                    final_result = dict(event["data"])
+        try:
+            with self._open(
+                "POST",
+                "/v1/apply",
+                body=encoded,
+                extra_headers={"Accept": "application/x-ndjson"},
+                timeout=self.apply_timeout,
+            ) as resp:
+                while True:
+                    raw_line = resp.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError as exc:
+                        raise BaydClientError(
+                            f"bayd streaming /v1/apply returned invalid NDJSON: {line[:120]}",
+                            endpoint="/v1/apply",
+                            box_name=self.box_name,
+                        ) from exc
+                    if not isinstance(event, dict):
+                        continue
+                    stream_cb(event)
+                    ev_type = event.get("event")
+                    if ev_type == "error":
+                        raise BaydClientError(
+                            f"bayd streaming apply error: {event.get('error', 'unknown error')}",
+                            endpoint="/v1/apply",
+                            box_name=self.box_name,
+                            payload=event,
+                        )
+                    if ev_type == "result" and isinstance(event.get("data"), dict):
+                        final_result = dict(event["data"])
+        except TimeoutError as exc:
+            raise BaydClientError(
+                f"bayd POST /v1/apply stream timed out at {self.base_url}",
+                status_code=None,
+                endpoint="/v1/apply",
+                box_name=self.box_name,
+                hint="Inspect live box state via `bay v3 status` before retrying.",
+                timed_out=True,
+            ) from exc
 
         if final_result is None:
             raise BaydClientError(
@@ -708,7 +762,10 @@ class AutoFallbackClient:
                 stream_cb=stream_cb,
             )
         except BaydClientError as exc:
-            if exc.status_code is None and self.ssh is not None:
+            # Never auto-fallback to SSH after a timeout on a mutating apply:
+            # bayd may already have started applying the manifest (e.g. during
+            # a CanarySwap healthcheck wait). Only fallback on connect errors.
+            if exc.status_code is None and not exc.timed_out and self.ssh is not None:
                 return self.ssh.apply(
                     manifest,
                     remove_orphans=remove_orphans,
