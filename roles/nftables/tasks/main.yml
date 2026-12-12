@@ -30,7 +30,7 @@
 - name: Install nftables
   ansible.builtin.apt:
     name: nftables
-    state: "{{ apt_package_state }}"
+    state: "{{ apt_package_state | default('present') }}"
   become: true
   become_user: root
 

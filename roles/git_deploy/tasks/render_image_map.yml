@@ -89,7 +89,7 @@
     _remote_built_image_refs: >-
       {{
         _global_remote_build_services | default([])
-        | map('extract', services)
+        | map('extract', services | default({}))
         | selectattr('image', 'defined')
         | map(attribute='image')
         | list

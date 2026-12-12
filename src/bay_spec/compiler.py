@@ -244,7 +244,7 @@ def compile_box_manifest(
         }
         # Avoid leaking secret env into container spec dict when per-box encryption is enabled
         spec_env = {} if box_public_key_b64 else merged_env
-        networks = tuple(str(n) for n in (project.get("networks") or ("bay-services",)))
+        networks = tuple(str(n) for n in (project.get("networks") or ("services",)))
         volumes = tuple(str(v) for v in (project.get("volumes") or ()))
         ports = tuple(str(p) for p in (project.get("ports") or ()))
         raw_cpus = project.get("cpus")

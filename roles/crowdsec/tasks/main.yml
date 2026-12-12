@@ -749,7 +749,9 @@
     # `grep` WITHOUT -q on purpose: -q exits on first match, nft takes SIGPIPE
     # on the remaining ~2MB of blocklist sets, and pipefail turns the successful
     # match into rc 141 — the poll would never pass. Plain grep reads all input.
-    cmd: set -o pipefail && nft list table ip crowdsec | grep "set" > /dev/null
+    # Check for chain or set: crowdsec-firewall-bouncer v0.0.38+ creates the
+    # chains at startup and only creates sets lazily when the first ban arrives.
+    cmd: set -o pipefail && nft list table ip crowdsec | grep -E "chain|set" > /dev/null
     executable: /bin/bash
   register: _bouncer_nft_check
   until: _bouncer_nft_check.rc == 0
@@ -776,7 +778,9 @@
     # `grep` WITHOUT -q on purpose: -q exits on first match, nft takes SIGPIPE
     # on the remaining ~2MB of blocklist sets, and pipefail turns the successful
     # match into rc 141 — the poll would never pass. Plain grep reads all input.
-    cmd: set -o pipefail && nft list table ip crowdsec | grep "set" > /dev/null
+    # Check for chain or set: crowdsec-firewall-bouncer v0.0.38+ creates the
+    # chains at startup and only creates sets lazily when the first ban arrives.
+    cmd: set -o pipefail && nft list table ip crowdsec | grep -E "chain|set" > /dev/null
     executable: /bin/bash
   register: _bouncer_recovery_check
   until: _bouncer_recovery_check.rc == 0

@@ -3,6 +3,14 @@
 
 nftables_config_path: /etc/nftables.conf
 
+# Allowed inbound TCP/UDP ports (override in group_vars/all/security.yml)
+firewall_allowed_tcp_ports:
+  - 22
+  - 80
+  - 443
+
+firewall_allowed_udp_ports: []
+
 # IPs that bypass CrowdSec bouncer enforcement entirely.
 # These are accepted at priority -20 (before CrowdSec's -10) so CAPI
 # community blocklist decisions cannot lock out admin access.

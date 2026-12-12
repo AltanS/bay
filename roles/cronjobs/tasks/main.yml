@@ -1,6 +1,12 @@
 ---
 # Maintenance cron jobs
 
+- name: Ensure cron package is installed (minimal Debian 13+ cloud images omit it)
+  ansible.builtin.apt:
+    name: cron
+    state: present
+  become: true
+
 # Resolve effective schedules. Build servers (inventory_hostname matches the
 # `build_server` group var) get daily prune instead of weekly when
 # cronjobs_build_server_daily is true.

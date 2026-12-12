@@ -26,7 +26,7 @@ Machine-compiled from Bay's top-level playbooks and every `roles/*/defaults/main
 | [`bayd`](#bayd) | [`defaults/main.yml`](../roles/bayd/defaults/main.yml) | 31 |
 | [`boot_safety`](#boot-safety) | [`defaults/main.yml`](../roles/boot_safety/defaults/main.yml) | 3 |
 | `build_image` | [`defaults/main.yml`](../roles/build_image/defaults/main.yml) | 0 |
-| [`common`](#common) | [`defaults/main.yml`](../roles/common/defaults/main.yml) | 5 |
+| [`common`](#common) | [`defaults/main.yml`](../roles/common/defaults/main.yml) | 6 |
 | [`container_lifecycle`](#container-lifecycle) | [`defaults/main.yml`](../roles/container_lifecycle/defaults/main.yml) | 13 |
 | [`cronjobs`](#cronjobs) | [`defaults/main.yml`](../roles/cronjobs/defaults/main.yml) | 12 |
 | [`crowdsec`](#crowdsec) | [`defaults/main.yml`](../roles/crowdsec/defaults/main.yml) | 70 |
@@ -40,7 +40,7 @@ Machine-compiled from Bay's top-level playbooks and every `roles/*/defaults/main
 | [`kernel_module_blocklist`](#kernel-module-blocklist) | [`defaults/main.yml`](../roles/kernel_module_blocklist/defaults/main.yml) | 1 |
 | [`log_archive`](#log-archive) | [`defaults/main.yml`](../roles/log_archive/defaults/main.yml) | 11 |
 | [`netplan`](#netplan) | [`defaults/main.yml`](../roles/netplan/defaults/main.yml) | 4 |
-| [`nftables`](#nftables) | [`defaults/main.yml`](../roles/nftables/defaults/main.yml) | 10 |
+| [`nftables`](#nftables) | [`defaults/main.yml`](../roles/nftables/defaults/main.yml) | 12 |
 | [`outbound_monitor`](#outbound-monitor) | [`defaults/main.yml`](../roles/outbound_monitor/defaults/main.yml) | 20 |
 | [`rename_migration`](#rename-migration) | [`defaults/main.yml`](../roles/rename_migration/defaults/main.yml) | 10 |
 | [`sshd_hardening`](#sshd-hardening) | [`defaults/main.yml`](../roles/sshd_hardening/defaults/main.yml) | 3 |
@@ -217,6 +217,7 @@ Source: [`roles/common/defaults/main.yml`](../roles/common/defaults/main.yml)
 | Variable | Default | Note |
 |---|---|---|
 | `common_timezone` | `UTC` |  |
+| `apt_package_state` | `present` |  |
 | `common_packages` | `[curl, wget, vim, … (10 items)]` | software-properties-common was removed: Debian trixie has no such package and no Bay role calls add-apt-repository. `st… |
 | `common_locale` | `en_US.UTF-8` |  |
 | `journald_max_use` | `500M` | worst case. Override per-host in group_vars if a host needs more. |
@@ -548,6 +549,8 @@ Source: [`roles/nftables/defaults/main.yml`](../roles/nftables/defaults/main.yml
 | Variable | Default | Note |
 |---|---|---|
 | `nftables_config_path` | `/etc/nftables.conf` |  |
+| `firewall_allowed_tcp_ports` | `[22, 80, 443]` | Allowed inbound TCP/UDP ports (override in group_vars/all/security.yml) |
+| `firewall_allowed_udp_ports` | `[]` |  |
 | `crowdsec_trusted_ips` | `[]` | Set in consumer group_vars — e.g., your company VPN exit IP. |
 | `nftables_container_host_ports` | `[]` | Tighten this on a host you can still reach out-of-band. |
 | `nftables_forward_permissive` | `true` | host whose container networking you have verified, and out-of-band. |

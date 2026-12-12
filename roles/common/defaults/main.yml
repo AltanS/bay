@@ -2,6 +2,7 @@
 # Common role defaults
 
 common_timezone: UTC
+apt_package_state: present
 
 # software-properties-common was removed: Debian trixie has no such package and no Bay role calls add-apt-repository. `state: present` leaves it installed on existing Ubuntu hosts.
 common_packages:

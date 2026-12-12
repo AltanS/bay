@@ -1117,12 +1117,12 @@ def default_box_client(
     bearer = (
         str(box_cfg["bearer_token"])
         if box_cfg.get("bearer_token")
-        else os.environ.get("BAYD_TOKEN")
+        else (os.environ.get("BAYD_TOKEN") or os.environ.get("BAYD_BEARER_TOKEN"))
     )
     tailnet_device = (
         str(box_cfg["tailnet_device"])
         if box_cfg.get("tailnet_device")
-        else os.environ.get("BAY_TAILNET_DEVICE")
+        else (os.environ.get("BAY_TAILNET_DEVICE") or os.environ.get("BAYD_TAILNET_DEVICE"))
     )
     ssh_host = str(box_cfg.get("ssh_host") or box_cfg.get("tailnet_ip") or box_name)
     ssh_user = str(box_cfg.get("ssh_user") or "root")
