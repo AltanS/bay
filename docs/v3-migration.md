@@ -151,7 +151,7 @@ database backup in `bay.toml` (`pitr`), see [backups.md](backups.md#continuous-w
 The old `bayd_pitr_wal_*` helpers were removed: they ran `archive_command` on the host, which a
 Postgres in a container cannot call.
 
-Note on env var naming: `bay migrate` reads `BAYD_BEARER_TOKEN` (`--token`), whereas `bay v3` reads `BAYD_TOKEN` (or `bearer_token` in `bay.fleet.toml`) — see [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py) and [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py).
+Note on env var naming: `bay migrate` reads `BAYD_BEARER_TOKEN` (`--token`), and `bay v3` checks `BAYD_TOKEN` with `BAYD_BEARER_TOKEN` fallback (or `bearer_token` in `bay.fleet.toml`) — see [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py) and [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py).
 
 ## Per-Box Secret Migration
 

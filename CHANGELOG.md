@@ -8,6 +8,27 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [3.4.1] - 2026-12-12
+
+### Added
+- **Agent-first documentation codegen (`scripts/gen_reference_docs.py`, `make docs-ref`, `make docs-check`).** Compiles [`docs/reference-roles.md`](docs/reference-roles.md) directly from all 6 top-level playbooks and all 33 `roles/*/defaults/main.yml`, compiles [`docs/reference-v3.md`](docs/reference-v3.md) from `src/bayd/server.py` (HTTP routes), `src/bayd/telemetry.py` (Prometheus metrics), `src/bay_cli/v3_mcp.py` (7 native MCP tools), and `src/bay_cli/cli.py` (per-command `--json` support matrix), and generates schema reference tables directly into `bay-toml.md`, `services.md`, `plan.md`, and `deploy-receipt.md`.
+- **Agent-ready GitHub Pages bundle (`scripts/build_docs_site.py`).** Static docs builds now emit `llms.txt`, `llms-full.txt`, raw `.md` mirrors (`raw/*.md`, `raw/SKILL.md`), publish all 7 Draft 2020-12 JSON Schemas under `schemas/vX.Y.Z/` and `schemas/latest/`, and rewrite + validate relative repo code links (`../src/...`, `../roles/...`) into GitHub `blob/main/` and `tree/main/` URLs.
+- **Read-only `--check` mode on `scripts/gen_alert_docs.py`** and unified `.githooks/pre-commit` sync for alert docs, generated references, `SKILL.md`, and TOC blocks.
+
+### Changed
+- **Agent-first documentation overhaul (~9,200 net lines removed).** Deleted 4 obsolete/duplicate docs (`docs/build-strategies.md`, `docs/multi-region.md`, `docs/features.md`, `docs/forward-auth.md`), condensed deep reference pages (`plan.md`, `services.md`, `layout-scenarios.md`, `bay-toml.md`, `build-pipeline.md`, `access-gateways.md`, `tailnet-ingress.md`, `tailnet-naming.md`, `crowdsec.md`, `backups.md`, `alerting.md`) to invariants + direct code links + generated tables, and fixed verified doc-vs-code inconsistencies across `README.md`, `SKILL.md`, `architecture.md`, `security.md`, `v3-migration.md`, `deploy-workflow.md`, `builds.md`, `networking.md`, `reconciler.md`, `rollout-playbook.md`, `host-upgrade.md`, `operations.md`, `debug-agent.md`, `install.md`, `onboarding.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `adr/002-log-archival.md`.
+
+### Fixed
+- **Fresh-fleet Debian 13 provisioning defaults.** Added missing fallback defaults for `apt_cache_valid_time` (`3600` in `provision.yml`), `apt_package_state` (`present` in `roles/common/defaults/main.yml` and `roles/nftables/tasks/main.yml`), and `firewall_allowed_tcp_ports` (`[22, 80, 443]`) / `firewall_allowed_udp_ports` (`[]`) in `roles/nftables/defaults/main.yml`.
+- **Debian 13 minimal cloud image `cron` dependency.** `roles/cronjobs` now ensures the `cron` package is installed before managing crontabs.
+- **CrowdSec firewall bouncer v0.0.38 verification on fresh hosts.** Updated `roles/crowdsec/tasks/main.yml` to accept `chain|set` in the bouncer nftables table check, since v0.0.38 creates chains immediately and sets lazily on first ban.
+- **`bay deploy --rig` before `services.yml` exists.** Defaulted `services | default({})` in `roles/git_deploy/tasks/render_image_map.yml`.
+- **Bay v3 default Docker network & token env parity.** Changed `bay_spec.compiler` default network from `bay-services` to `services` (matching v2 so `POST /v1/adopt` achieves zero-restart adoption and `bayd` starts containers on the shared bridge network), and added `BAYD_BEARER_TOKEN` / `BAYD_TAILNET_DEVICE` env fallbacks in `bay_cli.v3_control` to match `bay migrate`.
+
+### Upgrade notes
+- No breaking changes for existing fleets.
+- Run `bay self update` (and `bay skill update` on editable dev checkouts) to refresh local `SKILL.md` copies.
+
 ## [3.4.0] - 2026-12-11
 
 ### Added
