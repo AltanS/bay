@@ -102,16 +102,11 @@ class StateStore:
     """Thread-safe and process-safe store for :class:`BaydState`."""
 
     def __init__(self, state_dir: Path) -> None:
-        self._state_dir = state_dir
         self._state_path = state_dir / "state.json"
         self._state_lock_path = state_dir / ".state.lock"
         self._host_lock_path = state_dir / ".host.lock"
         self._thread_lock = threading.RLock()
         self._host_thread_lock = threading.RLock()
-
-    @property
-    def state_path(self) -> Path:
-        return self._state_path
 
     @contextmanager
     def _file_lock(self, lock_path: Path) -> Iterator[None]:
@@ -141,11 +136,6 @@ class StateStore:
             if not isinstance(raw, Mapping):
                 return BaydState()
             return BaydState.from_dict(raw)
-
-    def save(self, state: BaydState) -> None:
-        """Persist ``state`` atomically under ``flock``."""
-        with self._thread_lock, self._file_lock(self._state_lock_path):
-            atomic_write_json(self._state_path, state.to_dict(), mode=0o600)
 
     @contextmanager
     def update(self) -> Iterator[BaydState]:

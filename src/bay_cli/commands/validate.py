@@ -43,9 +43,6 @@ _GIT_DEPLOY_CONFIG_FILES = [
 _TOKEN_RE = re.compile(r"\{\{\s*secrets\.(\w+)\s*\}\}")
 
 
-app = typer.Typer(help="Validate configuration files.")
-
-
 # ── Stale config detection ────────────────────────────────────────────────
 
 def _read_stack_name_local(root: Path) -> str | None:
@@ -2530,14 +2527,6 @@ def _validate_ingress_box(
         )
         return
     result.ok(f"Ingress box         {ingress} runs Headscale (region {region})")
-
-
-def _has_key(node: Any, key: str) -> bool:
-    if isinstance(node, dict):
-        return key in node or any(_has_key(v, key) for v in node.values())
-    if isinstance(node, list):
-        return any(_has_key(v, key) for v in node)
-    return False
 
 
 def _validate_build_repos(root: Path, result: ValidationResult) -> None:

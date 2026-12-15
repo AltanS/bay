@@ -193,19 +193,6 @@
 
     # ── Cross-region link resolution ────────────────────────────────────
 
-    - name: Compute link targets for this region
-      ansible.builtin.set_fact:
-        link_targets: >-
-          {{
-            _link_entries | default([])
-            | selectattr('value.region', 'defined')
-            | selectattr('value.region', 'in', group_names)
-            | map(attribute='key')
-            | list
-            | unique
-          }}
-      tags: [always]
-
     - name: Build link port map
       # Resolve from the unfiltered services/accessories dict so cross-
       # region link targets (which are absent from the local active_* sets)

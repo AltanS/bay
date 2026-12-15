@@ -16,7 +16,6 @@ from __future__ import annotations
 import typer
 
 Exit = typer.Exit
-Abort = typer.Abort
 
 
 def _click_exception_base() -> type[Exception]:
@@ -27,9 +26,6 @@ def _click_exception_base() -> type[Exception]:
 
 
 ClickException = _click_exception_base()
-
-#: What Click passes through unchanged: a clean exit, an abort or a usage error.
-PASSTHROUGH: tuple[type[BaseException], ...] = (Exit, Abort, ClickException)
 
 
 def exit_code_of(exc: BaseException) -> int | None:

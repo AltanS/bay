@@ -736,18 +736,6 @@ REPORT_DIR_VAR = "bay_reconciler_report_dir"
 _UNTOUCHED_KINDS = {"NoOp"}
 
 
-def purge_reconcile_reports(bay_dir: Path) -> None:
-    """Delete last run's reports. Called BEFORE the playbook, so a report that
-    is present afterwards can only be this run's. Without this a tags-filtered
-    or failed deploy would silently inherit the previous run's touched list."""
-    report_dir = bay_dir / REPORT_DIRNAME
-    try:
-        for f in report_dir.glob("*.json"):
-            f.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
 def new_report_dir() -> Path:
     """A fresh, empty report directory outside every working tree.
 

@@ -4,7 +4,7 @@
 
 # Build strategy: local builds on this server
 git_deploy_build_strategy: local
-git_deploy_build_mem_limit: "2g"
+git_deploy_build_mem_limit: "2G"
 
 # Alerts are configured in group_vars/all/alerts.yml — see `bay alerts`
 # and docs/alerting.md. Do not add alert sinks here: env-level group_vars

@@ -467,7 +467,7 @@ def _record_telegram_failure(reason: str) -> None:
 
     Observability contract Phase 1: every Telegram send failure must be
     recorded so operators can detect alert-pipeline outages. See
-    docs/build-pipeline-observability-contract.md.
+    docs/alerting.md and docs/build-pipeline.md.
     """
     try:
         TELEGRAM_FAILURES_LOG.parent.mkdir(parents=True, exist_ok=True)

@@ -41,7 +41,6 @@ ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
 ERR_METHOD_NOT_FOUND = -32601
 ERR_INVALID_PARAMS = -32602
-ERR_INTERNAL = -32603
 
 
 def _tool_definitions() -> list[dict[str, Any]]:

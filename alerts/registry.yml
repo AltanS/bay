@@ -9,8 +9,7 @@
 #
 # Fields
 # ------
-#   level               One of the severity ladder in
-#                       docs/build-pipeline-observability-contract.md:
+#   level               One of the severity ladder in docs/alerting.md:
 #                       debug < info < warn < critical. Static — escalation is
 #                       modelled as a *separate* alert, not a mutating level.
 #   source              Where it fires from, as <role>/<file>. Documentation

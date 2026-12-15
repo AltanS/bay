@@ -1277,7 +1277,7 @@ def logs(
 
     Only names from services.yml are accepted. Rig containers (traefik,
     headscale, bay-webhook, zot) are framework plumbing, not services —
-    use `ssh debugbot@<host> "docker logs <name>"` for those, or
+    use `ssh debugbot@<host> "sudo bay-docker-ro logs <name>"` for those, or
     `bay gateway status` for headscale health.
 
     Date-shaped --since values (YYYY-MM-DD) address the archive and require

@@ -29,10 +29,9 @@ security_fail2ban_enabled: false
 # Disable geerlingguy.security auto-updates (handled by common role)
 security_autoupdate_enabled: false
 
-# IPs that bypass CrowdSec bouncer enforcement entirely.
-# These are accepted at nftables priority -20, before CrowdSec's -10,
-# so community blocklist (CAPI) decisions cannot lock out admin access.
-# Use your company VPN exit IP, CI runner IP, or other trusted sources.
+# IPs excluded from CrowdSec bouncer enforcement (`crowdsec-firewall-bouncer`
+# `exclude_ips`), so community blocklist (CAPI) decisions cannot lock out admin
+# access. Use your company VPN exit IP, CI runner IP, or other trusted sources.
 crowdsec_trusted_ips: []
 # - 203.0.113.50/32    # Company VPN
 # - 198.51.100.0/24    # Office subnet
@@ -61,7 +60,7 @@ crowdsec_acquisition:
     labels:
       type: syslog
 
-# Map VPN IPs to trellis-crowdsec's whitelist variable
+# Map VPN IPs to CrowdSec's whitelist variable
 ip_whitelist: "{{ vpn_allowed_ips + ['127.0.0.0/8'] }}"
 
 # Crawl exclusion paths (no /wp-json/ needed for non-WordPress)

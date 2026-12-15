@@ -19,7 +19,8 @@ def status(
         "--json",
         help=(
             "Print one JSON document: framework, fleet, and the deploy receipt "
-            "of every box (read over SSH). Schema: docs/architecture.md."
+            "of every box (read over SSH). Schema: src/bay_cli/schemas/status.schema.json "
+            "(docs/deploy-receipt.md)."
         ),
     ),
     env: Optional[str] = typer.Option(

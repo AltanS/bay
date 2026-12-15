@@ -33,7 +33,6 @@ class HostEntry:
 
 # Internal representation: each line is tagged
 _LINE_RE = re.compile(r"^\[([^\]]+)\]\s*$")
-_HOST_RE = re.compile(r"^(\S+)((?:\s+\w+=\S+)*)\s*$")
 
 
 @dataclass

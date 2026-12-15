@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://example.com/schemas/services.schema.json",
+  "$id": "https://github.com/AltanS/bay/schemas/services.schema.json",
   "title": "Bay services.yml",
   "description": "Schema for the Bay framework services.yml configuration file.",
   "type": "object",

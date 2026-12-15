@@ -355,28 +355,6 @@ def behind_remote(repo: Path) -> tuple[bool | None, str | None]:
     return int(count) > 0, None
 
 
-def push(repo: Path) -> tuple[bool, str | None]:
-    """Push HEAD to its remote branch. ``(pushed, problem)``. Never prompts.
-
-    The upstream remote wins, else ``origin``, else the first remote. A repo
-    with no remote returns ``(False, None)``: there is nothing to push to.
-    """
-    remotes = (_out(repo, "remote") or "").split()
-    if not remotes:
-        return False, None
-    upstream = _out(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-    if upstream:
-        proc = _run(repo, "push", "--quiet", timeout=120)
-    else:
-        remote = "origin" if "origin" in remotes else remotes[0]
-        proc = _run(repo, "push", "--quiet", remote, "HEAD", timeout=120)
-    if proc is None:
-        return False, "git push timed out"
-    if proc.returncode != 0:
-        return False, git_detail(str(proc.stderr)) or "git push failed"
-    return True, None
-
-
 def commit_paths(repo: Path, paths: list[Path], message: str) -> str:
     """Stage ``paths`` and commit only them. Return the new HEAD.
 

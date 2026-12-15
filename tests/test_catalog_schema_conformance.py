@@ -23,9 +23,10 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator
 
-from bay_cli.catalog import _package_framework_root, load_catalog
+from bay_cli.catalog import load_catalog
+from bay_cli.context import package_root
 
-ROOT = _package_framework_root()
+ROOT = package_root()
 SCHEMA = json.loads((ROOT / "src" / "bay_cli" / "schemas" / "services.schema.json").read_text())
 CATALOG = load_catalog(ROOT, ROOT / "does-not-exist")
 

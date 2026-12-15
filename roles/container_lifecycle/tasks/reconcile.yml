@@ -718,7 +718,6 @@
             stdin: "{{ _reconcile_result.stdout | default('') }}"
           environment:
             PYTHONPATH: "{{ stack_dir }}/.reconcile"
-          register: _reconcile_receipt
           # A record of the deploy, not a change to it: an idempotent deploy
           # keeps a recap with changed=0.
           changed_when: false

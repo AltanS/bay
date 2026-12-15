@@ -616,14 +616,6 @@ def _status_v2(
     return _parse_status_v2(proc.stdout, repo, top)
 
 
-def dirty_paths(repo: Path) -> list[str]:
-    """Tracked-modified and untracked paths of the fleet, relative to it (plans/ left out)."""
-    kind, top = _where_and_top(repo)
-    if kind == NOT_GIT or top is None:
-        raise git_failed(("status",), None)
-    return _status_v2(repo, top)[6]
-
-
 def state(repo: Path, *, fetch: bool = True) -> State:
     """The sync state of the fleet at ``repo``. ``fetch=False`` reads the last fetch."""
     kind, top = _where_and_top(repo)

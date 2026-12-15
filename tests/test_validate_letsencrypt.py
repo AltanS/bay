@@ -13,13 +13,13 @@ from __future__ import annotations
 import pytest
 import yaml
 
-from bay_cli.catalog import _package_framework_root
 from bay_cli.commands.validate import (
     ValidationResult,
     _validate_letsencrypt_email,
 )
+from bay_cli.context import package_root
 
-ROOT = _package_framework_root()
+ROOT = package_root()
 
 
 def _check(value: object | None, *, present: bool = True) -> ValidationResult:

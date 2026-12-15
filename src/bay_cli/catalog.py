@@ -47,15 +47,6 @@ class CatalogEntry:
 _VALID_CATEGORIES = {"service", "accessory"}
 
 
-def _package_framework_root() -> Path:
-    """Resolve the framework root from this package's file location.
-
-    The package lives at ``<framework_root>/src/bay_cli/``, so the
-    framework root is three levels up from this file.
-    """
-    return Path(__file__).resolve().parent.parent.parent
-
-
 def load_catalog(
     framework_root: Path,
     fleet_root: Path,

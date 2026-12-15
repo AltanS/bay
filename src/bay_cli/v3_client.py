@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shlex
 import ssl
 import subprocess
@@ -388,10 +387,6 @@ class BaydClient:
             data: bytes = resp.read()
         return data.decode("utf-8", errors="replace")
 
-    def metrics_parsed(self) -> dict[str, float]:
-        """Fetch and parse ``GET /metrics`` into a flat float mapping."""
-        return parse_prometheus_metrics(self.metrics())
-
 
 def manifest_to_reconcile_bundle(
     manifest: HostManifest,
@@ -688,25 +683,6 @@ class SshBridgeClient:
             )
         return raw
 
-    def close_control_master(self) -> None:
-        """Close the persistent SSH ControlMaster socket if open."""
-        sock = self._resolved_control_path()
-        if not os.path.exists(sock):
-            return
-        argv = [
-            "ssh",
-            "-O",
-            "exit",
-            "-o",
-            f"ControlPath={sock}",
-            f"{self.user}@{self.host}",
-        ]
-        exec_fn: SubprocessRunner = self.runner or subprocess.run
-        try:
-            exec_fn(argv, text=True, capture_output=True, timeout=5, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-
 
 class AutoFallbackClient:
     """Prefers direct ``bayd`` HTTP/Tailnet and falls back to multiplexed SSH on connect error."""
@@ -790,6 +766,3 @@ class AutoFallbackClient:
 
     def metrics(self) -> str:
         return self.bayd.metrics()
-
-    def metrics_parsed(self) -> dict[str, float]:
-        return self.bayd.metrics_parsed()

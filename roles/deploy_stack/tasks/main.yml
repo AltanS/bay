@@ -109,7 +109,6 @@
         env_secrets: "{{ item.value.env.get('secret', []) }}"
         env_database: "{{ item.value.database | default(false) }}"
       when: item.value.env is defined or item.value.database is defined
-      register: _deploy_stack_service_env_result
       no_log: true
 
     - name: Generate accessory env files
@@ -129,7 +128,6 @@
         env_secrets: "{{ item.value.env.get('secret', []) }}"
         env_database: false
       when: item.value.env is defined
-      register: _deploy_stack_accessory_env_result
       no_log: true
 
     # ── Rig credential env files ───────────────────────────────────────

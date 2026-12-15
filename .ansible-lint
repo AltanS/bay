@@ -88,12 +88,11 @@ mock_roles:
 
 # Required extra-vars for playbooks that template them into `hosts:`/`name:`.
 # Keep in sync with the syntax-check invocation in tests/test_framework.sh —
-# without accessory/backup_file, restore.yml fails ansible-lint's own
-# syntax-check with "'accessory' is undefined".
+# without accessory, restore.yml fails ansible-lint's own syntax-check with
+# "'accessory' is undefined".
 extra_vars:
   target_host: all
   accessory: postgres
-  backup_file: /dev/null
 
 warn_list:
   - experimental

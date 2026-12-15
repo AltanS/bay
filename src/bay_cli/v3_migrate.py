@@ -36,7 +36,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from bay_cli import compat
 from bay_cli.utils.atomic import atomic_write_text
@@ -67,21 +67,6 @@ class BaydClientError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
-
-
-class BaydMigrationClient(Protocol):
-    """Minimal JSON transport interface for talking to a box's ``bayd`` API."""
-
-    def request_json(
-        self,
-        method: str,
-        path: str,
-        payload: Mapping[str, Any] | None = None,
-        *,
-        token: str | None = None,
-        device: str | None = None,
-        timeout: float = 15.0,
-    ) -> dict[str, Any]: ...
 
 
 def _now_rfc3339() -> str:

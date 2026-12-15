@@ -3,8 +3,8 @@
 # IPs listed here can access services with access: vpn
 #
 # Used in two places:
-#   1. Traefik IPAllowList middleware (M6) - restricts HTTP routing
-#   2. CrowdSec whitelist (M3) - prevents blocking trusted IPs
+#   1. Traefik IPAllowList middleware - restricts HTTP routing
+#   2. CrowdSec whitelist - prevents blocking trusted IPs
 #
 # Accepts individual IPs and CIDR ranges.
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,11 +24,11 @@ def _commented_map() -> type:
 
 
 class StackConfig:
-    """Read/write interface to the consumer's group_vars YAML files.
+    """Read-only interface to the consumer's group_vars YAML files.
 
-    Read-only: it loads the YAML files and answers questions about them.
-    Bay writes the generated services file through the compiler, and the
-    other files by hand or through their own verbs.
+    Loads the YAML files and answers questions about them. Bay writes the
+    generated services file through the compiler, and the other files by hand
+    or through their own verbs.
     """
 
     def __init__(self, root: Path) -> None:
@@ -43,7 +42,6 @@ class StackConfig:
         self._yaml.explicit_start = True
 
         self._services_path = root / "group_vars" / "all" / "services.yml"
-        self._original: CommentedMap | None = None
         self._working: CommentedMap | None = None
         self._loaded = False
 
@@ -54,72 +52,18 @@ class StackConfig:
             self._load()
 
     def _load(self) -> None:
-        """Load services.yml and create the working copy."""
+        """Load services.yml."""
         if not self._services_path.is_file():
             raise BayError(f"services.yml not found: {self._services_path}")
 
         with self._services_path.open() as f:
-            self._original = self._yaml.load(f)
+            loaded = self._yaml.load(f)
 
-        if not isinstance(self._original, _commented_map()):
+        if not isinstance(loaded, _commented_map()):
             raise BayError(f"services.yml is not a valid YAML mapping: {self._services_path}")
 
-        self._working = copy.deepcopy(self._original)
+        self._working = loaded
         self._loaded = True
-
-    def load_services(self) -> CommentedMap:
-        """Return the working copy of services.yml."""
-        self._ensure_loaded()
-        return self._working  # type: ignore[return-value]
-
-    def load_file(self, relative_path: str) -> CommentedMap:
-        """Load an arbitrary YAML file relative to the consumer root."""
-        path = self._root / relative_path
-        if not path.is_file():
-            raise BayError(f"File not found: {path}")
-        with path.open() as f:
-            data = self._yaml.load(f)
-        if not isinstance(data, _commented_map()):
-            raise BayError(f"Not a valid YAML mapping: {path}")
-        return data
-
-    def load_domains(self, env: str = "production") -> dict[str, Any]:
-        """Load domain config from group_vars/<env>/domains.yml."""
-        path = self._root / "group_vars" / env / "domains.yml"
-        if not path.is_file():
-            return {}
-        with path.open() as f:
-            data = self._yaml.load(f)
-        return dict(data) if isinstance(data, dict) else {}
-
-    def load_secret_keys(self) -> list[str]:
-        """Scan services.yml for all env.secret key names.
-
-        Returns the union of all secret key names across services and
-        accessories. Does NOT read vault files or attempt decryption.
-        """
-        self._ensure_loaded()
-        keys: list[str] = []
-
-        for section in ("services", "accessories"):
-            block = self._working.get(section)  # type: ignore[union-attr]
-            if not isinstance(block, dict):
-                continue
-            for _name, svc in block.items():
-                if not isinstance(svc, dict):
-                    continue
-                env = svc.get("env")
-                if not isinstance(env, dict):
-                    continue
-                secret = env.get("secret")
-                if isinstance(secret, list):
-                    # List form: env.j2 auto-prefixes with SERVICE_NAME_SECRET_NAME
-                    prefix = _name.upper().replace("-", "_")
-                    keys.extend(f"{prefix}_{s}" for s in secret)
-                elif isinstance(secret, dict):
-                    keys.extend(secret.values())
-
-        return keys
 
     # ── Services ─────────────────────────────────────────────────────
 
@@ -148,19 +92,7 @@ class StackConfig:
                 return dict(block[name])
         return None
 
-    # ── Multi-Region Detection ───────────────────────────────────────
-
-    def is_multi_region(self, env: str = "production") -> bool:
-        """Check if the inventory uses a multi-region structure.
-
-        Detects the ``[production:children]`` pattern in the inventory
-        INI file.
-        """
-        inv_path = self._root / "hosts" / env
-        if not inv_path.is_file():
-            return False
-        content = inv_path.read_text()
-        return f"[{env}:children]" in content
+    # ── Multi-Region Domain Helpers ──────────────────────────────────
 
     def get_domain_base(self, env: str = "production") -> str | None:
         """Read domain_base from group_vars config.
@@ -207,20 +139,6 @@ class StackConfig:
             if isinstance(data, dict) and "domain_base" in data:
                 result[subdir.name] = str(data["domain_base"])
         return result
-
-    def resolve_domain_bases(self, env: str = "production") -> dict[str, str]:
-        """Region -> domain_base, for expanding `{{ domain_base }}` domains.
-
-        Multi-region consumers set it per region subdir. Single-region ones set
-        it once (group_vars/<env>/ or group_vars/all/) where there is no region
-        key at all — map that under `env` so a service with no `regions:` still
-        expands instead of falling through to the unresolved backstop.
-        """
-        bases = self.get_domain_bases()
-        if bases:
-            return bases
-        single = self.get_domain_base(env)
-        return {env: single} if single else {}
 
     def resolve_region_vars(self, env: str = "production") -> dict[str, dict[str, str]]:
         """Region -> its scalar group_vars, for expanding templated domains.

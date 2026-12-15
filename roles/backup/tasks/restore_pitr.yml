@@ -499,7 +499,6 @@
       ansible.builtin.shell:
         executable: /bin/bash
         cmd: "{{ _pt_wait }}"
-      register: _pt_wait_end
       changed_when: false
       when: _pt_wait_first.rc == 3
 

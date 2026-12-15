@@ -161,7 +161,6 @@
       loop: "{{ 'roles/git_deploy/files/webhook' | bay_tree_files }}"
       loop_control:
         label: "{{ item }}"
-      register: _webhook_files
 
     # The receiver's identity: a hash of its build context (the files the
     # copy above ships, the Dockerfile among them), computed on the control

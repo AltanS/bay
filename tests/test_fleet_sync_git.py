@@ -197,13 +197,13 @@ def _fail_git(monkeypatch: pytest.MonkeyPatch, word: str, *, rc: int | None) -> 
 
 
 @pytest.mark.parametrize("rc", [None, 128])
-def test_dirty_paths_fails_closed(
+def test_status_fails_closed(
     repos: dict[str, Path], monkeypatch: pytest.MonkeyPatch, rc: int | None
 ) -> None:
     (repos["a"] / "scratch").write_text("x\n")
     _fail_git(monkeypatch, "status", rc=rc)
     with pytest.raises(fleetsync.SyncError) as err:
-        fleetsync.dirty_paths(repos["a"])
+        fleetsync.state(repos["a"], fetch=False)
     assert err.value.reason == "git_failed"
     assert "git status" in str(err.value)
     assert ("timed out" if rc is None else "index file corrupt") in str(err.value)

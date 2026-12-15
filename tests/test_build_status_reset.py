@@ -1,7 +1,7 @@
 """Tests for the circuit-breaker Phase 4 behavior: bay build status / reset.
 
 Covers:
-- _parse_adhoc_output / _parse_adhoc_json — shared ad-hoc output parser
+- _parse_adhoc_output — shared ad-hoc output parser
 - _fetch_build_states — pure data function (mocked _run_on_host)
 - _render_status_table — display function, column layout, truncation
 - _send_telegram_audit — no-op when creds absent, calls curl when present
@@ -22,7 +22,6 @@ import pytest
 
 from bay_cli.commands.build import (
     _fetch_build_states,
-    _parse_adhoc_json,
     _parse_adhoc_output,
     _render_status_table,
     _send_telegram_audit,
@@ -31,7 +30,7 @@ from bay_cli.commands.build import (
 
 
 # ---------------------------------------------------------------------------
-# _parse_adhoc_output / _parse_adhoc_json
+# _parse_adhoc_output
 # ---------------------------------------------------------------------------
 
 
@@ -61,34 +60,6 @@ class TestParseAdhocOutput:
 
     def test_empty_input(self):
         assert _parse_adhoc_output("") == ""
-
-
-class TestParseAdhocJson:
-    """Tests for _parse_adhoc_json."""
-
-    def test_parses_plain_json(self):
-        raw = '{"svc": {"failures": 2}}'
-        result = _parse_adhoc_json(raw)
-        assert result == {"svc": {"failures": 2}}
-
-    def test_parses_json_after_header(self):
-        raw = '10.0.0.1 | SUCCESS | rc=0 >>\n{"key": 1}'
-        result = _parse_adhoc_json(raw)
-        assert result == {"key": 1}
-
-    def test_returns_none_on_empty(self):
-        assert _parse_adhoc_json("") is None
-
-    def test_returns_none_on_non_json(self):
-        assert _parse_adhoc_json("not json at all") is None
-
-    def test_returns_none_on_broken_json(self):
-        assert _parse_adhoc_json('{"broken": }') is None
-
-    def test_multiline_json(self):
-        raw = "host | SUCCESS | rc=0 >>\n{\n  \"a\": 1\n}"
-        result = _parse_adhoc_json(raw)
-        assert result == {"a": 1}
 
 
 # ---------------------------------------------------------------------------

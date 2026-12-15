@@ -5,22 +5,12 @@
 # Services using `access: vpn` in services.yml are only reachable
 # from the VPN subnet or tailnet defined here.
 #
-# Options:
-#   wireguard  — Manually managed WireGuard VPN. You configure peers
-#                and provide vpn_allowed_ips. Bay only configures
-#                the allowlist. (default)
-#
-#   headscale  — Bay deploys and manages Headscale (self-hosted
-#                Tailscale control server) and a Tailscale node on the
-#                VPS. Users install the Tailscale app and enroll via
-#                OIDC or pre-auth key. Manage via `bay gateway`.
-
 # Three backends are available:
 #
 #   none       — no private overlay at all; every service is public. Start
 #                here if you just want a working deploy and have no VPN.
 #                `access: vpn` services are rejected at validation time.
-#   wireguard  — plain WireGuard, peers configured by hand below. (default)
+#   wireguard  — plain WireGuard, peers configured by hand in vpn_access.yml. (default)
 #   headscale  — self-hosted Tailscale control plane: managed tunnels,
 #                split-DNS, ACLs, and the `bay gateway` CLI.
 #
@@ -29,13 +19,7 @@ access_gateway: wireguard
 
 # ── WireGuard config (used when access_gateway: wireguard) ──────────
 #
-# IPs and CIDRs allowed to reach vpn-protected services.
-# Add your WireGuard peer IPs or subnet here.
-vpn_allowed_ips:
-  - 127.0.0.1
-  - "::1"
-  # - 10.0.0.0/24
-  # - 203.0.113.50
+# WireGuard peer IPs and CIDRs live in group_vars/all/vpn_access.yml (`vpn_allowed_ips`).
 
 # ── Headscale config (used when access_gateway: headscale) ──────────
 #

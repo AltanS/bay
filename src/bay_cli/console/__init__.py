@@ -21,10 +21,9 @@ from bay_cli.console.output import (
     want_json,
     warning,
 )
-from bay_cli.console.theme import BRAND, BRAND_BOLD, BRAND_DIM, SPINNER
+from bay_cli.console.theme import BRAND_BOLD, BRAND_DIM, SPINNER
 
 __all__ = [
-    "BRAND",
     "BRAND_BOLD",
     "BRAND_DIM",
     "SPINNER",

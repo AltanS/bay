@@ -384,7 +384,6 @@ class BuildLock:
         self._sleep = sleep
         self._poll = poll
         self._fd: int | None = None
-        self.waited = 0.0
 
     @property
     def held(self) -> bool:
@@ -417,12 +416,10 @@ class BuildLock:
                 pass
             else:
                 self._fd = fd
-                self.waited = self._clock() - start
                 return True
             left = start + wait - self._clock()
             if left <= 0:
                 os.close(fd)
-                self.waited = self._clock() - start
                 return False
             self._sleep(min(self._poll, left))
 

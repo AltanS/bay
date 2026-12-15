@@ -69,7 +69,7 @@ restore_test_count_timeout: 120
 # A database backup with `pitr = "<N>d"` in bay.toml archives every WAL file
 # of its Postgres into a spool volume. On the box, as root (the spool lies in
 # the Docker data root):
-#   bay-pitr-ship@<target>.timer         every 2 minutes: ship the spool to the
+#   bay-pitr-ship@<target>.timer         every 5 minutes: ship the spool to the
 #                                        repo <prefix>/<host>/<target>-pitr
 #                                        (tag wal), then delete what was shipped
 #   bay-pitr-base@<target>.timer         daily at pitr_base_hour UTC: a

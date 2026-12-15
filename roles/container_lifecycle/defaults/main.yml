@@ -40,9 +40,8 @@ container_lifecycle_build_lock_wait: 300
 # Suffix appended to canary containers during zero-downtime deploy
 container_lifecycle_canary_suffix: "-new"
 
-# Labels applied to all managed containers
+# Label applied to all managed containers
 container_lifecycle_managed_label: "bay.managed"
-container_lifecycle_stack_label: "bay.stack"
 
 # Remove containers not in current specs after deploy
 container_lifecycle_cleanup: true

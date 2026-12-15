@@ -21,7 +21,6 @@ import pytest
 from helpers import patch_fleet
 from bay_cli.healthcheck import (
     is_gated,
-    purge_reconcile_reports,
     read_touched_services,
     render_results,
     DEFINITIVE_BUDGET_S,
@@ -1293,19 +1292,6 @@ class TestAttributionReports:
         (d / "a.json").write_text("{not json")
         (d / "b.json").write_text("")
         assert read_touched_services(tmp_path) is None
-
-    def test_attribution_stale_report_is_purged_before_the_next_run(self, tmp_path):
-        """The purge is what stops last week's touched list being presented as
-        this deploy's. Without it a tags-filtered run inherits it silently."""
-        d = tmp_path / ".reconcile-report"
-        d.mkdir()
-        (d / "host-a.json").write_text(_report(("Recreate", "api")))
-        assert read_touched_services(tmp_path) == {"api"}
-        purge_reconcile_reports(tmp_path)
-        assert read_touched_services(tmp_path) is None
-
-    def test_attribution_purge_on_a_missing_directory_is_silent(self, tmp_path):
-        purge_reconcile_reports(tmp_path / "nope")  # must not raise
 
 
 class TestAttributionRendering:

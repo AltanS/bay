@@ -1559,9 +1559,3 @@ def _log_retention(logs: str, max_size: str | None = None) -> dict[str, Any] | N
     amount, unit = int(logs[:-1]), logs[-1]
     days = {"h": -(-amount // 24), "d": amount, "w": amount * 7}[unit]
     return {"days": days, "max_total_size": max_size or DEFAULT_LOGS_MAX_SIZE}
-
-
-def default_output(fleet_root: Path) -> Path:
-    from bay_cli.fleet import GENERATED_SERVICES
-
-    return fleet_root / GENERATED_SERVICES

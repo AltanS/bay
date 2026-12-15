@@ -70,7 +70,6 @@
       # --no-cache. A cache under the scripts dir became root-owned, and the
       # backup unit (the app user) then ran without one.
     _pg_user: "{{ _accessory_config.env['clear'].POSTGRES_USER | default('app') }}"
-    _pg_default_db: "{{ _accessory_config.env['clear'].POSTGRES_DB | default('app') }}"
     # The dump file of the chosen snapshot: `/<target>[-<db>].sql` (plain) or
     # `/<target>-<db>.dump` (custom, pg_dump -Fc, 2.24.0). One file each.
     _pg_file: >-

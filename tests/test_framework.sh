@@ -37,9 +37,9 @@ done
 # ── Playbook syntax checks ──────────────────────────────────────────────
 section "Playbook syntax"
 
-for playbook in provision.yml deploy.yml restore.yml host_upgrade.yml backup-status.yml; do
+for playbook in provision.yml deploy.yml restore.yml pitr-restore.yml host_upgrade.yml backup-status.yml; do
   if output=$(uv run ansible-playbook "$BAY_DIR/$playbook" --syntax-check \
-      -e target_host=all -e accessory=postgres -e backup_file=/dev/null 2>&1); then
+      -e target_host=all -e accessory=postgres 2>&1); then
     pass "$playbook"
   else
     fail "$playbook syntax check failed"

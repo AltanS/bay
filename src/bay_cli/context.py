@@ -20,7 +20,7 @@ Vocabulary:
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -143,9 +143,6 @@ class Context:
             framework_root=framework_root if framework_root is not None else package_root(),
             source=source,
         )
-
-    def with_fleet_root(self, fleet_root: Path) -> Context:
-        return replace(self, fleet_root=fleet_root)
 
     @classmethod
     def resolve(cls, fleet: Path | None = None) -> Context:

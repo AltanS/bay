@@ -10,9 +10,10 @@ import pytest
 from typer.testing import CliRunner
 
 from bay_cli import bay_toml, cli, fleet
-from bay_cli.catalog import _package_framework_root, load_catalog, render_toml_snippet
+from bay_cli.catalog import load_catalog, render_toml_snippet
+from bay_cli.context import package_root
 
-ROOT = _package_framework_root()
+ROOT = package_root()
 CATALOG = load_catalog(ROOT, ROOT / "does-not-exist")
 runner = CliRunner()
 

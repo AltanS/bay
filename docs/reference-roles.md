@@ -27,7 +27,7 @@ Machine-compiled from Bay's top-level playbooks and every `roles/*/defaults/main
 | [`boot_safety`](#boot-safety) | [`defaults/main.yml`](../roles/boot_safety/defaults/main.yml) | 3 |
 | `build_image` | [`defaults/main.yml`](../roles/build_image/defaults/main.yml) | 0 |
 | [`common`](#common) | [`defaults/main.yml`](../roles/common/defaults/main.yml) | 6 |
-| [`container_lifecycle`](#container-lifecycle) | [`defaults/main.yml`](../roles/container_lifecycle/defaults/main.yml) | 13 |
+| [`container_lifecycle`](#container-lifecycle) | [`defaults/main.yml`](../roles/container_lifecycle/defaults/main.yml) | 12 |
 | [`cronjobs`](#cronjobs) | [`defaults/main.yml`](../roles/cronjobs/defaults/main.yml) | 12 |
 | [`crowdsec`](#crowdsec) | [`defaults/main.yml`](../roles/crowdsec/defaults/main.yml) | 70 |
 | [`crowdsec_allowlist`](#crowdsec-allowlist) | [`defaults/main.yml`](../roles/crowdsec_allowlist/defaults/main.yml) | 2 |
@@ -237,8 +237,7 @@ Source: [`roles/container_lifecycle/defaults/main.yml`](../roles/container_lifec
 | `bay_release_timeout` | `600` | webhook rebuild script reads the same name (roles/git_deploy/defaults). |
 | `container_lifecycle_build_lock_wait` | `300` | notes the container as kept. The same bound as the deploy's wait for backups. |
 | `container_lifecycle_canary_suffix` | `-new` | Suffix appended to canary containers during zero-downtime deploy |
-| `container_lifecycle_managed_label` | `bay.managed` | Labels applied to all managed containers |
-| `container_lifecycle_stack_label` | `bay.stack` |  |
+| `container_lifecycle_managed_label` | `bay.managed` | Label applied to all managed containers |
 | `container_lifecycle_cleanup` | `true` | Remove containers not in current specs after deploy |
 | `bay_egress_subnet_pool` | `172.31.240.0/20` | already covers is skipped. 4096 addresses = 256 egress containers per box. |
 | `bay_egress_blocked_extra` | `[]` | for a container with bay.toml `egress_fleet = "web"`, on every port. |

@@ -110,32 +110,6 @@ def _parse_adhoc_output(raw: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _parse_adhoc_json(raw: str) -> dict | None:
-    """Parse JSON from ansible ad-hoc shell output.
-
-    Returns parsed dict or None on failure.
-    """
-    payload = _parse_adhoc_output(raw)
-    if not payload:
-        return None
-    # Extract first JSON object
-    json_lines: list[str] = []
-    in_json = False
-    for line in payload.splitlines():
-        if line.startswith("{"):
-            in_json = True
-        if in_json:
-            json_lines.append(line)
-        if in_json and line.startswith("}"):
-            break
-    if not json_lines:
-        return None
-    try:
-        return json.loads("\n".join(json_lines))
-    except (json.JSONDecodeError, ValueError):
-        return None
-
-
 # ---------------------------------------------------------------------------
 # Multi-region host resolution
 # ---------------------------------------------------------------------------

@@ -138,7 +138,6 @@ def load_schema() -> dict[str, Any]:
 #: ``[deploy.<env>] track``: what a push to the branch does (docs/bay-toml.md).
 #: ``branch``: a push builds and deploys, unless the push changes bay.toml (then
 #: it is held until ``bay up``). ``pin``: a push only builds; ``bay up`` deploys.
-TRACK_MODES = ("branch", "pin")
 DEFAULT_TRACK = "branch"
 
 

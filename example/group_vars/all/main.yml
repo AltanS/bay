@@ -45,10 +45,10 @@ docker_compose_file: "{{ stack_dir }}/docker-compose.yml"
 
 # Build strategy configuration (optional — uncomment to override defaults)
 # Defaults: local builds on each server, 2GB memory cap
-# For dedicated build servers, use strategy: remote and set git_deploy_build_host
+# For dedicated build servers, use strategy: remote and set build_server
 # git_deploy_build_strategy: local
-# git_deploy_build_mem_limit: "2g"
-# git_deploy_build_host: ""
+# git_deploy_build_mem_limit: "2G"
+# build_server: ""
 
 # Per-container log rotation defaults (applied to every compose container unless
 # a per-service `log_rotation` override is set in services.yml). Each service can

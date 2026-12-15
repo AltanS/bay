@@ -398,8 +398,7 @@ def bay_route_to_recipients(
 
 # ── Recipients and routing ──────────────────────────────────────────────────
 #
-# The severity ladder is defined in
-# docs/build-pipeline-observability-contract.md and shared with the alert
+# The severity ladder is defined in docs/alerting.md and shared with the alert
 # registry. Ordering is what `min_level` compares against.
 #
 # IMPORTANT: routing is resolved at RENDER time, not on the host. Jinja calls

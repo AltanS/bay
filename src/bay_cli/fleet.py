@@ -139,11 +139,6 @@ def lock_file(fleet_root: Path, name: str) -> Path:
     return fleet_root / PROJECTS_DIR / name / LOCK_FILE
 
 
-def flat_lock_file(fleet_root: Path, name: str) -> Path:
-    """The old form ``<fleet>/projects/<name>.lock``."""
-    return fleet_root / PROJECTS_DIR / f"{name}{LOCK_SUFFIX}"
-
-
 def upgrade_lock(raw: Any) -> Any:
     """A version 1 lock as version 2, in memory: ``local_path`` is dropped.
 

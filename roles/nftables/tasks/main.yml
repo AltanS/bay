@@ -4,15 +4,11 @@
 #
 # WHY THE RELOAD IS NOT NOTIFIED BY THE TEMPLATE TASK
 # ---------------------------------------------------
-# Reloading nftables forces a Docker daemon restart (the handler chain below):
-# Docker installs its own chains at daemon start and an nftables reload wipes
-# them, so every container on the host bounces. That is an outage, and it must
-# only ever be paid for a real change to the RULESET.
-#
-# `ansible.builtin.template` reports "changed" for ANY byte difference — so a
-# comment-only edit to nftables.conf.j2 (or a re-rendered `ansible_managed`
-# header) notified the handler and restarted Docker on every host. That is how
-# a documentation change took down containers on four production hosts.
+# `ansible.builtin.template` reports "changed" for ANY byte difference — even a
+# comment-only edit to nftables.conf.j2 or a re-rendered `ansible_managed`
+# header. Although the handler now reloads atomically via `nft -f` (deleting
+# only Bay's own tables so Docker chains stay intact without restarting Docker),
+# gating reload on semantic ruleset changes keeps deploys quiet and idempotent.
 #
 # The fix: hash the live file with comments and trailing whitespace stripped
 # BEFORE the template writes, hash it again AFTER, and notify the handler from

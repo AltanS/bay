@@ -660,8 +660,8 @@ def _prune_webhooks(
             f"{len(orphans)} orphan webhook(s) found in {repo}; "
             "--json deletes them only with --yes",
             code=ErrorCode.VALIDATION_ERROR,
-            hint=f"Read the list with: bay service prune-webhooks {repo} --dry-run --json. "
-            "Then run it again with --yes to delete them.",
+            hint=f"Read the list with: bay --json service prune-webhooks {repo} --dry-run. "
+            "Then run it again with bay --yes --json to delete them.",
         )
     if not console.is_yes_mode():
         if not Confirm.ask(f"Delete {len(orphans)} orphan webhook(s) from {repo}?", default=False):

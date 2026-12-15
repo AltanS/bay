@@ -4396,10 +4396,6 @@ def decide(plan: dict[str, Any]) -> None:
     plan["exit_code"] = VERDICT_EXIT[verdict]
 
 
-def needs_approval(plan: Mapping[str, Any]) -> bool:
-    return any(s["risk"] in ("destructive", "shared") for s in plan["steps"])
-
-
 # ── Saved plans and approvals ───────────────────────────────────────────────
 
 

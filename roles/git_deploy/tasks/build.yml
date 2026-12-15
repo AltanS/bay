@@ -11,7 +11,6 @@
   ansible.builtin.set_fact:
     _build: "{{ services[_svc_name].build }}"
     _image_name: "{{ git_deploy_image_prefix }}-{{ _svc_name }}"
-    _build_dir: "{{ git_deploy_build_dir }}/{{ _svc_name }}"
     _repo_dir: "{{ git_deploy_build_dir }}/shared/{{ services[_svc_name].build.repo | bay_repo_slug(services[_svc_name].build.branch | default('main')) }}/repo"
     _branch: "{{ services[_svc_name].build.branch | default('main') }}"
     _dockerfile: "{{ services[_svc_name].build.dockerfile | default('Dockerfile') }}"
@@ -104,7 +103,6 @@
       # already closes. Build SECRETS keep using --secret, which never touches
       # the command line at all.
       environment: "{{ _build.args | default({}) }}"
-      register: _docker_build
 
     - name: "{{ _svc_name }} — Tag as :latest"
       ansible.builtin.command:
