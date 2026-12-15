@@ -10,6 +10,7 @@ on:
       - "src/bay_cli/schemas/**"
       - "roles/*/defaults/main.yml"
       - "scripts/build_docs_site.py"
+      - "scripts/docs-toc.py"
       - "scripts/leak-scan.sh"
       - "version.yml"
       - ".github/workflows/docs.yml"
@@ -38,12 +39,15 @@ jobs:
       - name: Scan working tree for consumer identity and real infrastructure
         run: bash scripts/leak-scan.sh
 
+      - name: Check docs index and TOC markers
+        run: python3 -I scripts/docs-toc.py --check
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
           version: "0.11.14"
 
-      - name: Build minimal static docs site
+      - name: Build static docs site
         run: uv run --no-project --script scripts/build_docs_site.py --out site
 
       - name: Upload Pages artifact

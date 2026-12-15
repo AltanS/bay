@@ -372,6 +372,6 @@ Default prefix is `backups` (e.g., `s3:s3.eu-central-1.amazonaws.com/bay-ss/back
 
 ## Reference & defaults
 
-- Role variables and defaults: [reference-roles.md#backup](reference-roles.md#backup) and [`roles/backup/defaults/main.yml`](../roles/backup/defaults/main.yml)
+- Role variables and defaults: [`roles/backup/defaults/main.yml`](../roles/backup/defaults/main.yml) (see [reference-roles.md](reference-roles.md))
 - `bay.toml` backup schema (`service_backup`): [`src/bay_cli/schemas/bay_toml.schema.json`](../src/bay_cli/schemas/bay_toml.schema.json) and [bay-toml.md](bay-toml.md#backup-a-database-backup-of-an-internal-service)
 - Playbooks: [`restore.yml`](../restore.yml), [`pitr-restore.yml`](../pitr-restore.yml), [`backup-status.yml`](../backup-status.yml)

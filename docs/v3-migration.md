@@ -66,7 +66,7 @@ bay migrate prepare eu2 --endpoint http://100.64.0.22:9443
 
 This creates `.bay-keys/` (mode `0700`, gitignored) and `bay.v3.keys.json` (public keys only, safe to commit). For multi-workstation setups, add independent per-operator Ed25519 keys with `bay v3 keys add-signer <name> --generate` (stored in `.bay-keys/signers/<name>.ed25519.key`).
 
-Next, enable the `bayd` role in `group_vars/<env>/bayd.yml` or `host_vars/<box>.yml` (all variables & defaults live in [reference-roles.md#bayd](reference-roles.md#bayd) / [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml)):
+Next, enable the `bayd` role in `group_vars/<env>/bayd.yml` or `host_vars/<box>.yml` (all variables & defaults live in [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml)):
 
 ```yaml
 bayd_enabled: true

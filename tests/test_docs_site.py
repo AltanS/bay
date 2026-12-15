@@ -168,3 +168,110 @@ def test_generated_reference_docs_are_up_to_date() -> None:
     assert result.returncode == 0, (
         f"Generated reference docs are stale — run `make docs-ref`.\n{result.stderr}"
     )
+
+
+def test_slug_base_matches_github_and_docs_toc_rules() -> None:
+    assert site_builder.slug_base("Build & Push Pipeline") == "build--push-pipeline"
+    assert site_builder.slug_base("bay_fleet.toml (2.1)") == "bay_fleettoml-21"
+    assert site_builder.slug_base("1.5 Tailnet Route") == "15-tailnet-route"
+
+
+def test_transform_callouts_renders_github_alerts() -> None:
+    html_in = (
+        "<blockquote>\n"
+        "<p>[!WARNING]\nWatch out for port binds.</p>\n"
+        "</blockquote>\n"
+        "<blockquote>\n"
+        "<p>Plain blockquote stays untouched.</p>\n"
+        "</blockquote>"
+    )
+    out = site_builder._transform_callouts(html_in)
+    assert '<aside class="callout callout-warning" aria-label="Warning">' in out
+    assert "Watch out for port binds." in out
+    assert "[!WARNING]" not in out
+    assert "<blockquote>\n<p>Plain blockquote stays untouched.</p>\n</blockquote>" in out
+
+
+def test_validate_rendered_fragments_passes_and_catches_broken() -> None:
+    import pytest
+
+    page_ids = {
+        "README.md": {"glossary"},
+        "install.md": {"quick-start", "harnesses"},
+    }
+    good = {
+        "README.md": '<a href="install/#quick-start">go</a>',
+        "install.md": '<a href="#harnesses">h</a> <a href="../#glossary">g</a>',
+    }
+    site_builder.validate_rendered_fragments(page_ids, good)
+
+    bad = {
+        "README.md": '<a href="install/#nonexistent">broken</a>',
+        "install.md": "",
+    }
+    with pytest.raises(ValueError, match="missing #nonexistent in install.md"):
+        site_builder.validate_rendered_fragments(page_ids, bad)
+
+
+def test_extract_search_entries_splits_by_headings() -> None:
+    body = (
+        "<h1>Install Bay</h1>"
+        "<p>Intro paragraph about bay.</p>"
+        '<h2 id="quick-start">Quick Start<a class="anchor" href="#quick-start">#</a></h2>'
+        "<p>Run bootstrap script.</p>"
+        '<h3 id="linux">Linux<a class="anchor" href="#linux">#</a></h3>'
+        "<p>Debian and Ubuntu.</p>"
+    )
+    entries = site_builder.extract_search_entries("install.md", "Install Bay", "Start Here", body)
+    assert [e["u"] for e in entries] == [
+        "install/",
+        "install/#quick-start",
+        "install/#linux",
+    ]
+    assert entries[1]["h"] == "Quick Start"
+    assert "#" not in entries[1]["h"]
+    assert "bootstrap" in entries[1]["b"]
+
+
+def test_build_site_end_to_end_outputs_assets_search_and_clean_html(tmp_path: Path) -> None:
+    count = site_builder.build_site(tmp_path, docs_dir=DOCS)
+    assert count == len(list(DOCS.rglob("*.md")))
+
+    # Core static site artifacts
+    for rel in (
+        ".nojekyll",
+        "index.html",
+        "404.html",
+        "sitemap.xml",
+        "search-index.json",
+        "llms.txt",
+        "llms-full.txt",
+        "raw/SKILL.md",
+        "schemas/latest/manifest.json",
+        "assets/style.css",
+        "assets/app.js",
+        "assets/favicon.svg",
+    ):
+        assert (tmp_path / rel).is_file(), f"Missing generated file: {rel}"
+
+    # Search index contains valid non-empty records
+    search_index = json.loads((tmp_path / "search-index.json").read_text(encoding="utf-8"))
+    assert len(search_index) > 100
+    assert all({"t", "s", "h", "u", "b"} <= set(rec) for rec in search_index)
+
+    # Rendered pages have no raw fenced markdown leakage and include key UX components
+    for html_file in tmp_path.rglob("index.html"):
+        text = html_file.read_text(encoding="utf-8")
+        assert "<p>```" not in text, f"Leaked code fence in {html_file}"
+        assert 'data-open-search' in text
+        assert 'id="theme-toggle"' in text
+
+    crowdsec_html = (tmp_path / "crowdsec" / "index.html").read_text(encoding="utf-8")
+    assert 'class="callout callout-note"' in crowdsec_html
+    assert 'class="code-block"' in crowdsec_html
+    assert 'class="copy-btn"' in crowdsec_html
+    assert 'class="toc-rail"' in crowdsec_html
+
+    arch_html = (tmp_path / "architecture" / "index.html").read_text(encoding="utf-8")
+    assert 'class="mermaid-wrap"' in arch_html
+    assert "mermaid@11" in arch_html
