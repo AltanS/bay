@@ -19,7 +19,11 @@ from bay_cli import agent_skill, console
 from bay_cli.context import package_root
 from bay_cli.errors import BayError
 
-app = typer.Typer(help="Install and update the Bay skill for coding agents (Claude Code, Codex, OpenCode, Pi).", no_args_is_help=True)
+_HARNESS_LABELS = ", ".join(h.label for h in agent_skill.HARNESSES)
+app = typer.Typer(
+    help=f"Install and update the Bay skill for coding agents ({_HARNESS_LABELS}).",
+    no_args_is_help=True,
+)
 
 _HarnessOpt = Annotated[
     list[str] | None,

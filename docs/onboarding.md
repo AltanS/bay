@@ -104,54 +104,14 @@ Then use `bay v3 plan` and `bay v3 up` for direct-to-box deploys. See [v3-migrat
 
 ## Gateway Paths
 
-### Headscale
+Configure `access_gateway` in `group_vars/all/access_gateway.yml` (full details: [networking.md](networking.md) and [access-gateways.md](access-gateways.md)):
 
-Headscale is a self-hosted Tailscale coordination server. Devices join your private tailnet and get automatic, encrypted tunnels to your VPN-protected services.
+- **`headscale` *(recommended)*:** Set `access_gateway: headscale` + `headscale_domain` (with public DNS A record), run `bay provision production && bay deploy production`, then enroll devices with `bay gateway enroll`.
+- **`wireguard` *(default)*:** Manual peer IPs in `group_vars/all/vpn_access.yml` (`vpn_allowed_ips`).
+- **`none`:** Public-only boxes (shortest path to a first deploy; `access: vpn` fails validation).
 
-**When to choose**: You want a modern VPN with easy device enrollment, mobile client support, and optional OIDC self-service.
-
-**Setup walkthrough**:
-
-1. Set `headscale_domain` (e.g., `hs.example.com`) in `group_vars/all/access_gateway.yml`
-2. Create a DNS A record: `hs.example.com → your-server-ip`
-3. Run `bay provision production && bay deploy production`
-4. After first deploy, a panel shows enrollment steps:
-   - Enroll a device: `bay gateway enroll` (creates the user, mints a key, prints the join command)
-   - On your device: `tailscale up --login-server=https://hs.example.com --authkey=KEY`
-5. Manage nodes/users/keys via the CLI: `bay gateway --help`
-   (there is no admin web UI; OIDC self-service enrollment is optional). See
-   `docs/access-gateways.md`.
-
-**Files involved**:
-- `group_vars/all/access_gateway.yml` — `access_gateway: headscale`, `headscale_domain`
-- `group_vars/all/vpn_access.yml` — tailnet CIDR `100.64.0.0/10`
-- `group_vars/all/security.yml` — UDP ports 41641 (DERP relay) and 3478 (STUN)
-
-### WireGuard
-
-Manual VPN with static peer configuration. You manage peer keys and IPs yourself.
-
-**When to choose**: You already have a WireGuard setup, or you prefer full manual control.
-
-**Setup walkthrough**:
-
-1. Collect the peer IPs (your devices' WireGuard addresses)
-2. Add them to `group_vars/all/vpn_access.yml`
-3. Configure your devices with the server's WireGuard public key
-
-**Files involved**:
-- `group_vars/all/access_gateway.yml` — `access_gateway: wireguard`
-- `group_vars/all/vpn_access.yml` — your peer IPs in `vpn_allowed_ips`
-
-### None (No Gateway)
-
-All services are publicly accessible. No VPN.
-
-**When to choose**: All your services are public, or you'll add VPN later. It is the shortest path to a working first deploy. Set `access_gateway: none` in `group_vars/all/access_gateway.yml` to choose it.
-
-**The default is not `none`.** A fleet that does not set `access_gateway` gets `wireguard`, the default in `roles/access_gateway/defaults/main.yml`. `bay doctor`, `bay gateway` and `bay validate` read the default from that same file.
-
-**Note**: With `none`, the deploy stops with an error if a service sets `access: vpn`. Use `access: public` for all services, or add a gateway later by setting `access_gateway` in `group_vars/all/access_gateway.yml`.
+> [!IMPORTANT]
+> **The default is `wireguard`, not `none`.** A fleet that omits `access_gateway` inherits `wireguard` from [`roles/access_gateway/defaults/main.yml`](../roles/access_gateway/defaults/main.yml). Set `access_gateway: none` explicitly if you have no VPN yet.
 
 ## Service Catalog
 

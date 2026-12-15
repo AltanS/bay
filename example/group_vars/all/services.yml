@@ -131,7 +131,7 @@ accessories:
 
 # ── Webhook Receiver (optional) ──────────────────────────────────────
 # Uncomment to enable automatic deployments from GitHub webhooks.
-# See docs/builds.md for build strategies and webhook setup.
+# See docs/build-pipeline.md for build strategies and webhook setup.
 #
 # webhook:
 #   domain: deploy.example.com

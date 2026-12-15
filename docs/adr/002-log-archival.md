@@ -3,7 +3,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-04-22
-- **Relates to:** `log_archival` role (to be added), `services.yml` `log_retention:` key (sibling of the `log_rotation:` key and the accessory `expose:` key), `bay logs --path` CLI (extends `bay logs`), `bay healthcheck` (the companion debug tool that points operators at the archive when a probe fails)
+- **Relates to:** `roles/log_archive/`, `services.yml` `log_retention:` key (`bay.toml` `logs`), `bay logs --path` / `--scrub`, `bay healthcheck`
 - **Supersedes:** rough-draft proposal that used `docker logs -f` with `Restart=always` (see "Rejected alternatives")
 
 ## Context
@@ -27,7 +27,7 @@ Before writing this decision, three mechanisms were evaluated and five counsel a
 Per active service with `log_retention:` set:
 
 ```
-bay-logarchive@<svc>.timer     # OnCalendar=*:*:0/1  (every 60s)
+bay-logarchive@<svc>.timer     # OnCalendar=*:*:00  (every 60s; roles/log_archive/defaults/main.yml)
 bay-logarchive@<svc>.service   # ExecStart=/opt/<stack>/bin/archive-logs.sh <svc>
 ```
 
@@ -82,21 +82,21 @@ The sum of `max_total_size:` across all services on a host is checked at `bay va
 
 ## Consequences
 
-- **New moving part:** `archive-logs.sh` and two systemd unit templates per service. Runs as `bay` with a tight `UMask`, `Restart=on-failure`, and a 30-second `TimeoutStartSec` so a stuck tick doesn't block the next one.
+- **New moving part:** `archive-logs.sh` and two systemd unit templates per service ([`roles/log_archive/templates/bay-logarchive@.service.j2`](../../roles/log_archive/templates/bay-logarchive@.service.j2)). Runs as `root` (`Type=oneshot`) with `UMask=0027` and a 30-second `TimeoutStartSec` so a stuck tick doesn't block the next one.
 
 - **~60-second freshness window at reboot:** if the host reboots between timer ticks, the last ~60 seconds of log lines may not be archived. This is acceptable — the primary failure mode being addressed is container recreation, not host power-loss.
 
-- **Archived lines are not byte-identical to stdout:** Docker's `--timestamps` prepends RFC 3339 timestamps. Great for forensic timeline reconstruction, but operators cannot use archives to prove "the app logged exactly X bytes" — only "the app logged X at time T". Documented in the schema reference (S7).
+- **Archived lines are not byte-identical to stdout:** Docker's `--timestamps` prepends RFC 3339 timestamps. Great for forensic timeline reconstruction, but operators cannot use archives to prove "the app logged exactly X bytes" — only "the app logged X at time T".
 
-- **`log_retention` + `log_rotation` double-stores log bytes:** Docker's JSON log file keeps growing under its own rotation policy while the archiver also keeps a copy. Once `log_retention` is enabled for a service, recommend tightening `log_rotation` to `max_size: 10m, max_file: 2` to keep Docker's copy small. Documented in S7.
+- **`log_retention` + `log_rotation` double-stores log bytes:** Docker's JSON log file keeps growing under its own rotation policy while the archiver also keeps a copy. Once `log_retention` is enabled for a service, tighten `log_rotation` to `max_size: 10m, max_file: 2` to keep Docker's copy small.
 
-- **Stdout data becomes GDPR Record-of-Processing-Activities material:** enabling `log_retention:` for a service that handles personal data (access logs, emails, IDs in request paths) creates a processing activity. `bay logs --scrub <svc> --pattern <regex> --yes` (S6) provides erasure; operators must add the archive to their RoPA. Warning included in the schema reference.
+- **Stdout data becomes GDPR Record-of-Processing-Activities material:** enabling `log_retention:` for a service that handles personal data (access logs, emails, IDs in request paths) creates a processing activity. `bay logs --scrub <svc> --pattern <regex> --yes` provides erasure; operators must add the archive to their RoPA.
 
-- **`debugbot` is no longer a read-only SSH:** it becomes a 7-day PII dump once `log_retention` is enabled on a PII-bearing service **if** `debugbot` is added to `argo-logreaders`. Default is off. Role documentation and the CrowdSec inventory allowlist guidance must call this out (S7).  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
+- **`debugbot` is no longer a read-only SSH:** it becomes a 7-day PII dump once `log_retention` is enabled on a PII-bearing service **if** `debugbot` is added to `argo-logreaders`. Default is off.  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
 
 - **Infra containers (`traefik`, `watchtower`, `bay-webhook`) are out of scope for v1.** They are not in `services.yml` and don't accept a `log_retention:` key. If durable Traefik logs become necessary, a follow-up milestone extends the mechanism to infra containers explicitly.
 
-- **One script to maintain, written once:** `archive-logs.sh` is small (~150 lines est.) and lives in `roles/log_archival/files/` so it can be unit-tested against captured `docker logs` fixtures.
+- **One script to maintain, written once:** [`roles/log_archive/templates/archive-logs.sh.j2`](../../roles/log_archive/templates/archive-logs.sh.j2) is small and unit-tested against captured `docker logs` fixtures.
 
 ## Alternatives considered
 

@@ -1,9 +1,9 @@
 ---
 # ADR-001: Docker Run Over Docker Compose for Container Lifecycle
 
-- **Status:** Accepted
+- **Status:** Accepted *(implementation evolved: standalone container semantics remain, now executed by [`src/bay_reconcile/`](../../src/bay_reconcile/), `bay_reconcile.swap`, and `bayd` rather than `community.docker.docker_container` and duplicated `rebuild.sh` `docker run` blocks)*
 - **Date:** 2026-04-16
-- **Relates to:** `container_lifecycle` role, `rebuild.sh.j2`
+- **Relates to:** `container_lifecycle` role, `bay_reconcile`, `bayd`, `rebuild.sh.j2`
 
 ## Context
 

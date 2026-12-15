@@ -1,4 +1,5 @@
 ---
+# Watchtower — automated container image updates (pinned by digest)
 - name: Validate watchtower schedule is set
   ansible.builtin.assert:
     that:

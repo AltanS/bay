@@ -107,8 +107,9 @@ Before cutting over, prove that `bayd` adopts every existing v2 container on the
 ```bash
 bay migrate verify eu2 \
   --endpoint http://100.64.0.22:9443 \
-  --manifest /path/to/eu2-manifest.json \
+  --env production \
   --token "$BAYD_BEARER_TOKEN_EU2"
+# Or pass a pre-compiled file explicitly with --manifest /path/to/eu2-manifest.json
 ```
 
 `verify` sends a read-only `POST /v1/adopt` request. `bayd` verifies the Ed25519 signature, decrypts per-box env envelopes in memory, inspects every live container's `com.bay.config-hash` and `image_id`, and returns:
@@ -125,8 +126,9 @@ Once `verify` reports zero restarts, cut the box over to `bayd`:
 ```bash
 bay migrate cutover eu2 \
   --endpoint http://100.64.0.22:9443 \
-  --manifest /path/to/eu2-manifest.json \
+  --env production \
   --token "$BAYD_BEARER_TOKEN_EU2"
+# Or pass --manifest /path/to/eu2-manifest.json
 ```
 
 `cutover` executes four safety gates in order:
@@ -151,7 +153,7 @@ database backup in `bay.toml` (`pitr`), see [backups.md](backups.md#continuous-w
 The old `bayd_pitr_wal_*` helpers were removed: they ran `archive_command` on the host, which a
 Postgres in a container cannot call.
 
-Note on env var naming: `bay migrate` reads `BAYD_BEARER_TOKEN` (`--token`), and `bay v3` checks `BAYD_TOKEN` with `BAYD_BEARER_TOKEN` fallback (or `bearer_token` in `bay.fleet.toml`) — see [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py) and [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py).
+Note on env var naming: `bay migrate` reads `BAYD_BEARER_TOKEN` (`--token`), and `bay v3` checks `BAYD_TOKEN` with `BAYD_BEARER_TOKEN` fallback (keep bearer tokens in environment variables or Ansible Vault, never committed in `bay.fleet.toml`) — see [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py) and [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py).
 
 ## Per-Box Secret Migration
 

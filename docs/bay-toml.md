@@ -20,7 +20,7 @@
 - [What lives in the fleet, never in bay.toml](#what-lives-in-the-fleet-never-in-baytoml)
 <!-- /toc -->
 
-A one-project `bay up` deploys **only the boxes it needs**; `bay up <env>` in the fleet deploys the whole box environment. At the app's commit, `bay.toml` is **WANTED**, the lockfile commit is **PINNED**, and the box receipt is **RUNNING** ([plan.md](plan.md), [deploy-workflow.md](deploy-workflow.md)).
+A one-project `bay up` deploys **only the boxes it needs**; `bay up <env>` in the fleet deploys the whole box environment. At the app's commit, `bay.toml` is **WANTED**, the lockfile commit is **PINNED**, and the box receipt is **RUNNING** ([plan.md](plan.md)).
 
 **Validated is not deployed.** The validator accepts a few keys that the compiler cannot deploy yet (listed by [`detect_unsupported`](../src/bay_cli/bay_toml.py) and tagged `(validated, not deployed yet)` below). `bay plan` and `bay compile` list them in `unsupported` and block unless `--allow-unsupported` is passed; see [plan.md](plan.md#features-bay-cannot-deploy-yet).
 
@@ -45,116 +45,116 @@ Compiled from [`bay_toml.schema.json`](../src/bay_cli/schemas/bay_toml.schema.js
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
-| `name` | `string` (`name`) | yes |  |
-| `fleet` | `string` (`name`) | yes |  |
-| `publish` | `boolean` | no |  |
-| `image` | `string` (`image`) | no |  |
-| `port` | `integer` (`port`) | no |  |
-| `command` | `string` (`command`) | no |  |
-| `release` | `run_command` (`run_command`) | no | A command Bay runs once (release, job command). A string runs through /bin/sh -c with the image entrypoint overridden. A list of… |
-| `health` | `string` (`health`) | no |  |
-| `replicas` | `integer` (`replicas`) | no |  |
-| `memory` | `string` (`size`) | no |  |
-| `shm_size` | `string` (`size`) | no |  |
-| `cpus` | `cpus` (`cpus`) | no |  |
-| `dns` | `array` (`dns`) | no |  |
-| `update` | `notify` \| `auto` \| `off` | no |  |
-| `zero_downtime` | `boolean` | no |  |
-| `logs` | `string` (`logs`) | no |  |
-| `logs_max_size` | `string` (`size`) | no |  |
-| `log_rotation` | `object` (`log_rotation`) | no |  |
-| `expose` | `loopback` \| `tailnet` | no |  |
-| `secrets` | `array` (`secrets`) | no |  |
-| `needs` | `array \| object` (`needs`) | no |  |
-| `build` | `object` (`build`) | no |  |
-| `env` | `object` (`env`) | no |  |
-| `fleet_secrets` | `object` (`fleet_secrets`) | no |  |
-| `access` | `object` (`access`) | yes |  |
-| `mounts` | `array` (`mounts`) | no |  |
-| `backup` | `object` (`backup`) | no |  |
-| `jobs` | array of `object` (`job`) | no |  |
-| `services` | `object` | no |  |
-| `deploy` | `object` | yes |  |
+| `name` | `string` (`name`) | yes | Unique project slug (lowercase letters, digits, hyphens). |
+| `fleet` | `string` (`name`) | yes | Target fleet name resolved from ~/.config/bay/fleets/<name>. |
+| `publish` | `boolean` | no | Expose project config in public metadata. |
+| `image` | `string` (`image`) | no | Container image reference (mutually exclusive with [build]). |
+| `port` | `integer` (`port`) | no | Container listen port (required for public/tailnet access or expose). |
+| `command` | `string` (`command`) | no | Override container entrypoint command (string split like exec, or argv array). |
+| `release` | `run_command` (`run_command`) | no | Pre-swap release command run via /bin/sh -c before traffic shifts. |
+| `health` | `string` (`health`) | no | HTTP healthcheck path or "none" (required when access.password is set). |
+| `replicas` | `integer` (`replicas`) | no | Container replica count. |
+| `memory` | `string` (`size`) | no | Container memory cap (enforces mem_limit == memswap_limit, no container swap). |
+| `shm_size` | `string` (`size`) | no | Container /dev/shm size (e.g. 256m). |
+| `cpus` | `cpus` (`cpus`) | no | CPU quota limit (number of cores). |
+| `dns` | `array` (`dns`) | no | Custom DNS servers for the container. |
+| `update` | `notify` \| `auto` \| `off` | no | Auto-update policy (e.g. watchtower). |
+| `zero_downtime` | `boolean` | no | Enable canary swap: start new container and pass healthcheck before stopping old. |
+| `logs` | `string` (`logs`) | no | Box-side cursor log archival retention (e.g. 30d, 12w, or "off"). |
+| `logs_max_size` | `string` (`size`) | no | Max total disk budget for archived logs. |
+| `log_rotation` | `object` (`log_rotation`) | no | Docker json-file driver rotation override, or false for daemon default. |
+| `expose` | `loopback` \| `tailnet` | no | Publish container port on box interface (tailnet/gateway, localhost, or boxes). |
+| `secrets` | `array` (`secrets`) | no | Secret env var names resolved from the fleet secrets store. |
+| `needs` | `array \| object` (`needs`) | no | Dependencies on fleet resources or other boxes' services. |
+| `build` | `object` (`build`) | no | Source build config (mutually exclusive with image). |
+| `env` | `object` (`env`) | no | Non-secret environment variables. |
+| `fleet_secrets` | `object` (`fleet_secrets`) | no | Map container env vars to shared fleet secret keys. |
+| `access` | `object` (`access`) | yes | Access mode (public, tailnet, or internal) plus optional password/rate limits. |
+| `mounts` | `array` (`mounts`) | no | Named volumes and read-only config file mounts. |
+| `backup` | `object` (`backup`) | no | Volume or database backup schedule and retention. |
+| `jobs` | array of `object` (`job`) | no | Scheduled container jobs run as systemd timers. |
+| `services` | `object` | no | Companion containers (workers, databases, sidecars) in the same project. |
+| `deploy` | `object` | yes | Per-environment target box, domain, branch, track mode, and overrides. |
 
 ### `[services.<name>]` Keys
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
-| `inherit` | `boolean` | no |  |
-| `image` | `string` (`image`) | no |  |
-| `build` | `object` (`build`) | no |  |
-| `command` | `string` (`command`) | no |  |
-| `port` | `integer` (`port`) | no |  |
-| `health` | `string` (`health`) | no |  |
-| `memory` | `string` (`size`) | no |  |
-| `shm_size` | `string` (`size`) | no |  |
-| `cpus` | `cpus` (`cpus`) | no |  |
-| `dns` | `array` (`dns`) | no |  |
-| `egress` | `public` | no |  |
-| `egress_clients` | `array` (`egress_clients`) | no |  |
-| `egress_fleet` | `web` | no |  |
-| `egress_ports` | `array` (`egress_ports`) | no |  |
-| `replicas` | `integer` (`replicas`) | no |  |
-| `zero_downtime` | `boolean` | no |  |
-| `update` | `notify` \| `auto` \| `off` | no |  |
-| `logs` | `string` (`logs`) | no |  |
-| `log_rotation` | `object` (`log_rotation`) | no |  |
-| `path` | `string` (`url_path`) | no |  |
-| `domain` | `string` (`domain`) | no |  |
-| `expose` | `loopback` \| `tailnet` | no |  |
-| `access` | `object` (`access`) | no |  |
-| `mounts` | `array` (`mounts`) | no |  |
-| `env` | `object` (`env`) | no |  |
-| `secrets` | `array` (`secrets`) | no |  |
-| `fleet_secrets` | `object` (`fleet_secrets`) | no |  |
-| `needs` | `array \| object` (`needs`) | no |  |
-| `backup` | `object` (`service_backup`) | no | A database backup of this internal service. Only pg_dump today. |
+| `inherit` | `boolean` | no | Inherit image/build, env, and secrets from the main app. |
+| `image` | `string` (`image`) | no | Container image reference. |
+| `build` | `object` (`build`) | no | Inline source build config. |
+| `command` | `string` (`command`) | no | Container command override. |
+| `port` | `integer` (`port`) | no | Container listen port. |
+| `health` | `string` (`health`) | no | HTTP healthcheck path or "none". |
+| `memory` | `string` (`size`) | no | Memory cap (no container swap). |
+| `shm_size` | `string` (`size`) | no | Shared memory (/dev/shm) size. |
+| `cpus` | `cpus` (`cpus`) | no | CPU core limit. |
+| `dns` | `array` (`dns`) | no | Custom container DNS servers. |
+| `egress` | `public` | no | Isolated egress mode (e.g. "public" for no RFC1918/tailnet reach). |
+| `egress_clients` | `array` (`egress_clients`) | no | Sibling containers permitted to reach this egress container. |
+| `egress_fleet` | `web` | no | Fleet containers permitted to reach this egress container. |
+| `egress_ports` | `array` (`egress_ports`) | no | Allowed outbound destination ports for egress. |
+| `replicas` | `integer` (`replicas`) | no | Replica count. |
+| `zero_downtime` | `boolean` | no | Enable canary swap. |
+| `update` | `notify` \| `auto` \| `off` | no | Auto-update policy. |
+| `logs` | `string` (`logs`) | no | Log archival retention or "off". |
+| `log_rotation` | `object` (`log_rotation`) | no | Docker log rotation override. |
+| `path` | `string` (`url_path`) | no | URL path prefix routed on the main domain (exclusive with domain). |
+| `domain` | `string` (`domain`) | no | Dedicated domain for this service (exclusive with path). |
+| `expose` | `loopback` \| `tailnet` | no | Publish port on box interface. |
+| `access` | `object` (`access`) | no | Access override for a routed companion service. |
+| `mounts` | `array` (`mounts`) | no | Named volumes and config file mounts. |
+| `env` | `object` (`env`) | no | Non-secret environment variables. |
+| `secrets` | `array` (`secrets`) | no | Secret env var names from the fleet secrets store. |
+| `fleet_secrets` | `object` (`fleet_secrets`) | no | Mapped shared fleet secret keys. |
+| `needs` | `array \| object` (`needs`) | no | Dependencies on fleet resources or other boxes' targets. |
+| `backup` | `object` (`service_backup`) | no | Database backup & optional Postgres WAL PITR config. |
 
 ### `[deploy.<env>]` Keys
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
-| `box` | `string` (`name`) | no |  |
-| `domain` | `string` (`domain`) | no |  |
-| `aliases` | array of `string` (`domain`) | no |  |
-| `tailnet_hosts` | array of `string` (`domain`) | no |  |
-| `redirect` | `boolean` | no |  |
-| `branch` | `string` | no |  |
-| `track` | `branch` \| `pin` | no |  |
-| `image` | `string` (`image`) | no |  |
-| `port` | `integer` (`port`) | no |  |
-| `command` | `string` (`command`) | no |  |
-| `release` | `run_command` (`run_command`) | no | A command Bay runs once (release, job command). A string runs through /bin/sh -c with the image entrypoint overridden. A list of… |
-| `health` | `string` (`health`) | no |  |
-| `replicas` | `integer` (`replicas`) | no |  |
-| `memory` | `string` (`size`) | no |  |
-| `shm_size` | `string` (`size`) | no |  |
-| `cpus` | `cpus` (`cpus`) | no |  |
-| `dns` | `array` (`dns`) | no |  |
-| `update` | `notify` \| `auto` \| `off` | no |  |
-| `zero_downtime` | `boolean` | no |  |
-| `logs` | `string` (`logs`) | no |  |
-| `secrets` | `array` (`secrets`) | no |  |
-| `env` | `object` (`env`) | no |  |
-| `access` | `object` (`access`) | no |  |
-| `build` | `object` | no |  |
-| `services` | `object` | no |  |
+| `box` | `string` (`name`) | no | Target box name from bay.fleet.toml (defaults to fleet default_box). |
+| `domain` | `string` (`domain`) | no | Primary domain for this environment. |
+| `aliases` | array of `string` (`domain`) | no | Additional domains served by this environment. |
+| `tailnet_hosts` | array of `string` (`domain`) | no | Extra tailnet-only hostnames routed via DNS-01 wildcard cert. |
+| `redirect` | `boolean` | no | Reserved for HTTP 308 alias redirects (currently rejected by compiler). |
+| `branch` | `string` | no | Git branch tracked by webhook builds for this environment. |
+| `track` | `branch` \| `pin` | no | branch: pushes auto-deploy unless bay.toml changed; pin: pushes build only. |
+| `image` | `string` (`image`) | no | Per-env image override (mutually exclusive with build.args). |
+| `port` | `integer` (`port`) | no | Per-env port override. |
+| `command` | `string` (`command`) | no | Per-env command override. |
+| `release` | `run_command` (`run_command`) | no | Per-env release command override. |
+| `health` | `string` (`health`) | no | Per-env healthcheck override. |
+| `replicas` | `integer` (`replicas`) | no | Per-env replica count override. |
+| `memory` | `string` (`size`) | no | Per-env memory cap override. |
+| `shm_size` | `string` (`size`) | no | Per-env /dev/shm size override. |
+| `cpus` | `cpus` (`cpus`) | no | Per-env CPU limit override. |
+| `dns` | `array` (`dns`) | no | Per-env DNS override. |
+| `update` | `notify` \| `auto` \| `off` | no | Per-env update policy override. |
+| `zero_downtime` | `boolean` | no | Per-env canary swap override. |
+| `logs` | `string` (`logs`) | no | Per-env log retention override. |
+| `secrets` | `array` (`secrets`) | no | Additional secret names for this environment. |
+| `env` | `object` (`env`) | no | Per-env non-secret env overrides. |
+| `access` | `object` (`access`) | no | Per-env access override. |
+| `build` | `object` | no | Per-env build.args override. |
+| `services` | `object` | no | Per-env domain overrides for companion services. |
 
 ### `bay.fleet.toml` Top-Level Keys
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
-| `name` | `string` (`name`) | yes |  |
+| `name` | `string` (`name`) | yes | Fleet name (must match ~/.config/bay/fleets/<name> and bay.toml fleet =). |
 | `format` | `integer` | no | The fleet layout. 2 = one folder per project (projects/<name>/bay.lock). No key = 1. A CLI refuses a format newer than it knows. |
-| `default_box` | `string` (`name`) | yes |  |
-| `default_domain` | `string` (`domain`) | yes |  |
-| `primary_env` | `string` (`env_name`) | no |  |
-| `defaults` | `object` | no |  |
-| `boxes` | `object` | yes |  |
-| `resources` | `object` | no |  |
-| `tailnet` | `object` | no |  |
-| `webhook` | `object` | no |  |
-| `repo_tokens` | `object` | no |  |
+| `default_box` | `string` (`name`) | yes | Fallback box when a project's [deploy.<env>] omits box. |
+| `default_domain` | `string` (`domain`) | yes | Base domain used to synthesize default app domains. |
+| `primary_env` | `string` (`env_name`) | no | Primary deploy environment name (e.g. production). |
+| `defaults` | `object` | no | Fleet-wide defaults for build strategy, registry, logs, rate limits, and backups. |
+| `boxes` | `object` | yes | Box definitions map: each [boxes.<name>] sets env, group, and optional tailnet_ip / webhook_domain. |
+| `resources` | `object` | no | Shared fleet resources (e.g. shared Postgres/Redis) consumed via bay.toml needs. |
+| `tailnet` | `object` | no | Tailnet allowlist, DNS-01 ingress_box/cert_domain, and [tailnet.routes.*] definitions. |
+| `webhook` | `object` | no | GitHub push webhook receiver domain and secret key name. |
+| `repo_tokens` | `object` | no | Map git repo URL prefixes to secret key names for private repo access. |
 
 <!-- END GENERATED SCHEMA TABLE -->
 
@@ -253,10 +253,10 @@ Routing and access:
 - `locked` paths also need the password when `[access.password]` is set.
 - An `open` path stays open in every environment, unless that environment overrides
   `access.open`.
-- `[access.identity]` is valid in `public` mode.
+- `[access.identity]` is valid in `public` mode *(validated, not deployed yet — rejected by `detect_unsupported` until implemented)*.
 - Bay sets the identity header only on requests that arrive from the tailnet. It strips
-  the header on all others.
-- An alias redirect is HTTP 308 and keeps the path and the query.
+  the header on all others *(planned behavior for `[access.identity]`; today `X-Tailnet-Device` is injected only on opted-in `[tailnet.routes]` with `identity = true`, see [tailnet-ingress.md](tailnet-ingress.md))*.
+- An alias redirect is HTTP 308 and keeps the path and the query *(validated, not deployed yet — currently aliases are served directly instead of redirected)*.
 - Bay issues a certificate for every alias.
 
 Secrets:
@@ -415,8 +415,8 @@ Non-obvious invariants beyond the schema table above:
 - **Runtime limits & DNS:** `memory` sets both `mem_limit` and `memswap_limit` (swap off). `shm_size` sets `/dev/shm` (Docker defaults to 64 MiB; raise it for Postgres parallel queries hitting SQLSTATE 53100). `cpus` (`0.01`–`64`) is refused at deploy/webhook time if it exceeds box `nproc`. `dns` takes 1–3 IPv4/IPv6 addresses (no names) to bypass box split DNS.
 - **Logs & secrets:** `logs_max_size` (top-level only, default `"1g"`) requires `logs` archival enabled (project or fleet defaults) and a box `log_retention_disk_bytes` budget. `secrets` resolve from `group_vars/<box env>/secrets.yml`; two deploy envs on one box env share values.
 - **`needs`:** New Postgres databases and database users are created before containers start when Postgres is already running (password changes run after). Cross-box shared resources and `needs.postgres` on internal containers are `(validated, not deployed yet)`.
-- **`[build]`:** `repo` is valid only for in-fleet apps (`projects/<name>/bay.toml`); app repos use their `origin` (or `bay.lock` `repo`), and embedded tokens/passwords in URLs are rejected in favor of `repo_tokens` in `bay.fleet.toml`. `watch` / `ignore` and narrower `context` skip rebuilds by tagging the previous image (`<image>:<commit12>`), except changes to `bay.toml` or mounted `from` files always reach the config-only/hold guards ([builds.md](builds.md), [build-pipeline.md](build-pipeline.md)).
-- **`[[mounts]]`:** `from` paths resolve relative to `bay.toml` (falling back with a note to `files/<name>/<from>` in the fleet), or `fleet:<path>` for `files/<path>`. `bay toml move <name> --to repo|fleet` moves `bay.toml` and its `from` files while preserving adopted names ([plan.md](plan.md#bay-toml-move)). Config-only pushes tag `<image>:<commit12>` without building or recreating; `bay show` marks the env `behind` until `bay up`.
+- **`[build]`:** `repo` is valid only for in-fleet apps (`projects/<name>/bay.toml`); app repos use their `origin` (or `bay.lock` `repo`), and embedded tokens/passwords in URLs are rejected in favor of `repo_tokens` in `bay.fleet.toml`. `watch` / `ignore` and narrower `context` skip rebuilds by tagging the previous image (`<image>:<commit12>`), except changes to `bay.toml` or mounted `from` files always reach the config-only/hold guards ([build-pipeline.md](build-pipeline.md)).
+- **`[[mounts]]`:** `from` paths resolve relative to `bay.toml` (falling back with a note to `files/<name>/<from>` in the fleet), or `fleet:<path>` for `files/<path>`. On `mode`, the compiler checks only the world-read bit (`0o004`), mapping world-readable modes to `public` (`0644`/`0755`) and others to `private` (`0640`/`0750`, [`src/bay_cli/compiler.py`](../src/bay_cli/compiler.py)). `bay toml move <name> --to repo|fleet` moves `bay.toml` and its `from` files while preserving adopted names ([plan.md](plan.md#bay-toml-move)). Config-only pushes tag `<image>:<commit12>` without building or recreating; `bay show` marks the env `behind` until `bay up`.
 
 #### Volume owner
 
@@ -425,7 +425,7 @@ Non-obvious invariants beyond the schema table above:
 ### `[services.<name>]`
 
 - `path = "/api"` shares the main domain on a segment boundary (case-sensitive, unlike `vpn_routes`, and outranks the main router); `path = "/"` and trailing-slash collisions fail validation.
-- Unsupported `(validated, not deployed yet)` keys: `health != "/"` or `replicas > 1` or `zero_downtime = true` or inherited project build on an internal service; `[access.identity]`; `access.open` alongside `[access.password]`; `needs.postgres.extensions`; `build.memory` differing from fleet; `deploy.<env>.aliases` with `redirect = true`.
+- Unsupported `(validated, not deployed yet)` keys (full list in [`detect_unsupported`](../src/bay_cli/bay_toml.py)): `access.mode = "internal"` with `[build]`, `health != "/"`, `replicas != 1`, or `zero_downtime = true`; internal `[services.<name>]` with inline `build`, inherited project build, `health != "/"`, `replicas > 1`, or `zero_downtime = true`; `[access.identity]`; `access.open` alongside `[access.password]`; `needs.postgres.extensions`; `build.memory` differing from fleet; `deploy.<env>.aliases` with `redirect = true`.
 
 #### `backup`: a database backup of an internal service
 
@@ -445,7 +445,7 @@ Non-obvious invariants beyond the schema table above:
 
 ### `[deploy.<env>]`
 
-- `track`: `"branch"` (default; code pushes build and deploy, `bay.toml` changes hold with `build.held`) or `"pin"` (every build holds until `bay up`; requires `bay.toml` in app repo). `bay rollback` freezes the env until a newer `bay up` ([builds.md](builds.md)).
+- `track`: `"branch"` (default; code pushes build and deploy, `bay.toml` changes hold with `build.held`) or `"pin"` (every build holds until `bay up`; requires `bay.toml` in app repo). `bay rollback` freezes the env until a newer `bay up` ([build-pipeline.md](build-pipeline.md)).
 - Overrides: tables (`access`, `env`, `build.args`) merge key-by-key; scalars/lists replace top-level values; `services.<name>.domain` overrides one service domain.
 
 #### `tailnet_hosts`: names that only the tailnet reaches

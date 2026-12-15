@@ -6,9 +6,6 @@
 **Contents**
 
 - [Schema Reference](#schema-reference)
-  - [Top-Level Keys](#top-level-keys)
-  - [Service Entry Keys (`services.<name>`)](#service-entry-keys-servicesname)
-  - [Accessory Entry Keys (`accessories.<name>`)](#accessory-entry-keys-accessoriesname)
 - [Database Binding (`database:` vs Manual `DATABASE_URL`)](#database-binding-database-vs-manual-database_url)
 - [Compiled Runtime & Top-Level Keys](#compiled-runtime--top-level-keys)
   - [`release`, `egress`, `path`, and `build.shared_from`](#release-egress-path-and-buildshared_from)
@@ -28,101 +25,7 @@ Run fleet commands with `bay --fleet <path> <verb>` (or inside the fleet directo
 
 ## Schema Reference
 
-Authoritative JSON Schema: [`src/bay_cli/schemas/services.schema.json`](../src/bay_cli/schemas/services.schema.json).
-
-<!-- BEGIN GENERATED SCHEMA TABLE -->
-
-Compiled from [`services.schema.json`](../src/bay_cli/schemas/services.schema.json).
-
-### Top-Level Keys
-
-| Key | Type | Required | Notes |
-|---|---|---|---|
-| `services` | `object` | no | Service definitions — containers with Traefik routing and SSL. |
-| `accessories` | `object` | no | Accessory definitions — infrastructure containers (databases, agents). |
-| `webhook` | `object` (`webhook_block`) | no | Deployment webhook configuration. |
-| `jobs` | `object` | no | Scheduled one-shot jobs, compiled from bay.toml [[jobs]]. Keyed by the job container name. The deploy renders a script and a syst… |
-| `tailnet_allowlist` | array of `string` | no | [tailnet] allowlist of bay.fleet.toml. The access gateway makes it vpn_allowed_ips (the vpn-only IPAllowList), with 127.0.0.1 and… |
-| `volume_backups` | `object` | no | Volume mounts with backup true, compiled from bay.toml mounts. Keyed by the volume name. The backup role adds a restic file backu… |
-| `volume_owners` | `object` | no | Volume mounts with an owner (since 2.26.0), compiled from bay.toml mounts. Keyed by the volume name. The deploy sets the owner of… |
-| `tailnet_proxies` | `object` | no | Tailnet routes, compiled from [tailnet.routes] in bay.fleet.toml. Read by the traefik, headscale and crowdsec templates on the in… |
-
-### Service Entry Keys (`services.<name>`)
-
-| Key | Type | Required | Notes |
-|---|---|---|---|
-| `access` | `public` \| `vpn` | yes | Access mode: public (everyone) or vpn (IPAllowList). |
-| `image` | `string` | no | Docker image reference. |
-| `build` | `object` (`build_block`) | no | Build-from-source configuration. |
-| `domains` | array of `string` | yes | Domain names for Traefik routing. |
-| `tailnet_domains` | array of `string` | no | Host names served only on the tailnet listener (websecure_tailnet) of a split-entrypoint box, by their own <name>-tailnet router… |
-| `path` | `string` | no | bay.toml path: route only this path prefix of `domains` (the main domains), on a / boundary. The router outranks the main contain… |
-| `ports` | `object` (`ports_block`) | yes |  |
-| `port` | `string` | no | Host port binding (e.g., '127.0.0.1:8090:8090'). |
-| `env` | `object` (`env_block`) | no |  |
-| `volumes` | array of `string` | no | Docker volume mounts. |
-| `regions` | array of `string` | no | Region restriction. Empty or absent means all regions. |
-| `update` | `any` | no | Auto-update mode. |
-| `depends_on` | array of `string` | no | Service/accessory names this service depends on. |
-| `healthcheck` | `object` (`healthcheck_block`) | no |  |
-| `healthcheck_path` | `string` | no | Path probed by `bay healthcheck`. Use a route that exercises the dynamic backend (e.g. `/healthcheck`) when nginx and the app sha… |
-| `middleware` | `object` | no | Traefik middleware configuration. |
-| `config_files` | array of `string` | no | Config files to copy into the stack directory. |
-| `config_files_mode` | `private` \| `public` | no | Permissions for this definition's config_files. 'private' (default): files 0640, directories 0750, readable by the deploy user an… |
-| `public_routes` | array of `string` | no | Routes exempt from VPN restriction (for vpn-access services). Traefik matches a route inside a backquoted string, which has no es… |
-| `vpn_routes` | array of `string` | no | Routes protected by VPN on an otherwise public service. Same charset as public_routes. |
-| `network_mode` | `string` | no | Docker network mode (e.g., 'host'). |
-| `links` | `object` | no | Cross-region service links. |
-| `database` | `object` (`database_block`) | no |  |
-| `labels` | `object` | no | Additional Docker labels. |
-| `release` | `any` | no | bay.toml release: a command run once in a one-shot container of the new image before the container is created or recreated. A str… |
-| `command` | `any` | no | Container command override. |
-| `entrypoint` | `any` | no | Container entrypoint override. |
-| `zero_downtime` | `boolean` | no | Enable canary zero-downtime deploy. Default false (opt-in). |
-| `mem_limit` | `string` | no | Container runtime memory limit (e.g., '512m', '1g'). |
-| `shm_size` | `string` | no | Size of the container's /dev/shm (e.g., '256m', '1g'). Absent means Docker's default of 64m. Docker ShmSize is this value in byte… |
-| `cpus` | `number` | no | CPU limit in cores, from 0.01 (e.g., 2 or 1.5). Absent means no limit. Docker NanoCpus is this value times 1e9. |
-| `memswap_limit` | `string` | no | Container memory plus swap limit (e.g., '512m'). Set it equal to mem_limit to give the container no swap, so its pages never reac… |
-| `dns` | array of `string` | no | Resolver IP addresses for this one container (docker --dns), in order. At most 3, because docker and glibc use at most 3 nameserv… |
-| `log_rotation` | `log_rotation` (`log_rotation`) | no | Per-container docker log retention. Either `false` (opt out, inherit daemon log-opts) or a partial override of log_rotation_defau… |
-| `log_retention` | `object` (`log_retention`) | no | Opt-in host-side log archival with time-based retention. Archives land under /opt/<stack>/logs/services/<svc>/ and survive contai… |
-| `replicas` | `integer` | no | Number of container replicas. |
-| `health_check_timeout` | `integer` | no | How long this service may take to become healthy after a restart, in seconds. Two consumers: (1) rebuild.sh's post-restart health… |
-
-### Accessory Entry Keys (`accessories.<name>`)
-
-| Key | Type | Required | Notes |
-|---|---|---|---|
-| `image` | `string` | yes | Docker image reference. |
-| `port` | `string` | no | Host port binding. Prefer declaring the IP via `expose:` (loopback \| tailnet \| host) so the bind IP lives alongside the accessory… |
-| `expose` | `loopback` \| `gateway` \| `tailnet` \| `host` | no | Which host interface the accessory's port binds to. `loopback` (default) = 127.0.0.1; `gateway` = the active access gateway's ove… |
-| `expose_host_ack` | `boolean` | no | Required acknowledgement for `expose: host`. A host-published port is DNAT'd in PREROUTING and never reaches the nftables `input`… |
-| `env` | `object` (`env_block`) | no |  |
-| `volumes` | array of `string` | no | Docker volume mounts. |
-| `regions` | array of `string` | no | Region restriction. |
-| `update` | `any` | no | Auto-update mode. |
-| `depends_on` | array of `string` | no | Dependencies. |
-| `backup` | `object` (`backup_block`) | no |  |
-| `healthcheck` | `object` (`healthcheck_block`) | no |  |
-| `network_mode` | `string` | no | Docker network mode. |
-| `labels` | `object` | no | Additional Docker labels. |
-| `release` | `any` | no | bay.toml release: a command run once in a one-shot container of the new image before the container is created or recreated. A str… |
-| `command` | `any` | no | Container command override. |
-| `entrypoint` | `any` | no | Container entrypoint override. |
-| `config_files` | array of `string` | no | Config files to copy. |
-| `config_files_mode` | `private` \| `public` | no | Permissions for this definition's config_files. 'private' (default): files 0640, directories 0750, readable by the deploy user an… |
-| `database` | `object` (`database_block`) | no |  |
-| `mem_limit` | `string` | no | Container runtime memory limit (e.g., '512m', '1g'). |
-| `shm_size` | `string` | no | Size of the container's /dev/shm (e.g., '256m', '1g'). Absent means Docker's default of 64m. Docker ShmSize is this value in byte… |
-| `cpus` | `number` | no | CPU limit in cores, from 0.01 (e.g., 2 or 1.5). Absent means no limit. Docker NanoCpus is this value times 1e9. |
-| `memswap_limit` | `string` | no | Container memory plus swap limit (e.g., '512m'). Set it equal to mem_limit to give the container no swap, so its pages never reac… |
-| `dns` | array of `string` | no | Resolver IP addresses for this one container (docker --dns), in order. At most 3, because docker and glibc use at most 3 nameserv… |
-| `egress` | `object` | no | bay.toml egress: the container may reach the public internet only. It runs alone on the Docker network services-egress-<name>, be… |
-| `log_rotation` | `log_rotation` (`log_rotation`) | no | Per-container docker log retention. Either `false` (opt out, inherit daemon log-opts) or a partial override of log_rotation_defau… |
-| `log_retention` | `object` (`log_retention`) | no | Opt-in host-side log archival with time-based retention. Archives land under /opt/<stack>/logs/services/<svc>/ and survive contai… |
-| `health_check_timeout` | `integer` | no | Rebuild.sh post-restart health poll timeout in seconds. Must be >= healthcheck.start_period. Has no effect if no healthcheck bloc… |
-
-<!-- END GENERATED SCHEMA TABLE -->
+Because `services.yml` is machine-generated (never hand-edited), the authoritative key-by-key schema with full untruncated descriptions lives directly in [`src/bay_cli/schemas/services.schema.json`](../src/bay_cli/schemas/services.schema.json) (published on the docs site under `schemas/latest/services.schema.json`). The sections below document the non-obvious runtime semantics and gotchas of the compiled layer.
 
 ## Database Binding (`database:` vs Manual `DATABASE_URL`)
 
@@ -199,7 +102,7 @@ Adds one restic `file` target `<stack_name>_<volume>` on the container's host; s
 
 ## Builds & Webhooks
 
-Build strategies (`local`, `remote`, `registry`), `build.paths` (`include`/`exclude`), BuildKit memory caps, `flock` serialization, circuit breakers, and `bay_toml_*` / `bay_project` compiler keys are documented in **[builds.md](builds.md)**, **[build-pipeline.md](build-pipeline.md)**, and [`roles/git_deploy/defaults/main.yml`](../roles/git_deploy/defaults/main.yml) ([reference-roles.md](reference-roles.md)).
+Build strategies (`local`, `remote`, `registry`), `build.paths` (`include`/`exclude`), BuildKit memory caps, `flock` serialization, circuit breakers, and `bay_toml_*` / `bay_project` compiler keys are documented in **[build-pipeline.md](build-pipeline.md)** and [`roles/git_deploy/defaults/main.yml`](../roles/git_deploy/defaults/main.yml).
 
 Key runtime contract ([`roles/git_deploy/files/webhook/app.py`](../roles/git_deploy/files/webhook/app.py)):
 
@@ -236,7 +139,7 @@ Services with `zero_downtime: true` (default `false`) perform a canary swap in [
 ## Log Rotation & Log Archival
 
 - **`log_rotation`:** Per-container Docker logging driver (`json-file` default, `local`, `none`, or `false` to inherit daemon opts), merged over `log_rotation_defaults` (`50m` × `3`; Traefik uses `traefik_log_rotation`).
-- **`log_retention`:** Durable host-side stdout archival under `/opt/<stack>/logs/services/<svc>/` (`days`, `max_total_size`, `compress`, `mode: normal | sensitive`). Requires `log_retention_disk_bytes` in `group_vars/<env>/main.yml` (budget-checked at `bay validate`), flushes best-effort before container removal (`30s` cap), and supports `bay logs <svc> --path` / `--scrub`. See **[adr/002-log-archival.md](adr/002-log-archival.md)** and **[reference-roles.md#log_archive](reference-roles.md#log_archive)**.
+- **`log_retention`:** Durable host-side stdout archival under `/opt/<stack>/logs/services/<svc>/` (`days`, `max_total_size`, `compress`, `mode: normal | sensitive`). Requires `log_retention_disk_bytes` in `group_vars/<env>/main.yml` (budget-checked at `bay validate`), flushes best-effort before container removal (`30s` cap), and supports `bay logs <svc> --path` / `--scrub`. See **[adr/002-log-archival.md](adr/002-log-archival.md)** and [`roles/log_archive/defaults/main.yml`](../roles/log_archive/defaults/main.yml).
 
 ## Multi-Region Domains & Cross-Region Links
 

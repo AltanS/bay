@@ -184,6 +184,7 @@ def checkout(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tup
     _git(origin, "init", "--quiet")
     for tag in ("v1.0.0", "v1.1.0"):
         (origin / "version.yml").write_text(f'bay_version: "{tag[1:]}"\n')
+        (origin / "SKILL.md").write_text(f"---\nname: bay\ndescription: Bay {tag}\n---\n# Bay {tag}\n")
         _git(origin, "add", "-A")
         _git(origin, "commit", "--quiet", "-m", tag)
         _git(origin, "tag", tag)
@@ -191,8 +192,13 @@ def checkout(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tup
     subprocess.run(["git", "clone", "--quiet", str(origin), str(root)], check=True)
     _git(root, "checkout", "--quiet", "v1.0.0")
 
+    from bay_cli import agent_skill
+    from bay_cli.commands import skill_cmd
+
     steps: list[str] = []
     monkeypatch.setattr(self_cmd, "package_root", lambda: root)
+    monkeypatch.setattr(agent_skill, "package_root", lambda: root)
+    monkeypatch.setattr(skill_cmd, "package_root", lambda: root)
     monkeypatch.setattr(self_cmd.ansible, "sync_deps", lambda path: steps.append(f"deps {path.name}"))
     monkeypatch.setattr(self_cmd, "_install_tool", lambda path: steps.append(f"install {path.name}"))
     return root, steps
@@ -224,7 +230,7 @@ def test_self_update_rewrites_the_recorded_skill_files(home: Path, checkout: tup
     skills = json.loads(result.output)["data"]["skills"]
     assert [(s["harness"], s["result"]) for s in skills] == [("pi", "written")]
     stamp = agent_skill.read_stamp((home / ".pi/agent/skills/bay/SKILL.md").read_text())
-    assert stamp is not None and stamp[0] != "0.0.1"
+    assert stamp is not None and stamp[0] == "1.1.0"
 
 
 def test_self_update_survives_a_target_without_the_skill_module(

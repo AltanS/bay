@@ -132,7 +132,8 @@ def update(
         return
     console.success(f"Updated Bay: {old} -> {new}")
     for line in skills:
-        typer.echo(f"skill {line['result']}: {line['harness']} {line['path']}")
+        detail = f" ({line['detail']})" if line.get("detail") and line["result"] != "written" else ""
+        typer.echo(f"skill {line['result']}: {line['harness']} {line['path']}{detail}")
 
 
 def _refresh_skills() -> list[dict[str, str]]:

@@ -19,7 +19,17 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
-    for var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME"):
+    for var in (
+        "AGENTS_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "CURSOR_CONFIG_DIR",
+        "GEMINI_CLI_HOME",
+        "OPENCODE_CONFIG_DIR",
+        "PI_CODING_AGENT_DIR",
+        "WINDSURF_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+    ):
         monkeypatch.delenv(var, raising=False)
     return home
 
@@ -39,15 +49,20 @@ def test_render_stamps_the_root_skill_md() -> None:
 def test_skill_paths_per_harness(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = {h.id: h.skill_file() for h in agent_skill.HARNESSES}
     assert paths == {
+        "agents": home / ".agents/skills/bay/SKILL.md",
         "claude": home / ".claude/skills/bay/SKILL.md",
         "codex": home / ".codex/skills/bay/SKILL.md",
+        "cursor": home / ".cursor/skills/bay/SKILL.md",
+        "gemini": home / ".gemini/skills/bay/SKILL.md",
         "opencode": home / ".config/opencode/skills/bay/SKILL.md",
         "pi": home / ".pi/agent/skills/bay/SKILL.md",
+        "windsurf": home / ".codeium/windsurf/skills/bay/SKILL.md",
     }
     monkeypatch.setenv("CODEX_HOME", str(home / "cx"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "xdg"))
     assert agent_skill.harness_by_id("codex").skill_file() == home / "cx/skills/bay/SKILL.md"
     assert agent_skill.harness_by_id("opencode").skill_file() == home / "xdg/opencode/skills/bay/SKILL.md"
+    assert agent_skill.manifest_path() == home / "xdg/bay/skills.json"
 
 
 def test_install_finds_harnesses_by_config_dir_and_records_them(home: Path) -> None:
@@ -179,3 +194,25 @@ def test_update_skips_a_removed_harness(home: Path) -> None:
     shutil.rmtree(home / ".codex")
     assert [o.result for o in agent_skill.update("2.0.0")] == ["skipped"]
     assert not (home / ".codex").exists()
+
+
+def test_trailing_edits_after_stamp_are_detected_as_edited(home: Path) -> None:
+    agent_skill.install(["claude"], "1.0.0")
+    path = home / ".claude/skills/bay/SKILL.md"
+    path.write_text(path.read_text(encoding="utf-8") + "\n# local operator note\n", encoding="utf-8")
+    assert agent_skill.file_state(path, agent_skill.render("2.0.0")) == "edited"
+    assert [o.result for o in agent_skill.update("2.0.0")] == ["refused"]
+    assert "# local operator note" in path.read_text(encoding="utf-8")
+
+
+def test_install_deduplicates_repeated_harness_flags(home: Path) -> None:
+    outcomes = agent_skill.install(["claude", "claude"], "1.0.0")
+    assert [(o.harness, o.result) for o in outcomes] == [("claude", "written")]
+
+
+def test_non_utf8_file_is_treated_as_unstamped(home: Path) -> None:
+    path = home / ".claude/skills/bay/SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff\xfe\x00binary")
+    assert agent_skill.file_state(path, agent_skill.render("1.0.0")) == "unstamped"
+    assert [o.result for o in agent_skill.install(["claude"], "1.0.0")] == ["refused"]

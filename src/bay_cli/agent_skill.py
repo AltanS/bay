@@ -40,7 +40,7 @@ class Harness:
 
     id: str
     label: str
-    binary: str
+    binary: str | None
     home_env: str | None
     default_home: str
     subdir: str = "skills"
@@ -59,14 +59,19 @@ class Harness:
 
     def present(self) -> bool:
         """True when the command is on PATH or its config folder exists."""
-        return shutil.which(self.binary) is not None or self.home().is_dir()
+        has_bin = self.binary is not None and shutil.which(self.binary) is not None
+        return has_bin or self.home().is_dir()
 
 
 HARNESSES: tuple[Harness, ...] = (
+    Harness("agents", "Agent Skills", None, "AGENTS_HOME", "~/.agents"),
     Harness("claude", "Claude Code", "claude", "CLAUDE_CONFIG_DIR", "~/.claude"),
     Harness("codex", "Codex", "codex", "CODEX_HOME", "~/.codex"),
+    Harness("cursor", "Cursor", "cursor", "CURSOR_CONFIG_DIR", "~/.cursor"),
+    Harness("gemini", "Gemini CLI", "gemini", "GEMINI_CLI_HOME", "~/.gemini"),
     Harness("opencode", "OpenCode", "opencode", "OPENCODE_CONFIG_DIR", "$XDG_CONFIG_HOME/opencode"),
     Harness("pi", "Pi", "pi", "PI_CODING_AGENT_DIR", "~/.pi/agent"),
+    Harness("windsurf", "Windsurf", "windsurf", "WINDSURF_CONFIG_DIR", "~/.codeium/windsurf"),
 )
 HARNESS_IDS: tuple[str, ...] = tuple(h.id for h in HARNESSES)
 
@@ -101,23 +106,53 @@ def render(version: str, body: str | None = None) -> str:
     return f"{text}<!-- bay-skill {version} {_hash(text)} -->\n"
 
 
+def _find_stamp(text: str) -> tuple[re.Match[str], str] | None:
+    """Return ``(match, body_before_stamp)`` for the last stamp line in ``text``.
+
+    Only a stamp at the very end of the file (optional single trailing newline)
+    counts as untouched; edits appended below the stamp are detected as
+    ``edited`` rather than silently overwritten.
+    """
+    matches = list(_STAMP.finditer(text))
+    if not matches:
+        return None
+    last = matches[-1]
+    return last, text[: last.start()]
+
+
 def read_stamp(text: str) -> tuple[str, str] | None:
     """``(version, hash)`` of the stamp, or ``None`` when the text has none."""
-    match = _STAMP.search(text)
-    return (match.group(1), match.group(2)) if match else None
+    found = _find_stamp(text)
+    if found is None:
+        return None
+    match, _body = found
+    return (match.group(1), match.group(2))
 
 
 def _stamp_matches_body(text: str) -> bool:
-    match = _STAMP.search(text)
-    return bool(match) and _hash(text[: match.start()]) == match.group(2)
+    found = _find_stamp(text)
+    if found is None:
+        return False
+    match, body = found
+    trailing = text[match.end() :]
+    if trailing not in ("", "\n"):
+        return False
+    return _hash(body) == match.group(2)
+
+
+def _read_utf8_or_none(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def file_state(path: Path, expected: str) -> str:
     """``ok``, ``outdated``, ``edited``, ``unstamped`` or ``missing``."""
     if not path.is_file():
         return "missing"
-    text = path.read_text(encoding="utf-8")
-    if read_stamp(text) is None:
+    text = _read_utf8_or_none(path)
+    if text is None or read_stamp(text) is None:
         return "unstamped"
     if text == expected:
         return "ok"
@@ -128,8 +163,9 @@ def file_state(path: Path, expected: str) -> str:
 
 
 def manifest_path() -> Path:
-    """``~/.config/bay/skills.json``, next to ``~/.config/bay/fleets``."""
-    return Path("~/.config/bay/skills.json").expanduser()
+    """``$XDG_CONFIG_HOME/bay/skills.json`` (default ``~/.config/bay/skills.json``), next to fleets."""
+    base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+    return Path(base).expanduser() / "bay" / "skills.json"
 
 
 def load_manifest() -> dict[str, dict[str, str]]:
@@ -181,7 +217,7 @@ def _write(path: Path, text: str, *, force: bool) -> tuple[str, str]:
 
 def install(harness_ids: list[str], version: str, *, force: bool = False) -> list[Outcome]:
     """Write the skill for each harness and record it in the manifest."""
-    harnesses = [harness_by_id(i) for i in harness_ids]
+    harnesses = [harness_by_id(i) for i in dict.fromkeys(harness_ids)]
     text = render(version)
     installs = load_manifest()
     outcomes: list[Outcome] = []
@@ -225,7 +261,7 @@ def uninstall(harness_ids: list[str] | None = None) -> list[Outcome]:
         for harness_id in harness_ids:
             harness_by_id(harness_id)
     installs = load_manifest()
-    targets = sorted(installs) if harness_ids is None else harness_ids
+    targets = sorted(installs) if harness_ids is None else list(dict.fromkeys(harness_ids))
     outcomes: list[Outcome] = []
     for harness_id in targets:
         entry = installs.get(harness_id)
@@ -237,7 +273,8 @@ def uninstall(harness_ids: list[str] | None = None) -> list[Outcome]:
             installs.pop(harness_id)
             outcomes.append(Outcome(harness_id, str(path), "absent"))
             continue
-        if read_stamp(path.read_text(encoding="utf-8")) is None:
+        existing = _read_utf8_or_none(path)
+        if existing is None or read_stamp(existing) is None:
             outcomes.append(Outcome(harness_id, str(path), "refused", "the file has no bay-skill stamp; left alone"))
             continue
         path.unlink()
@@ -258,7 +295,8 @@ def status(version: str) -> list[dict[str, str | bool | None]]:
         entry = installs.get(harness.id)
         path = Path(entry["path"]) if entry else harness.skill_file()
         state = file_state(path, text)
-        stamp = read_stamp(path.read_text(encoding="utf-8")) if path.is_file() else None
+        existing = _read_utf8_or_none(path) if path.is_file() else None
+        stamp = read_stamp(existing) if existing is not None else None
         rows.append(
             {
                 "harness": harness.id,

@@ -7,18 +7,19 @@
   "additionalProperties": false,
   "required": ["name", "default_box", "default_domain", "boxes"],
   "properties": {
-    "name": { "$ref": "#/$defs/name" },
+    "name": { "$ref": "#/$defs/name", "description": "Fleet name (must match ~/.config/bay/fleets/<name> and bay.toml fleet =)." },
     "format": {
       "description": "The fleet layout. 2 = one folder per project (projects/<name>/bay.lock). No key = 1. A CLI refuses a format newer than it knows.",
       "type": "integer",
       "minimum": 1,
       "x-messages": { "type": "must be a whole number such as 2", "minimum": "must be 1 or more" }
     },
-    "default_box": { "$ref": "#/$defs/name" },
-    "default_domain": { "$ref": "#/$defs/domain" },
-    "primary_env": { "$ref": "#/$defs/env_name" },
+    "default_box": { "$ref": "#/$defs/name", "description": "Fallback box when a project's [deploy.<env>] omits box." },
+    "default_domain": { "$ref": "#/$defs/domain", "description": "Base domain used to synthesize default app domains." },
+    "primary_env": { "$ref": "#/$defs/env_name", "description": "Primary deploy environment name (e.g. production)." },
     "defaults": {
       "type": "object",
+      "description": "Fleet-wide defaults for build strategy, registry, logs, rate limits, and backups.",
       "additionalProperties": false,
       "properties": {
         "build_strategy": { "type": "string", "enum": ["local", "remote", "registry"] },
@@ -58,6 +59,7 @@
     },
     "boxes": {
       "type": "object",
+      "description": "Box definitions map: each [boxes.<name>] sets env, group, and optional tailnet_ip / webhook_domain.",
       "minProperties": 1,
       "propertyNames": { "$ref": "#/$defs/name" },
       "additionalProperties": { "$ref": "#/$defs/box" },
@@ -65,11 +67,13 @@
     },
     "resources": {
       "type": "object",
+      "description": "Shared fleet resources (e.g. shared Postgres/Redis) consumed via bay.toml needs.",
       "propertyNames": { "$ref": "#/$defs/name" },
       "additionalProperties": { "$ref": "#/$defs/resource" }
     },
     "tailnet": {
       "type": "object",
+      "description": "Tailnet allowlist, DNS-01 ingress_box/cert_domain, and [tailnet.routes.*] definitions.",
       "additionalProperties": false,
       "properties": {
         "allowlist": {
@@ -101,6 +105,7 @@
     },
     "webhook": {
       "type": "object",
+      "description": "GitHub push webhook receiver domain and secret key name.",
       "additionalProperties": false,
       "required": ["domain", "secret"],
       "properties": {
@@ -110,6 +115,7 @@
     },
     "repo_tokens": {
       "type": "object",
+      "description": "Map git repo URL prefixes to secret key names for private repo access.",
       "propertyNames": {
         "type": "string",
         "minLength": 1,

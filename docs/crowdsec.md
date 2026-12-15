@@ -97,38 +97,12 @@ ssh -J <user>@<jump-host> <admin-user>@<server> 'sudo cscli decisions list --ip 
 ssh -J <user>@<jump-host> <admin-user>@<server> 'sudo cscli decisions delete --ip <your-ip>'
 ```
 
-## Collections
+## Collections & custom scenarios
 
-Default collections (`crowdsec_collections` in `group_vars/all/security.yml`):
+Default collections (`crowdsec_collections`) and all 11 custom scenarios with tunable thresholds live directly in [`../roles/crowdsec/defaults/main.yml`](../roles/crowdsec/defaults/main.yml) (9 enabled by default; 2 crawl scenarios opt-in).
 
-| Collection | Purpose |
-|---|---|
-| `crowdsecurity/linux` | Linux system scenarios |
-| `crowdsecurity/traefik` | Traefik log parser + HTTP scenarios |
-| `crowdsecurity/sshd` | SSH brute-force detection |
-| `crowdsecurity/base-http-scenarios` | HTTP probing, scanning, path traversal |
-| `crowdsecurity/http-cve` | CVE-specific exploit detection |
-| `crowdsecurity/whitelist-good-actors` | Googlebot, Bingbot, etc. allowlist |
-
-## Custom scenarios
-
-Bay ships 11 custom scenarios (see [`../roles/crowdsec/defaults/main.yml`](../roles/crowdsec/defaults/main.yml) and [reference-roles.md#crowdsec](reference-roles.md#crowdsec) for tunable thresholds):
-
-| Scenario | What it detects | Default / Ban |
-|---|---|---|
-| `actuator-probe` | Spring Boot `/actuator` endpoint scanning | Enabled (`24h`) |
-| `debug-fuzzing` | Debug endpoints and error parameter probing | Enabled (`12h`) |
-| `custom-bad-user-agent` | Scanner tools (`ffuf`, `sqlmap`, `nikto`, `nuclei`, etc.) | Enabled (`7d`) |
-| `ssrf-callback` | SSRF with callback domains | Enabled (`7d`) |
-| `encoded-attack-payload` | Double-encoded / HTML-entity payloads | Enabled (`7d`) |
-| `xss-extended` | Event handler attributes and DOM property access | Enabled (`4h`) |
-| `cache-buster-probe` | Bot network cache-busting parameters | Enabled (`7d`) |
-| `open-redirect-probe` | Redirect parameter fuzzing | Enabled (`7d`) |
-| `param-stuffing` | 20+ query parameters per request | Enabled (`7d`) |
-| `aggressive-crawl` | Fast scraping (40+ unique paths in bucket) | **Opt-in** (`crowdsec_scenario_aggressive_crawl: true`) |
-| `sustained-crawl` | Slow persistent scraping (120+ total requests) | **Opt-in** (`crowdsec_scenario_sustained_crawl: true`) |
-
-Crawl detection is disabled by default because modern JS apps load 40+ asset chunks per page view and trigger false-positive bans on legitimate users. When enabling it, tune `crowdsec_scenario_aggressive_crawl_capacity` and `crowdsec_crawl_exclude_paths`.
+> [!NOTE]
+> Crawl detection (`crowdsec_scenario_aggressive_crawl`, `crowdsec_scenario_sustained_crawl`) is disabled by default because modern JS apps load 40+ asset chunks per page view and trigger false-positive bans on legitimate users. When enabling it, tune `crowdsec_scenario_aggressive_crawl_capacity` and `crowdsec_crawl_exclude_paths`.
 
 ## Log acquisition & custom parsers
 
@@ -155,7 +129,7 @@ systemctl list-timers crowdsec-data-refresh.timer    # next scheduled run
 - **Parser whitelist (`ip_whitelist`):** Prevents CrowdSec from creating **local** decisions for listed ranges (default includes `vpn_allowed_ips` + `127.0.0.0/8`). Does **not** stop CAPI decisions — use `crowdsec_trusted_ips` for that.
 - **Manual bans (`ip_blocklist`):** Permanently bans listed IPs/CIDRs (`crowdsec_ip_blocklist_duration`, default `87600h`). `crowdsec_nftables_blocklist: true` deploys an nftables interval set for CIDR ranges (working around a CrowdSec firewall bouncer bug where sets lack the `interval` flag).
 
-See [`../roles/crowdsec/defaults/main.yml`](../roles/crowdsec/defaults/main.yml) and [reference-roles.md#crowdsec](reference-roles.md#crowdsec) for variable defaults. Server-side `cscli` commands:
+See [`../roles/crowdsec/defaults/main.yml`](../roles/crowdsec/defaults/main.yml) for variable defaults (and [`../roles/crowdsec_allowlist/tasks/main.yml`](../roles/crowdsec_allowlist/tasks/main.yml) for automatic inventory peer allowlisting). Server-side `cscli` commands:
 
 ```bash
 sudo cscli decisions list                    # All active bans

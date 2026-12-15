@@ -1,4 +1,5 @@
 ---
+# Netplan — static host networking configuration
 - name: Assert required vars are defined
   ansible.builtin.assert:
     that:

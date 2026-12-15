@@ -134,7 +134,7 @@ When a credential comes from a systemd unit's environment instead of vault, use 
 
 ### Where the credentials live: `/etc/bay/alert.env`
 
-The [`alert_channel`](reference-roles.md#alert-channel) role ([defaults](../roles/alert_channel/defaults/main.yml)) writes all literal alert URLs and tokens to one file: `/etc/bay/alert.env` (`mode 0600, root:root`). Systemd units load it via `EnvironmentFile=-/etc/bay/alert.env` as PID 1 before dropping privileges, and shell scripts source it when readable.
+The `alert_channel` role ([defaults](../roles/alert_channel/defaults/main.yml)) writes all literal alert URLs and tokens to one file: `/etc/bay/alert.env` (`mode 0600, root:root`). Systemd units load it via `EnvironmentFile=-/etc/bay/alert.env` as PID 1 before dropping privileges, and shell scripts source it when readable.
 
 - **Single-quoted values:** literal `'`, CR, and LF characters are refused at render time rather than shipped in a shell-sourced file; rotate any credential containing them.
 - **Silent when missing:** `EnvironmentFile=-` ignores a missing file, so `alert_channel` is tagged `always` in both playbooks. Verify presence on a host with:
@@ -150,7 +150,7 @@ sudo test -s /etc/bay/alert.env && echo present || echo MISSING
   alerts_disabled:
     - log.retention_prune
   ```
-- **TTL mute** via [`alert_policy`](reference-roles.md#alert-policy) ([defaults](../roles/alert_policy/defaults/main.yml)): `bay alerts disable` writes to `group_vars/all/alerts.yml` (requiring `--permanent` if no `--for` TTL is given; `bay alerts doctor` shows remaining TTLs). Apply to hosts via `alert_policy`, which runs in **both** `deploy.yml` and `provision.yml`:
+- **TTL mute** via `alert_policy` ([defaults](../roles/alert_policy/defaults/main.yml)): `bay alerts disable` writes to `group_vars/all/alerts.yml` (requiring `--permanent` if no `--for` TTL is given; `bay alerts enable` unmutes; `bay alerts doctor` shows remaining TTLs). Apply to hosts via `alert_policy`, which runs in **both** `deploy.yml` and `provision.yml`:
   ```bash
   bay alerts disable 'host.disk_warn' --for 24h
   bay deploy production --tags alert_policy
@@ -262,8 +262,8 @@ A held build (`build.held`) waits for `bay up`. A one-project `bay up` deploys o
 Bay maintains one alert implementation across two languages, verified for byte-level parity by `tests/test_alert_channel.py`:
 
 - **Shell (`roles/alert_channel/templates/_notify.sh.j2`):** defines `bay_notify()` and is symlinked into consuming roles.
-- **Python (`roles/alert_channel/files/bay_alert.py`):** shared by [`docker_monitor`](reference-roles.md#docker-monitor) ([defaults](../roles/docker_monitor/defaults/main.yml)), `bay-webhook` (`roles/git_deploy/files/webhook/app.py`), `filter_plugins/bay_filters.py`, and the CLI.
-- **Control node (`roles/alert_channel/tasks/send_alert.yml`):** invoked via `include_role` for playbook-level events (`deploy.*`, `restore.*`).
+- **Python (`roles/alert_channel/files/bay_alert.py`):** shared by `docker_monitor` ([defaults](../roles/docker_monitor/defaults/main.yml)), `bay-webhook` (`roles/git_deploy/files/webhook/app.py`), `filter_plugins/bay_filters.py`, and the CLI.
+- **Control node ([`roles/alert_channel/tasks/send_alert.yml`](../roles/alert_channel/tasks/send_alert.yml)):** invoked via `include_role` (`tasks_from: send_alert`) with `_bay_alert_id` and `_bay_alert_message` for playbook-level events (`deploy.*`, `restore.*`).
 
 Both host-side paths evaluate mutes in `/etc/bay/alert-overrides` first, then legacy sinks (if set), then explicit `alert_recipients` in order:
 
@@ -272,20 +272,6 @@ Both host-side paths evaluate mutes in `/etc/bay/alert-overrides` first, then le
   - Crash rows older than `docker_monitor_crash_state_max_age` (`604800`s / 7 days; `0` keeps forever) are pruned on startup/write so stale one-off containers do not emit `container.recovered`.
   - Planned stops (`docker stop`, deploys, webhook rebuilds) record `stop` or non-reload `kill` signals and suppress non-zero exits within `docker_monitor_planned_stop_grace_seconds` (`30`s); OOM kills always alert.
 - **`bay-webhook`:** receives `BAY_ALERT_ROUTING`, `BAY_RC_<n>_*` credentials, and `BAY_RC_<n>_HEADERS` via `<stack_dir>/env/bay-webhook.env` (`mode 0640`, recreated on change with `--tags deploy_stack`). It bind-mounts the `alert_policy_path` directory read-only at `/etc/bay-alert-policy` (directory mount, not file mount, because `alert_policy` replaces the file atomically by rename) so `--tags alert_policy` updates mutes without restarting the container.
-
-Control-node calls (`deploy.*`, `restore.*`) set `_bay_alert_id` and `_bay_alert_message` and include `alert_channel` (`tasks_from: send_alert`):
-
-```yaml
-- name: Compose restore complete alert
-  ansible.builtin.set_fact:
-    _bay_alert_id: restore.completed
-    _bay_alert_message: "<b>Restore complete</b>…"
-
-- name: Deliver restore alert to routed recipients
-  ansible.builtin.include_role:
-    name: alert_channel
-    tasks_from: send_alert
-```
 
 ### Call sites pass a literal ID
 
@@ -323,7 +309,7 @@ Alert URLs and tokens live only in `/etc/bay/alert.env` (`0600 root:root`) and `
 
 ## Provisioned host probes
 
-Disk pressure, outbound internet checks, pending reboot alerts (`/var/run/reboot-required` via `bay-reboot-alert.timer`), and Traefik ACME certificate expiry checks (`bay-cert-alert.timer`) belong to the `outbound_monitor` role, which runs in `provision.yml` rather than `deploy.yml` (`bay provision <env> --tags outbound_monitor`). See [reference-roles.md#outbound-monitor](reference-roles.md#outbound-monitor) and [`roles/outbound_monitor/defaults/main.yml`](../roles/outbound_monitor/defaults/main.yml) for thresholds, timers, and state files.
+Disk pressure, outbound internet checks, pending reboot alerts (`/var/run/reboot-required` via `bay-reboot-alert.timer`), and Traefik ACME certificate expiry checks (`bay-cert-alert.timer`) belong to the `outbound_monitor` role, which runs in `provision.yml` rather than `deploy.yml` (`bay provision <env> --tags outbound_monitor`). See [`roles/outbound_monitor/defaults/main.yml`](../roles/outbound_monitor/defaults/main.yml) for thresholds, timers, and state files.
 
 ## Not covered
 

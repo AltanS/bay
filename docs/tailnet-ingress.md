@@ -20,14 +20,14 @@ Trusted HTTPS for tailnet-only services on **self-hosted Headscale** — includi
   - [Host-routing backends (e.g. `tailscale serve`)](#host-routing-backends-eg-tailscale-serve)
   - [Diagnosing a broken route](#diagnosing-a-broken-route)
 - [Day 2: renewals & notes](#day-2-renewals--notes)
-- [Variable reference](#variable-reference)
 - [The Headscale admin API is closed](#the-headscale-admin-api-is-closed)
 - [Locking the upstream: Headscale ACL (`headscale_acl_policy`)](#locking-the-upstream-headscale-acl-headscale_acl_policy)
+  - [Naming & the hybrid tag pattern](#naming--the-hybrid-tag-pattern)
   - [Adding a proxy under default-deny](#adding-a-proxy-under-default-deny)
 - [Per-device identity (`tailnet_identity_enabled` + `identity_inject`)](#per-device-identity-tailnet_identity_enabled--identity_inject)
 <!-- /toc -->
 
-Role variable defaults live in [reference-roles.md#headscale](reference-roles.md#headscale), [reference-roles.md#tailnet_identity](reference-roles.md#tailnet_identity), [reference-roles.md#traefik](reference-roles.md#traefik), [reference-roles.md#nftables](reference-roles.md#nftables), [`../roles/headscale/defaults/main.yml`](../roles/headscale/defaults/main.yml), and [`../roles/tailnet_identity/defaults/main.yml`](../roles/tailnet_identity/defaults/main.yml).
+Role variable defaults live in [`../roles/headscale/defaults/main.yml`](../roles/headscale/defaults/main.yml), [`../roles/tailnet_identity/defaults/main.yml`](../roles/tailnet_identity/defaults/main.yml), [`../roles/traefik/defaults/main.yml`](../roles/traefik/defaults/main.yml), and [`../roles/nftables/defaults/main.yml`](../roles/nftables/defaults/main.yml).
 
 ## Why it exists & why it needs a Cloudflare token
 
@@ -111,7 +111,7 @@ On a split host, tailnet clients resolve split-DNS names to the tailnet address 
 
 ## Routes in bay.fleet.toml (2.1)
 
-Since 2.1, routes live in `bay.fleet.toml` under `[tailnet.routes.<name>]` and are managed with `bay route add|ls|rm|import` and `bay show --routes` (see [layout-scenarios.md](layout-scenarios.md#15-tailnet-route)):
+Since 2.1, routes live in `bay.fleet.toml` under `[tailnet.routes.<name>]` and are managed with `bay route add|ls|rm|import` and `bay show --routes` (schema: [`../src/bay_cli/schemas/bay_fleet.schema.json`](../src/bay_cli/schemas/bay_fleet.schema.json), CLI: [`../src/bay_cli/commands/route_cmd.py`](../src/bay_cli/commands/route_cmd.py)):
 
 ```toml
 [tailnet]
@@ -289,10 +289,6 @@ A `502` is therefore a useful milestone when adding a route: it proves split-DNS
 - **One wildcard per zone:** Keep all proxy hostnames under `tailnet_ingress_cert_domain`; a hostname outside it triggers a separate cert.
 - **Split-DNS staleness:** After a manual deploy, redeploy `--tags headscale` so `extra-records.json` hot-reloads.
 
-## Variable reference
-
-See [reference-roles.md#headscale](reference-roles.md#headscale), [reference-roles.md#tailnet_identity](reference-roles.md#tailnet_identity), [reference-roles.md#traefik](reference-roles.md#traefik), [reference-roles.md#nftables](reference-roles.md#nftables), [`../roles/headscale/defaults/main.yml`](../roles/headscale/defaults/main.yml), and [`../roles/tailnet_identity/defaults/main.yml`](../roles/tailnet_identity/defaults/main.yml) for all role variables and defaults.
-
 ## The Headscale admin API is closed
 
 Traefik mounts a priority-1000 router (above the main Headscale router, and bound to `websecure_tailnet` under `traefik_split_entrypoints`) on `headscale_domain` for `/api` and `/swagger`, routed through `public-chain` and `headscale-admin-allow` (`headscale_admin_api_allowed_ips`, defaulting to `["127.0.0.1/32", "::1/128"]`). Every internet client and tailnet node — including tenant nodes — gets `403` unless listed (or `headscale_admin_api_public: true`; before 2.20.0 it used `vpn-chain`, exposing the admin API to any tailnet node holding an API key).
@@ -328,7 +324,32 @@ headscale_acl_policy:
     - { action: accept, src: [infra], dst: ["laptop:8787"] }   # ingress-only upstream
 ```
 
-> **Default-deny blast radius:** Enumerate every required flow (cross-region `links:`, rig/monitoring, operator SSH). The role stages and runs `headscale policy check` in the running container (including on `-- --check --diff`) before overwriting the live file, leaving rejected policies at `.policy.hujson.staged` (avoiding delayed crash-loops when Headscale next restarts). Validation is skipped with a warning only when the container is stopped. Roll back with `git revert` + `bay deploy <env> --tags headscale` — **never** delete `headscale_acl_policy` (that reverts to allow-all and strips the only source restriction where ACLs replaced `sshd` pins). See [tailnet-naming.md](tailnet-naming.md) for tags vs. `hosts:` aliases, and [Enrolling external devices](access-gateways.md#enrolling-external-devices) for non-inventory nodes.
+> [!WARNING]
+> **Default-deny blast radius:** Enumerate every required flow (cross-region `links:`, rig/monitoring, operator SSH). The role stages and runs `headscale policy check` in the running container (including on `-- --check --diff`) before overwriting the live file, leaving rejected policies at `.policy.hujson.staged` (avoiding delayed crash-loops when Headscale next restarts). Validation is skipped with a warning only when the container is stopped. Roll back with `git revert` + `bay deploy <env> --tags headscale` — **never** delete `headscale_acl_policy` (that reverts to allow-all and strips the only source restriction where ACLs replaced `sshd` pins).
+
+### Naming & the hybrid tag pattern
+
+Headscale has three distinct layers: **user** (enrollment owner), **`given_name`** (MagicDNS display name and `X-Tailnet-Device` value), and **ACL tags (`tag:*`)** (authorization classes). Recommended default: **tag growing classes (`tag:agent`, `tag:prod-app`), keep `hosts:` aliases for singletons (`laptop`, `phone`), per-node port carve-outs, and the anti-lockout control-host anchor** (never make the control host's reachability depend on a tag sticking):
+
+```yaml
+headscale_acl_policy:
+  tagOwners:
+    "tag:agent":    ["alice@"]     # trailing @ required — users, not hosts
+    "tag:prod-app": ["alice@"]
+  hosts:
+    laptop: 100.64.0.3/32
+    infra:  100.64.0.5/32          # control + ingress host (anti-lockout anchor)
+  acls:
+    - { action: accept, src: ["*"], dst: ["infra:*"] }
+    - { action: accept, src: ["tag:agent"], dst: ["tag:prod-app:443"] }
+    - { action: accept, src: ["infra"], dst: ["laptop:8787"] }  # per-node carve-out
+```
+
+Key gotchas:
+- **`tagOwners` members require trailing `@`** (`["alice@"]`, never `["alice"]`); `groups` hold users, not hosts.
+- **Key-stamped onboarding (`--tag`):** `bay gateway enroll --user <name> --tag tag:<class>` authorizes class rules from the node's first netmap (and moves node ownership to `tagged-devices`; write rules against `tag:`, not the user). Zero-node tags are inert and flagged as `inert_tags` by `bay gateway acl audit --json`.
+- **Peer probe from another node:** `timeout 5 bash -c '</dev/tcp/<tailnet-ip>/<port>'; echo "exit=$?"` (`124` = ACL drop, `1` = allowed and port closed, `0` = open). Never probe from the host serving the port.
+- **Declarative v3 ACLs:** `bay v3 acl compile` and `bay v3 acl audit` ([`../src/bay_spec/acl.py`](../src/bay_spec/acl.py)) check both directions from `bay.fleet.toml` and optional `bay.acl.toml`.
 
 ### Adding a proxy under default-deny
 

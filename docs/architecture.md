@@ -45,14 +45,14 @@ flowchart LR
 | Rig services (Traefik, Headscale, Zot, Watchtower, restic timers, `bayd.service`) | **Ansible** (`bay deploy --rig`) | Host infrastructure changes rarely and requires root orchestration |
 | App container reconciliation (`plan`, `apply`, `rollback`) | **`bayd`** + `bay_reconcile` | ~1–3s deploys, Ed25519 signature gate, zero SSH/Ansible overhead |
 | Live telemetry, Prometheus `/metrics`, crash forensics, streaming logs | **`bayd`** | Always-on host visibility without polling over SSH |
-| GitHub push webhooks & pull signals | **`bay-webhook`** (`roles/git_deploy`) | HMAC-verified, path-filtered, circuit-broken, deduplicated (`bayd` `/v1/webhook/*` endpoints exist in [`src/bayd/builder.py`](../src/bayd/builder.py) but `bayd.__main__` does not yet wire a live buildx runner) |
+| GitHub push webhooks & pull signals | **`bay-webhook`** (`roles/git_deploy`) | HMAC-verified, path-filtered, circuit-broken, deduplicated (`bayd` `/v1/webhook/*` and `HostHooks` exist in [`src/bayd/builder.py`](../src/bayd/builder.py) / [`src/bayd/reconciler.py`](../src/bayd/reconciler.py), but [`src/bayd/__main__.py`](../src/bayd/__main__.py) currently passes `build_runner=None` and `host_hooks=None`, so webhook builds, jobs, backups, egress, and log-archive timers remain Ansible-managed) |
 
 ## Core Packages (`src/`)
 
-- **`bay_spec`** (`mypy --strict`): Pure, zero-I/O specification layer. Defines immutable `HostManifest`, `ContainerSpec`, `PolicySpec`, `TraefikDynamicConfig`, declarative Headscale ACL compiler, canonical JSON Ed25519 signing (`signing.py`), and per-box X25519+HKDF-SHA256+AES-256-GCM secret sealing (`secrets.py`).
-- **`bayd`** (`mypy --strict`): Lightweight Python HTTP host daemon (`systemd` unit `bayd.service`), installed into `/opt/<stack>/.bayd/` with config in `/etc/bay/bayd.toml` (`0600`).
-- **`bay_reconcile`**: Shared functional-core / imperative-shell container reconciler used by both Ansible app deploys and `bayd`. Computes deterministic diffs (`NoOp`, `Create`, `Recreate`, `CanarySwap`, `Remove`) using `com.bay.config-hash` and container `image_id`.
-- **`bay_cli`**: Unified CLI (`bay plan/up`, `bay v3`, `bay dev`, `bay preview`, `bay mcp`, `bay backup`, `bay gateway`, `bay alerts`, `bay doctor`).
+- [**`bay_spec`**](../src/bay_spec/) (`mypy --strict`): Pure, zero-I/O specification layer. Defines immutable `HostManifest`, `ContainerSpec`, `PolicySpec`, `TraefikDynamicConfig`, declarative Headscale ACL compiler, canonical JSON Ed25519 signing (`signing.py`), and per-box X25519+HKDF-SHA256+AES-256-GCM secret sealing (`secrets.py`).
+- [**`bayd`**](../src/bayd/) (`mypy --strict`): Lightweight Python HTTP host daemon (`systemd` unit `bayd.service`), installed into `/opt/<stack>/.bayd/` with config in `/etc/bay/bayd.toml` (`0600`).
+- [**`bay_reconcile`**](../src/bay_reconcile/) (`mypy --strict`): Shared functional-core / imperative-shell container reconciler used by both Ansible app deploys and `bayd`. Computes deterministic diffs (`NoOp`, `Create`, `Recreate`, `CanarySwap`, `Remove`) using `com.bay.config-hash` and container `image_id`.
+- [**`bay_cli`**](../src/bay_cli/): Unified CLI (`bay plan/up`, `bay v3`, `bay dev`, `bay preview`, `bay mcp`, `bay backup`, `bay gateway`, `bay alerts`, `bay doctor`).
 
 ## Request & Reconciliation Flow
 
@@ -88,13 +88,14 @@ Reconciler hash/canary/rollback semantics live in [reconciler.md](reconciler.md)
 
 ## Host Files Owned by `bayd`
 
-Source of truth: [`roles/bayd/tasks/main.yml`](../roles/bayd/tasks/main.yml) and [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml) (see [reference-roles.md#bayd](reference-roles.md#bayd)).
+Source of truth: [`roles/bayd/tasks/main.yml`](../roles/bayd/tasks/main.yml) and [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml) (see [reference-roles.md](reference-roles.md)).
 
 | Path | Mode | Purpose |
 |---|---|---|
 | `/opt/<stack>/.bayd/` | `0750` | Version-stamped `bay_spec`, `bayd`, `bay_reconcile` runtime |
 | `/etc/bay/bayd.toml` & `/etc/bay/bayd.env` | `0600` | Daemon config, `[auth.authorized_signers]`, bearer token, box X25519 key |
-| `/etc/bay/env/` & `/etc/bay/config/` | `0700` | Rendered per-service `.env` files (`0600`) and mounted config files |
+| `/etc/bay/env/` | `0700` | Rendered per-service `.env` files (`0600`) |
+| `/etc/bay/config/` | `0750` | Rendered mounted config files |
 | `/var/lib/bay/bayd/` | `0700` | Manifest history (`current` / `previous`), `state.json`, circuit-breaker state |
-| `/var/lib/bay/receipts/` | `0755` | Version-1 deploy receipts (`<env>.json`, `<env>.prev.json`) |
+| `/var/lib/bay/receipts/` | `0775` | Version-1 deploy receipts (`<env>.json`, `<env>.prev.json`), owned `root:docker` |
 | `/var/lib/bay/forensics/` | `0750` | Automatic crash forensic snapshots |

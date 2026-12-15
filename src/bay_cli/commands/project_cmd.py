@@ -105,7 +105,7 @@ _AllBoxesOpt = Annotated[
     typer.Option(
         "--all-boxes",
         help="With --project: run on every box of the box environment, as before 2.13. "
-        "Without it, a project run deploys only the boxes it needs (docs/deploy-workflow.md).",
+        "Without it, a project run deploys only the boxes it needs (docs/plan.md).",
     ),
 ]
 _ForceCodeOpt = Annotated[

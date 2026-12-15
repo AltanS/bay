@@ -14,7 +14,7 @@ Bay enforces service access across three layers — kernel firewall (`nftables`)
 
 ## Access Gateways
 
-Configure `access_gateway` in `group_vars/all/access_gateway.yml`:
+Configure `access_gateway` in `group_vars/all/access_gateway.yml` (deep reference: [access-gateways.md](access-gateways.md)):
 
 | Mode | When to use | Split-DNS | Management |
 |---|---|---|---|
@@ -32,10 +32,10 @@ In a multi-region fleet, set `headscale_control_region` to the single region tha
 
 ## Tailnet HTTPS Ingress (DNS-01 Wildcard)
 
-Tailnet-only apps and non-Bay devices (laptops, NAS boxes) can get trusted HTTPS certificates without exposing port 80 publicly by configuring a `[tailnet]` block in `bay.fleet.toml` with a Cloudflare DNS-01 token for `*.ts.example.com`:
+Tailnet-only apps and non-Bay devices (laptops, NAS boxes) can get trusted HTTPS certificates without exposing port 80 publicly by configuring a `[tailnet]` block in `bay.fleet.toml` with a Cloudflare DNS-01 token for `*.ts.example.com` (deep reference: [tailnet-ingress.md](tailnet-ingress.md)):
 
-- Managed via `bay route add`, `bay route ls`, `bay route rm`.
-- `tailnet_identity_enabled` + `identity_inject: true` on a `[tailnet.routes]` entry attaches the `tailnet-identity` ForwardAuth middleware to that route, injecting the verified calling device's `given_name` into `X-Tailnet-Device` (only on opted-in `tailnet_proxies` routes — there is no global Traefik header-stripping middleware on unrelated routes; see [`roles/traefik/templates/dynamic/tailnet-proxies.yml.j2`](../roles/traefik/templates/dynamic/tailnet-proxies.yml.j2)).
+- Managed via `bay route add`, `bay route ls`, `bay route rm` (and legacy `bay route import`).
+- `tailnet_identity_enabled` + `identity = true` on a `[tailnet.routes.<name>]` entry (compiled to `identity_inject: true` in `services.yml`) attaches the `tailnet-identity` ForwardAuth middleware to that route, injecting the verified calling device's `given_name` into `X-Tailnet-Device` (only on opted-in `tailnet_proxies` routes — there is no global Traefik header-stripping middleware on unrelated routes; see [`roles/traefik/templates/dynamic/tailnet-proxies.yml.j2`](../roles/traefik/templates/dynamic/tailnet-proxies.yml.j2)).
 - `expose = "tailnet"` binds directly to the box's tailnet IP (never `0.0.0.0`).
 
 ## Headscale Naming & ACL Rules (Critical)
@@ -50,7 +50,8 @@ Headscale uses **three distinct name layers** — never confuse them:
 
 - **Enrolling a node does not grant access.** Under a default-deny `headscale_acl_policy`, an unlisted node cannot see or reach any peer.
 - **Rules are directional and accept-only.** Failures are silent — an unauthorized peer simply disappears from `tailscale status`.
-- **Verify before and after edits:** `bay gateway acl audit` (or Bay v3's bidirectional `bay v3 acl compile` / `bay v3 acl audit`).
+- **Verify before and after edits:** `bay gateway acl audit` (live nodes vs policy) or Bay v3's static declarative `bay v3 acl compile` / `bay v3 acl audit` (reads `bay.fleet.toml` and optional `bay.acl.toml`; see [`src/bay_spec/acl.py`](../src/bay_spec/acl.py)).
+- **Naming & hybrid tag pattern:** See [tailnet-ingress.md#locking-the-upstream-headscale-acl-headscale_acl_policy](tailnet-ingress.md#locking-the-upstream-headscale-acl-headscale_acl_policy).
 - **Rollback:** Always `git revert` an ACL file change and redeploy; never delete the ACL file (deleting it can widen access to allow-all).
 - **sshd is an independent gate:** `AllowUsers` and `ListenAddress` apply even when the tailnet ACL allows port 22.
 

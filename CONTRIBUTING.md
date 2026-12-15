@@ -63,6 +63,10 @@ for vpn-only services`).
 
 Ansible style rules (FQCN modules, `lowercase_underscore` names, `.yml` extension, task names) are enforced mechanically by `make lint` via [`.ansible-lint`](.ansible-lint).
 
+## CLI start-up performance
+
+`bay_cli.cli` imports every command module eagerly, so heavy top-level imports under `src/bay_cli/` slow down every invocation (including `bay --help`). Keep `requests` and `ruamel.yaml` imported inside call sites rather than at module scope; [`tests/test_cli_import_time.py`](tests/test_cli_import_time.py) enforces this (set `BAY_SKIP_PERF_ASSERTS=1` to skip the wall-clock bound on loaded machines).
+
 ## Opening an issue
 
 Bug reports and feature requests are welcome via GitHub issues. Please

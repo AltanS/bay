@@ -10,13 +10,11 @@ Bay supports three access-gateway backends, selected with `access_gateway` in `g
 - [Headscale Gateway](#headscale-gateway)
   - [Headscale user model](#headscale-user-model)
   - [Configuration](#configuration)
-  - [Traffic flow](#traffic-flow-1)
   - [Quick start & admin API](#quick-start--admin-api)
   - [Enrolling external devices](#enrolling-external-devices)
   - [Multi-region Headscale](#multi-region-headscale)
 - [Split-DNS for VPN Services](#split-dns-for-vpn-services)
   - [How it works](#how-it-works)
-  - [Traffic flow](#traffic-flow-2)
   - [Multi-region, manual records, and DNS overrides](#multi-region-manual-records-and-dns-overrides)
   - [Certificate handling](#certificate-handling)
 - [Tailnet HTTPS Ingress & Hardening](#tailnet-https-ingress--hardening)
@@ -50,30 +48,7 @@ vpn_allowed_ips:
 
 ### Traffic flow
 
-```
- Client                         VPS
- ┌──────────────┐     ┌──────────────────────────────────────┐
- │ WireGuard app │     │                                      │
- │ (manual keys) ├────►│ wg0 interface (10.0.0.1)             │
- └──────────────┘     │   │                                   │
-   WireGuard tunnel   │   ▼                                   │
-   (UDP 51820)        │ nftables ──► CrowdSec bouncer         │
-                      │   │                                   │
-                      │   ▼                                   │
-                      │ Traefik (host network)                │
-                      │   IPAllowList: vpn_allowed_ips        │
-                      │   │                                   │
-                      │   ▼                                   │
-                      │ service containers (bridge network)   │
-                      └──────────────────────────────────────┘
-```
-
-1. Client connects via WireGuard app using a manually configured profile.
-2. Traffic arrives on `wg0` with the client's tunnel IP as the source.
-3. nftables allows the packet; CrowdSec bouncer checks its blocklist.
-4. Traefik matches the source IP against `vpn_allowed_ips` via IPAllowList middleware and routes to the service container.
-
-Adding or removing peers requires editing `vpn_allowed_ips` and running `bay provision <env>`.
+Client connects via WireGuard app (`wg0`, UDP 51820) → `nftables` → CrowdSec bouncer → Traefik (`network_mode: host`, `IPAllowList: vpn_allowed_ips`) → service container on the bridge network. Adding or removing peers requires editing `vpn_allowed_ips` and running `bay provision <env>`.
 
 ## Headscale Gateway
 
@@ -101,48 +76,12 @@ headscale_oidc_client_secret: "{{ vault_headscale_oidc_secret }}"
 
 See [tailnet-ingress.md](tailnet-ingress.md#who-may-enrol-the-oidc-allowlist) for required OIDC enrollment allowlists.
 
-### Traffic flow
-
-```
- Client                         VPS
- ┌──────────────┐     ┌──────────────────────────────────────┐
- │ Tailscale app ├──┐  │                                      │
- │ (auto-managed)│  │  │ Headscale (coordination server)      │
- └──────────────┘  │  │   domain: hs.example.com              │
-                   │  │   behind Traefik (public)              │
-   auto-managed    │  │                                       │
-   WireGuard       │  │ Tailscale daemon (tunnel termination) │
-   tunnel          └─►│   tailscale0 (100.64.x.x)            │
-                      │   │                                   │
-                      │   ▼                                   │
-                      │ nftables ──► CrowdSec bouncer         │
-                      │   │                                   │
-                      │   ▼                                   │
-                      │ Traefik (host network)                │
-                      │   IPAllowList: 100.64.0.0/10          │
-                      │   │                                   │
-                      │   ▼                                   │
-                      │ service containers (bridge network)   │
-                      └──────────────────────────────────────┘
-```
-
 ### Quick start & admin API
 
 1. Set `access_gateway: headscale` and `headscale_domain`, point an `A` record to your server IP, and run `bay provision <env>` then `bay deploy <env>`.
-2. Enroll clients with `bay gateway add-user <user>` + `bay gateway key <user>` (or `bay gateway enroll`), then verify with `bay gateway nodes` (see `bay gateway --help` and [`../src/bay_cli/commands/gateway.py`](../src/bay_cli/commands/gateway.py) for subcommands and `--env`/`--region` flags).
+2. Enroll clients with `bay gateway add-user <user>` + `bay gateway key <user>` (or `bay gateway enroll`), then verify with `bay gateway nodes` (see `bay gateway --help` and [`../src/bay_cli/commands/gateway.py`](../src/bay_cli/commands/gateway.py)).
 3. **Secret piping:** `bay gateway apikey`, `bay gateway key`, and `bay gateway enroll` print the secret once (to a non-scrollback screen on TTY, or bare secret + newline on stdout when piped, e.g. `bay gateway apikey | bay vault set production headscale_api_key`).
-
-**Admin API security:** Bay does not need a Headscale API key (`bay gateway` runs `docker exec headscale` on the control host). `/api/...` and `/swagger` are closed to the internet and answer `403` unless the client IP is in `headscale_admin_api_allowed_ips` (default loopback only: `127.0.0.1/32`, `::1/128`, blocking all tailnet nodes including tenants). Tailscale protocol paths stay public. To open the API for one operator device, add its tailnet `/32` alongside loopback and run `bay deploy <env> --tags headscale`:
-
-```yaml
-# group_vars/all/access_gateway.yml
-headscale_admin_api_allowed_ips:
-  - "127.0.0.1/32"
-  - "::1/128"
-  - "100.64.0.7/32"   # the operator laptop
-```
-
-See [tailnet-ingress.md](tailnet-ingress.md#the-headscale-admin-api-is-closed) for the fail-safe router design and `curl --resolve` verification.
+4. **Admin API security:** `/api/...` and `/swagger` are closed by default (`headscale_admin_api_allowed_ips: ["127.0.0.1/32", "::1/128"]`). See [tailnet-ingress.md#the-headscale-admin-api-is-closed](tailnet-ingress.md#the-headscale-admin-api-is-closed) to allow an operator `/32` temporarily.
 
 ### Enrolling external devices
 
@@ -155,20 +94,7 @@ For boxes outside the Ansible inventory (laptops, phones, vendor/homelab machine
     --hostname=external-box --accept-dns=false
   ```
   `--accept-dns=false` prevents MagicDNS from rewriting `/etc/resolv.conf` on externally-managed boxes (reach tailnet services by `100.64.0.x` IP).
-- **Class enrollment (`--tag`):** Pass `--tag tag:<name>` (repeatable, lowercase) on `enroll` or `key` to stamp the tag onto the pre-auth key so class ACL rules apply from the node's first packet (unlike post-join `headscale nodes tag`, which leaves an ungranted window). Three caveats on Headscale `0.29.8` ([`../roles/headscale/defaults/main.yml`](../roles/headscale/defaults/main.yml)):
-  1. An unreferenced tag grants nothing — `tagOwners` and `acls` must already name it.
-  2. Key-stamped nodes reassign ownership to the synthetic `tagged-devices` user; write ACL rules against the `tag:`, never the enrollment user.
-  3. `bay gateway acl audit` does not resolve `tag:` targets; verify from another peer (`timeout 5 bash -c '</dev/tcp/<ip>/<port>'`: exit `124` = ACL drop, `1` = allowed/closed).
-- **Default-deny ACLs:** Under `headscale_acl_policy`, enrollment alone leaves the node unreachable and absent from peers' `tailscale status` ([tailnet-ingress.md](tailnet-ingress.md#locking-the-upstream-headscale-acl-headscale_acl_policy)). Add a `hosts:` alias (matching the real registered `--hostname`) or `tag:` rule:
-  ```yaml
-  # group_vars/<control-region>/main.yml
-  headscale_acl_policy:
-    hosts:
-      external-box: 100.64.0.7/32   # match whatever --hostname registered
-    acls:
-      - { action: accept, src: [laptop], dst: ["external-box:22"] }
-  ```
-  Deploy with `bay deploy <env> --tags headscale --region <control-region>`, and roll back with `git revert` — **never** delete `headscale_acl_policy` (that reverts the tailnet to allow-all and strips the only source restriction left where ACLs replaced `sshd` pins).
+- **Class enrollment (`--tag`) & default-deny ACLs:** Pass `--tag tag:<name>` on `enroll` or `key` so class rules apply from the node's first packet. See [tailnet-ingress.md#locking-the-upstream-headscale-acl-headscale_acl_policy](tailnet-ingress.md#locking-the-upstream-headscale-acl-headscale_acl_policy) for default-deny rules, tags vs `hosts:` aliases, and verification.
 
 ### Multi-region Headscale
 
@@ -189,7 +115,7 @@ Production fleets typically dedicate a low-surface control host (`infra`) to run
 1. `bay deploy <env> -- --limit <control-region>`: deploys Headscale and registers the control host.
 2. `bay deploy <env> -- --limit <remote-region>`: the control host mints a 5-minute pre-auth key over SSH and enrolls the remote box. If the deploy machine lacks SSH to the control host, opt into `headscale_register_via_api: true`, `headscale_admin_api_public: true`, and vault `secrets.headscale_api_key`.
 
-All gateway and Headscale variables live in [reference-roles.md#access_gateway](reference-roles.md#access_gateway), [`../roles/access_gateway/defaults/main.yml`](../roles/access_gateway/defaults/main.yml), and [`../roles/headscale/defaults/main.yml`](../roles/headscale/defaults/main.yml).
+All gateway and Headscale variables live in [`../roles/access_gateway/defaults/main.yml`](../roles/access_gateway/defaults/main.yml) and [`../roles/headscale/defaults/main.yml`](../roles/headscale/defaults/main.yml).
 
 ## Split-DNS for VPN Services
 
@@ -201,32 +127,7 @@ Three pieces cooperate:
 
 1. **Extra records (`extra-records.json`):** The `headscale` role templates an `A` record for every split-DNS domain mapping to `headscale_server_tailnet_ip`. Headscale watches the file and hot-reloads netmaps automatically.
 2. **Split DNS routes (`nameservers.split`):** Headscale configures each VPN domain with an **empty** resolver list (`domain: []`). An empty route tells the client's `100.100.100.100` resolver it owns that suffix (`extra-records.json` hits resolve; missing names under the suffix return `NXDOMAIN` immediately instead of pre-2.8.0 `dns-forward-failing` self-loops). Any public subdomain under a VPN domain without an extra record returns `NXDOMAIN` on tailnet clients unless listed in `headscale_extra_dns_records`.
-3. **Traefik host networking:** Traefik listens on `0.0.0.0:443` (or `websecure_tailnet` when `traefik_split_entrypoints: true`), serving the same Let's Encrypt certificate over `tailscale0`.
-
-### Traffic flow
-
-```
-Tailnet client                     VPS
-┌──────────────┐         ┌──────────────────────────────────┐
-│ Browser:     │         │                                  │
-│ status.x.com │         │ Headscale                        │
-│      │       │         │   extra_records: status.x.com    │
-│      ▼       │         │                  → 100.64.0.1    │
-│ MagicDNS     │         │                                  │
-│ resolves to  │         │ Tailscale daemon                 │
-│ 100.64.0.1   │         │   tailscale0 (100.64.0.1)       │
-│      │       │         │      │                           │
-│      ▼       │         │      ▼                           │
-│ TLS via      ├────────►│ Traefik (host network, :443)    │
-│ tailnet      │ tunnel  │   IPAllowList: 100.64.0.0/10    │
-└──────────────┘         │   source: 100.64.0.x → ✓ pass   │
-                         │      │                           │
-                         │      ▼                           │
-                         │ service container → 200          │
-                         └──────────────────────────────────┘
-```
-
-Non-tailnet clients resolve public DNS to the public IP and receive `403`.
+3. **Traefik host networking:** Traefik listens on `0.0.0.0:443` (or `websecure_tailnet` when `traefik_split_entrypoints: true`), serving the same Let's Encrypt certificate over `tailscale0`. Non-tailnet clients resolve public DNS to the public IP and receive `403`.
 
 ### Multi-region, manual records, and DNS overrides
 
@@ -254,23 +155,13 @@ Public and `access: vpn` domains with public A records use HTTP-01 `letsencrypt`
 
 ## Tailnet HTTPS Ingress & Hardening
 
-For services with no public socket (or hosted on another tailnet node), `tailnet_proxies` (`[tailnet.routes]` in `bay.fleet.toml`) terminates a DNS-01 wildcard cert (`*.ts.example.com`) on the control host, optionally paired with fail-closed `websecure_tailnet` (`traefik_split_entrypoints`), default-deny `headscale_acl_policy`, and `X-Tailnet-Device` injection (`tailnet_identity_enabled` + `identity_inject: true`). See [tailnet-ingress.md](tailnet-ingress.md) and [tailnet-naming.md](tailnet-naming.md).
+For services with no public socket (or hosted on another tailnet node), `tailnet_proxies` (`[tailnet.routes]` in `bay.fleet.toml`) terminates a DNS-01 wildcard cert (`*.ts.example.com`) on the control host, optionally paired with fail-closed `websecure_tailnet` (`traefik_split_entrypoints`), default-deny `headscale_acl_policy`, and `X-Tailnet-Device` injection (`tailnet_identity_enabled` + `identity = true`). See [tailnet-ingress.md](tailnet-ingress.md).
 
 ## Choosing a gateway & cross-region `links:`
 
-| | WireGuard | Headscale |
-|---|---|---|
-| **Client setup** | Manual config file per device | Install Tailscale, join tailnet |
-| **Peer management** | Edit `vpn_allowed_ips`, redeploy | `bay gateway` CLI (no SSH) + optional OIDC |
-| **IP & key rotation** | Manual | Automatic (CGNAT `100.64.0.0/10`) |
-| **Best for** | Small static teams | Multi-region meshes, growing teams, self-service |
-
 **`links:` vs. `tailnet_proxies`:** Use `links:` for container-to-container raw TCP across regions (app → DB/cache); use `tailnet_proxies` ([tailnet-ingress.md](tailnet-ingress.md)) for browser HTTPS ingress.
 
-**Container-to-tailnet packet path:** Docker bridge containers inherit the host routing table via their default gateway (`Container → Docker bridge → host tailscale0 → WireGuard → remote tailscale0 → nftables → Docker container`). When a container is a `links:` target, Bay:
-1. Switches its compose bind from `127.0.0.1:<port>:<port>` to `0.0.0.0:<port>:<port>`.
-2. Opens `ip saddr 100.64.0.0/10 tcp dport <port> accept` in `inet filter input` (public traffic stays dropped).
-3. Automatically reverts both when the link is removed and redeployed. Requires `access_gateway: headscale` on both regions.
+**Cross-region `links:` port binding (security invariant):** Docker bridge containers reach remote peers over the host's `tailscale0` interface (`Container → Docker bridge → host tailscale0 → WireGuard → remote tailscale0 → target container`). Bay **never** automatically rewrites a `links:` target to bind `0.0.0.0` (Docker DNAT bypasses `inet filter input` and would expose the port publicly). Instead, the target container must explicitly declare `expose: tailnet` (or `expose: gateway`), which binds strictly to `{{ gateway_bind_ip }}` (its tailnet IP). `bay validate` rejects any cross-region `links:` target missing `expose: tailnet`/`gateway`. See [services.md](services.md#cross-region-links) and [`../roles/container_lifecycle/tasks/build_specs.yml`](../roles/container_lifecycle/tasks/build_specs.yml).
 
 ## Using Tailscale.com Instead of Self-Hosted Headscale
 

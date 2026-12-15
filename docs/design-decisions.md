@@ -1,9 +1,6 @@
----
 # Design Decisions
 
-Status: historical (Bay v1 consumer model; see docs/bay-toml.md and docs/layout-scenarios.md for the current model)
-
-Evaluated features and architectural choices that were explicitly decided against (or deferred), and the architectural choices of Bay v3, with reasoning. This document exists so we don't re-investigate the same questions.
+Evaluated features and architectural choices that were explicitly decided against (or deferred), alongside the settled architectural choices of Bay v3, so contributors and agents do not re-investigate settled non-goals.
 
 ## DD-1: External Tailscale Control Server (decided: not prioritized)
 
@@ -51,22 +48,7 @@ The implementation plan is kept in git history only, as `docs/external-tailscale
 
 ### Why a custom domain is required
 
-The framework's TLS model is built entirely around Let's Encrypt HTTP-01 challenge:
-
-```
-# roles/traefik/templates/traefik.yml.j2
-certificatesResolvers:
-  letsencrypt:
-    acme:
-      httpChallenge:
-        entryPoint: web
-```
-
-HTTP-01 requires:
-1. **Domain publicly resolvable** via DNS (A record → server IP)
-2. **Port 80 reachable** from the internet (Let's Encrypt posts the challenge)
-
-Without a real domain, cert issuance fails and every service gets browser certificate warnings.
+Bay's TLS model uses Let's Encrypt **HTTP-01** (`:80`, public services) and **DNS-01 wildcard** (`*.ts.<domain>`, tailnet ingress — see [tailnet-ingress.md](tailnet-ingress.md)). Both require owning a real DNS domain (HTTP-01 needs public DNS + port 80; DNS-01 needs a DNS zone API token). Without a real domain, cert issuance fails and every service gets browser certificate warnings.
 
 ### What depends on `domain_base`
 
@@ -108,10 +90,7 @@ If demand justified a "domain-free" mode:
 2. Conditional `tls.certresolver` in `_service.j2`, `_headscale.j2`, `_webhook_receiver.j2`
 3. Self-signed cert generation task in the traefik role
 4. Skip domain validation in `doctor.py` when `tls_mode: self-signed`
-5. Update wizard to handle domain-free setup path
-6. Headscale enrollment would still need *some* reachable endpoint — either a public IP with self-signed cert (client must `--accept-risk`) or a pre-existing tailnet
-
-Estimated effort: ~3-5 days of framework development + testing.
+5. Headscale enrollment would still need *some* reachable endpoint — either a public IP with self-signed cert (client must `--accept-risk`) or a pre-existing tailnet
 
 ---
 

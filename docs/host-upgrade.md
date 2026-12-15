@@ -287,4 +287,4 @@ The apt fields:
 
 ## Settings
 
-All `host_upgrade_*` variables and defaults are compiled in [reference-roles.md#host-upgrade](reference-roles.md#host-upgrade) ([`roles/host_upgrade/defaults/main.yml`](../roles/host_upgrade/defaults/main.yml)). Live-host verification scenarios live in [`tests/test_host_upgrade_role.py`](../tests/test_host_upgrade_role.py).
+All `host_upgrade_*` variables and defaults live in [`roles/host_upgrade/defaults/main.yml`](../roles/host_upgrade/defaults/main.yml) (task flow: [`roles/host_upgrade/tasks/main.yml`](../roles/host_upgrade/tasks/main.yml), CLI: [`src/bay_cli/commands/host_cmd.py`](../src/bay_cli/commands/host_cmd.py)). Live-host verification scenarios live in [`tests/test_host_upgrade_role.py`](../tests/test_host_upgrade_role.py).

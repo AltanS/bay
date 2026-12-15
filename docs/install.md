@@ -24,8 +24,8 @@ Bay is a command you install once per machine. It is not a clone inside your pro
 
 ## What you need
 
-- `git`
-- [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
+- **Workstation:** `git` and [`uv`](https://docs.astral.sh/uv/getting-started/installation/).
+- **Target Linux boxes:** Debian 12 (bookworm), Debian 13 (trixie), Ubuntu 22.04 LTS, or Ubuntu 24.04 LTS with SSH key access.
 
 ## Install
 
@@ -33,6 +33,8 @@ Bay is a command you install once per machine. It is not a clone inside your pro
 git clone https://github.com/AltanS/bay ~/.local/share/bay/framework
 ~/.local/share/bay/framework/bootstrap.sh
 ```
+
+Or install directly via `curl -fsSL https://raw.githubusercontent.com/AltanS/bay/main/bootstrap.sh | bash` (pass `--version v3.4.1` for a fixed tag or `--edge` for `main`; override locations with `BAY_FRAMEWORK_DIR`, `XDG_DATA_HOME`, or `BAY_REPO` — see [`bootstrap.sh`](../bootstrap.sh)).
 
 This is the whole install. It is safe to run again. `bootstrap.sh` does three things:
 
@@ -53,15 +55,13 @@ run `bay self update` or `make install` before the first `bay provision`: both f
 
 If your shell cannot find `bay`, run `uv tool update-shell` and open a new shell.
 
-A fresh clone is the default branch. For a fixed release, run `bay self update --to v2.1.0`
-after the install. A fleet with `format = 2` in `bay.fleet.toml` needs Bay 2.1 or newer: a
-Bay 2.0 command refuses it. Run `bay self update` on every machine that uses such a fleet.
+For a fixed release, run `bay self update --to v3.4.1` after the install (an interactive `bootstrap.sh` clone checks out the latest release tag automatically unless `--edge` is passed). A fleet with `format = 2` in `bay.fleet.toml` needs Bay 2.1 or newer. Run `bay self update` on every machine that uses such a fleet.
 
 ## Update
 
 ```bash
 bay self update              # newest release
-bay self update --to v2.1.0  # one given tag
+bay self update --to v3.4.1  # one given tag
 bay self version             # what is installed, and where
 ```
 
@@ -82,12 +82,16 @@ it needs (see [plan.md](plan.md#which-boxes-a-run-touches)). When a changelog li
 truths, the plan and up loop, the rules and every verb. `bay skill install` copies it into
 the user-level skill folder of each agent on this machine:
 
-| Agent | Skill file | Folder override |
-|---|---|---|
-| Claude Code | `~/.claude/skills/bay/SKILL.md` | `CLAUDE_CONFIG_DIR` |
-| Codex | `~/.codex/skills/bay/SKILL.md` | `CODEX_HOME` |
-| OpenCode | `~/.config/opencode/skills/bay/SKILL.md` | `OPENCODE_CONFIG_DIR`, `XDG_CONFIG_HOME` |
-| Pi | `~/.pi/agent/skills/bay/SKILL.md` | `PI_CODING_AGENT_DIR` |
+| Agent | ID | Skill file | Folder override |
+|---|---|---|---|
+| Agent Skills (shared) | `agents` | `~/.agents/skills/bay/SKILL.md` | `AGENTS_HOME` |
+| Claude Code | `claude` | `~/.claude/skills/bay/SKILL.md` | `CLAUDE_CONFIG_DIR` |
+| Codex | `codex` | `~/.codex/skills/bay/SKILL.md` | `CODEX_HOME` |
+| Cursor | `cursor` | `~/.cursor/skills/bay/SKILL.md` | `CURSOR_CONFIG_DIR` |
+| Gemini CLI | `gemini` | `~/.gemini/skills/bay/SKILL.md` | `GEMINI_CLI_HOME` |
+| OpenCode | `opencode` | `~/.config/opencode/skills/bay/SKILL.md` | `OPENCODE_CONFIG_DIR`, `XDG_CONFIG_HOME` |
+| Pi | `pi` | `~/.pi/agent/skills/bay/SKILL.md` | `PI_CODING_AGENT_DIR` |
+| Windsurf | `windsurf` | `~/.codeium/windsurf/skills/bay/SKILL.md` | `WINDSURF_CONFIG_DIR` |
 
 ```bash
 bay skill install                    # every agent found: its command is on PATH, or its folder exists
@@ -98,13 +102,7 @@ bay skill uninstall                  # remove them again
 bay skill show                       # print the text
 ```
 
-OpenCode also reads `~/.claude/skills`, so with both installed it finds two `bay` skills with the same text and keeps one. That is harmless.
-
-Bay records each file it wrote in `~/.config/bay/skills.json`. `bay self update` runs
-`bay skill update` after it moves the checkout, so the skill always matches the installed
-version. A recorded agent that is no longer on the machine is skipped, not written again. Each file ends with a stamp line, `<!-- bay-skill <version> <hash> -->`. With it,
-Bay tells a file it wrote (`ok` or `outdated`) from one you changed by hand (`edited`). Bay
-never overwrites a file without a stamp. It overwrites an edited file only with `--force`.
+Bay records written paths in `$XDG_CONFIG_HOME/bay/skills.json` (default `~/.config/bay/skills.json`, implementation: [`src/bay_cli/agent_skill.py`](../src/bay_cli/agent_skill.py)). `bay self update` runs `bay skill update` automatically. Each file ends with `<!-- bay-skill <version> <hash> -->`; Bay never overwrites an unstamped file and overwrites an edited file (including edits appended after the stamp) only with `--force`.
 
 ## Development mode: the editable install
 
@@ -126,47 +124,25 @@ its code from inside it with `uv run bay --fleet <path> <verb>`.
 ## Make a fleet
 
 A fleet is the repo that holds your boxes and the apps on them. Bay keeps each fleet at
-`~/.config/bay/fleets/<name>`.
+`$XDG_CONFIG_HOME/bay/fleets/<name>` (default `~/.config/bay/fleets/<name>`).
 
 ```bash
-bay fleet init prod                                       # a new fleet with a minimal bay.fleet.toml
-bay fleet init prod --from git@example.com:me/fleet.git   # or clone one you already have
-bay fleet link ~/projects/my-fleet                        # or link a checkout you already have
-bay fleet ls                                              # list the fleets on this machine
+bay fleet init prod --scaffold --domain example.com --email ops@example.com  # full starter fleet
+bay fleet init prod                                       # minimal bay.fleet.toml only
+bay fleet init prod --from git@example.com:me/fleet.git   # clone an existing fleet
+bay fleet link ~/projects/my-fleet                        # link a local checkout
+bay fleet ls                                              # list fleets on this machine
 ```
 
-`bay fleet link [PATH]` makes the link `~/.config/bay/fleets/<name>` to the real folder.
-`PATH` defaults to the working directory. The folder must hold a `bay.fleet.toml` with a
-`name`, and `<name>` is that name. If the link exists and points to the same folder, Bay says
-so and exits 0. If the entry points elsewhere, or is a real folder, Bay stops and changes
-nothing. Remove the old entry by hand first. `bay fleet ls` shows the real path of a link.
+`bay fleet link [PATH]` makes the link `~/.config/bay/fleets/<name>` to the real folder (`PATH` defaults to cwd, reading `name` from `bay.fleet.toml`).
 
-A new fleet holds only `bay.fleet.toml` and a `.gitignore`. The `.gitignore` lists `.bay-cache/` and
-`.vault_pass`. The file names the fleet, sets
-`default_box = "main"` and `default_domain = "example.com"`, and has one box, `[boxes.main]`
-with `env = "production"`. Change the box and the domain to yours, and keep `default_box`
-equal to the name of a box. `bay fleet init` runs
-`git init` and makes the first commit, `bay: fleet init`, so `bay init` accepts the fleet at once.
-If the commit fails (for example, git has no user name), the fleet stays and Bay prints the
-`git commit` line to run. Commit your edits to `bay.fleet.toml` before you run `bay up`. With
-`--from`, Bay only clones, and adds no commit of its own. The fleet has no `hosts/` and no `group_vars/` yet. Add them before
-the first deploy (see [onboarding.md](onboarding.md#fleet-files)).
+Without `--scaffold`, `bay fleet init` writes only `bay.fleet.toml` and `.gitignore` (listing `.bay-cache/` and `.vault_pass`) and makes the first commit (`bay: fleet init`). With `--scaffold`, it also creates `hosts/production`, `group_vars/all/{main,access_gateway,security,users}.yml`, `group_vars/production/{main,domains,secrets}.yml` (encrypted in-place), and a random `0600` `.vault_pass` ([`src/bay_cli/commands/fleet_cmd.py`](../src/bay_cli/commands/fleet_cmd.py); see [onboarding.md](onboarding.md#fleet-files)). With `--from`, Bay only clones and adds no commit.
 
 ### The vault password
 
-The secret values of a fleet are in `group_vars/<env>/secrets.yml`, encrypted with
-`ansible-vault`. Bay reads the password from one file: `.vault_pass` in the root of the
-fleet, next to `bay.fleet.toml`. It is one line, and the same file serves every environment
-of that fleet. Bay never writes it and no repo holds it. The operator gives it to you, out of
-band. `bay fleet init` puts `.vault_pass` in the `.gitignore` of a new fleet. After
-`bay fleet init --from`, Bay warns when the clone does not ignore it: add the line yourself,
-and keep the file out of git.
+The secret values of a fleet are in `group_vars/<env>/secrets.yml`, encrypted with `ansible-vault`. Bay reads the password from `.vault_pass` in the fleet root (one file serves every environment). Keep `.vault_pass` out of git (shared out of band between machines); only `bay fleet init --scaffold` generates a fresh local `0600` `.vault_pass` for a brand-new fleet. After `bay fleet init --from`, Bay warns if `.gitignore` does not ignore `.vault_pass`.
 
-Without the file, `bay doctor` fails its Vault check, `bay vault edit` and every deploy
-cannot open the secrets, and the secret checks (`bay secret missing`, `bay validate`, the
-missing-secret check of `bay plan`) skip with a warning. The deploy hands the file to Ansible. If you
-set `ANSIBLE_VAULT_PASSWORD_FILE` yourself, Bay replaces it with `.vault_pass` when that file
-exists.
+Without `.vault_pass`, `bay doctor` fails its Vault check, `bay vault edit` and deploys cannot open secrets, and missing-secret checks skip with a warning. When `.vault_pass` exists, it overrides `ANSIBLE_VAULT_PASSWORD_FILE`.
 
 ### The three names of a fleet
 
@@ -186,97 +162,21 @@ the folders, never the `name` lines.
 
 ## Several machines, one fleet
 
-Each machine has its own clone of the fleet. The fleet remote is the only
-channel between them. Three verbs show and move the clone. They find the
-fleet as `bay plan` does (see [Pick a fleet](#pick-a-fleet)), and none of them
-reads a box:
-
-```bash
-bay fleet status            # branch, upstream, ahead/behind, uncommitted files, the run that holds the fleet, pending or failed locks
-bay fleet status --json     # the same as one JSON document; exit 0 when in sync and clean, else 41 (`clean` is true when no fleet file is uncommitted; `in_sync` says ahead or behind)
-bay fleet pull              # fetch and fast-forward; a diverged fleet refuses
-bay fleet push              # push; when the remote moved, git pull --rebase once and push again
-```
-
-The working rule:
-
-- Bay pulls for you. `bay plan`, `bay up`, `bay rollback`, `bay deploy` and
-  `bay provision` fast-forward a fleet that is only behind its remote.
-- Commit and push a config change before you deploy it. `bay up`,
-  `bay rollback`, `bay deploy` and `bay provision` refuse uncommitted files
-  (`--allow-dirty` overrides). `bay deploy` and `bay provision` push local
-  commits before they run.
-- Bay refuses to deploy what is not on the remote. `bay up` pushes its fleet
-  commit before the deploy, and stops before the box when the remote moved
-  (exit 42). Run it again: it pulls first. While one machine deploys a box
-  env, a plan for that box env on any machine is blocked (`env_busy`, exit 43
-  for `bay up`). Wait for it, or pass `--take-over` when that run is dead.
-- Every machine that deploys runs the same Bay release. Bay enforces it: the
-  fleet's `bay.compat.json` names the Bay version of the last `bay up`. A
-  machine with an older Bay stops before it writes anything (`bay_older`,
-  exit 45). Run `bay self update --to <that version>`. For a deliberate
-  downgrade, pass `--allow-older-bay`. Bay older than 2.16.0 ignores the file.
-- Never merge generated files by hand: not `services.yml`, not a `bay.lock`,
-  not a vault file. When `bay fleet push` reports a conflict, it has undone
-  the rebase. Re-run the Bay command that wrote the file.
-
-Several agent sessions on one machine share one clone. A second `bay up`,
-`bay rollback`, `bay deploy`, `bay provision`, `bay fleet pull` or
-`bay fleet push` on the same fleet stops at once (exit 43) and names the run
-that holds it. The lock is per fleet, so two fleets inside one bigger repo do
-not block each other. `--offline` on `bay deploy` and `bay provision` skips the fetch
-and the push, for a remote that is down. Run `bay fleet push` after it. A
-`bay deploy` still compiles the fleet, and stops when a pinned app commit is
-not in the local repo cache. The
-full rules are in [plan.md](plan.md#several-machines-one-fleet).
+Each machine keeps its own clone; the git remote is the channel between them. Inspect and move the clone with `bay fleet status [--json]`, `bay fleet pull`, and `bay fleet push`. Bay auto-pulls behind fleets before `plan`/`up`/`rollback`/`deploy`/`provision`, enforces `bay.compat.json` (exit `45`, run `bay self update --to v<version>`), and locks concurrent runs (exit `43`). Full sync, claim, and conflict rules live in [plan.md#several-machines-one-fleet](plan.md#several-machines-one-fleet).
 
 ## Pick a fleet
 
-A command that works on a fleet finds it in this order. The first rule that applies wins.
+Standard fleet verbs resolve the fleet in one order ([`src/bay_cli/context.py`](../src/bay_cli/context.py); respects `XDG_CONFIG_HOME` for `~/.config/bay/fleets`):
 
-1. `--fleet <path>`, before the verb: `bay --fleet ./my-fleet deploy production`
-2. `BAY_FLEET=<path>` in the environment. A stray `BAY_FLEET` in a shell profile beats rule 3.
-3. The fleet that the `bay.toml` of the app repo you are in names (`fleet = "prod"`). Bay
-   looks in the working directory and above it.
-4. `BAY_FLEET_NAME=<name>`, a fleet in `~/.config/bay/fleets`.
-5. The fleet you stand in, or the one you live next to. It has two parts. Bay tries 5a first.
-   - **5a. You stand in a fleet.** Bay walks from the working directory up through its
-     parents. The first folder that has a `bay.fleet.toml` is the fleet.
-   - **5b. Exactly one fleet lives in the folder you stand in, or in a folder above it.** Bay uses this only when 5a found nothing.
-     It walks from the working directory up through its parents, nearest first. For each
-     folder, it looks at the direct children that are folders (a link to a folder counts)
-     and have a `bay.fleet.toml`. Names that start with `.` are skipped. If a folder has
-     exactly one such fleet, that is the fleet. If it has more than one, Bay stops, names the
-     folder, and lists the fleets. Pass `--fleet <path>` or `cd` into one. If it has none,
-     Bay goes one folder up. A folder that Bay cannot list counts as having none. Bay never
-     looks in your home folder, in any parent of it, in the root folder, or in
-     `~/.config/bay/fleets`. A lone fleet in `~/.config/bay/fleets` is never picked by itself:
-     use `BAY_FLEET_NAME`.
+1. Global `--fleet <path>` before the verb: `bay --fleet ./my-fleet deploy production`.
+2. `BAY_FLEET=<path>` in the environment (beats rule 3).
+3. `fleet = "<name>"` in the nearest `bay.toml` (cwd or parents), resolved under `~/.config/bay/fleets/<name>`.
+4. `BAY_FLEET_NAME=<name>` under `~/.config/bay/fleets/<name>`.
+5. **5a:** nearest ancestor holding `bay.fleet.toml`; else **5b:** sole direct child folder holding `bay.fleet.toml` in cwd or an ancestor (never home, root, or `~/.config/bay/fleets`).
 
-   Rule 5 applies to every verb that finds the fleet in the usual way. Three verbs skip it:
-   `init`, `adopt` (and `toml move --to repo`) and `show --routes` need rule 1, 2, 3 or 4.
-   `toml move --to fleet` uses every rule. A few older verbs work in a fresh
-   folder, before any fleet exists: `service prune-webhooks` (it deletes GitHub hooks), and
-   `server add|remove` (they write the hosts files and `group_vars/`). They use 5a. If 5a
-   finds nothing, they take the working directory as the fleet. They ignore 5b, so a fresh
-   folder next to a fleet stays a fresh folder.
-
-   A `bay.toml` that names a fleet which is not in `~/.config/bay/fleets` stops at rule 3 with
-   "fleet not found". Bay does not go on to rule 5.
-
-With none of these, the command stops and lists the ways to pick one. With `--json`, the
-command prints that error as one JSON document on stdout: `error`, `hint`, `code`, `reason`
-(`no_fleet`, or `fleet_ambiguous` when a folder holds more than one fleet) and `candidates`
-(the fleets it found, empty for none).
-
-`bay init` and `bay toml move --to repo` (the old `bay adopt`) run in an app repo that may have no
-`bay.toml` yet, and then rule 3 has nothing to read. They use rules 1, 2 and 4. `bay init` also takes its own `--fleet <name>` (a folder name, not
-a path, and not the global option), which stands in the place of rule 3. Since 2.26.0, `bay init` in a repo
-that already has a `bay.toml` does read it: when rules 1 and 2 and its own `--fleet` say nothing, the `fleet =` line of the file picks the fleet (rule 3).
-`bay toml move` has no such option: use the global `--fleet <path>`, `BAY_FLEET` or `BAY_FLEET_NAME`.
-
-`--fleet <path>` is also how you try a fleet that is not under `~/.config/bay/fleets`.
-It works from any directory.
+Exceptions:
+- `bay init`, `bay toml move --to repo` (`adopt`), and `bay show --routes` skip rule 5 (`bay init` also accepts its own `--fleet <name>`).
+- `bay v3`, `bay preview`, `bay mcp`, and `bay migrate` use a narrower resolver (`--fleet` / `BAY_FLEET` / ancestor `bay.fleet.toml` for `v3`, or cwd fallback — pass `--fleet <path>` or `BAY_FLEET` explicitly outside the fleet dir; see [`src/bay_cli/commands/v3_cmd.py`](../src/bay_cli/commands/v3_cmd.py) and [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py)). `bay dev` takes local `--fleet <path>` only; `bay fleet validate` checks `--fleet` / `BAY_FLEET` or its path argument.
 
 ## Where Bay reads an app repo
 
@@ -316,7 +216,7 @@ builds it again; the repo cache is cloned again on the next plan.
 These commands belong to Bay v3 and are optional:
 
 - `bay dev [--write-compose] [--out-dir <dir>]` compiles `./bay.toml` into `compose.bay-dev.yml` + `.env.bay-dev` (`BAY_DEV=1`, auto `postgres`/`redis` from `needs`, `--profile release` for release commands). Without `--write-compose`, Compose YAML prints to stdout ([`src/bay_cli/v3_dev.py`](../src/bay_cli/v3_dev.py)).
-- `bay preview up|down --project <p> --image <img> --domain <d> [--ttl-hours 72] [--apply]` generates an isolated `pr-<n>.preview.<domain>` manifest (with isolated DB/schema) and applies it to `bayd` only when `--apply` is passed.
+- `bay preview up <pr_number> [--project <p>] [--image <img>] [--domain <d>] [--ttl-hours 72] [--apply]` and `bay preview down <pr_number> [--project <p>] [--domain <d>] [--apply]` generate an isolated `pr-<n>.preview.<domain>` manifest (dry-run unless `--apply` is passed; see `bay preview --help`).
 - `bay mcp` runs a stdio JSON-RPC 2.0 MCP server exposing 7 read-only & `PolicySpec`-gated SRE tools (full generated tool reference in [reference-v3.md](reference-v3.md)).
 
 See [architecture.md](architecture.md), [v3-migration.md](v3-migration.md), and [reference-v3.md](reference-v3.md).

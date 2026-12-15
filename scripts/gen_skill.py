@@ -38,12 +38,12 @@ DOCS_END = "<!-- END GENERATED DOC MAP -->"
 DEFAULT_PANEL = "Other"
 
 # Commands deliberately kept out of the orientation doc. A walker has no
-# editorial stance; this is where we supply one. Transitional and one-shot
-# migration tools are noise to an agent asking "what can I do here?" — they
-# are still discoverable in `--help`.
+# editorial stance; this is where we supply one. Deprecated aliases and one-shot
+# legacy renames are noise to an agent asking "what can I do here?" — they
+# remain discoverable in `--help`.
 SKIP_COMMANDS = {
-    "gateway migrate-namespace",  # one-shot migration
-    "migrate",                    # transitional v2->v3 migration group
+    "adopt",                      # deprecated alias for `bay toml move <name> --to repo`
+    "gateway migrate-namespace",  # one-shot pre-1.0 Headscale namespace migration
 }
 
 # Docs the map omits. Superseded research is worse than absent in an
@@ -131,6 +131,8 @@ def render_cli() -> str:
         panels.setdefault(panel, []).append((path, cmd))
 
     order = [
+        "Daily",
+        "Bay v3",
         "Framework",
         "Operations",
         "Stack Manager",
@@ -204,6 +206,12 @@ def render_doc_map() -> str:
             + "\n  ".join(missing)
             + f"\nAdd them to {DOCS_README.relative_to(ROOT)} or to SKIP_DOCS "
             "in this script."
+        )
+    dangling = sorted((seen - SKIP_DOCS) - on_disk)
+    if dangling:
+        raise SystemExit(
+            "docs listed in docs/README.md but missing on disk:\n  "
+            + "\n  ".join(dangling)
         )
     return "\n".join(out).strip()
 

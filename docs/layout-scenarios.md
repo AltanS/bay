@@ -33,9 +33,10 @@ Rule of thumb: **an app with its own repo keeps `bay.toml` in that repo** (`bay 
 ├── .vault_pass                           # Gitignored vault password (out of band)
 ├── .bay-cache/repos/<slug>               # Gitignored bare clones of app repos
 ├── .bay-keys/signers/<name>.ed25519.key  # Gitignored 0600 workstation signing private key (bay v3)
-├── bay.fleet.toml                        # Hand-edited: format=2, boxes, [resources.*], [webhook], [tailnet], [policy]
+├── bay.fleet.toml                        # Hand-edited: format=2, boxes, [resources.*], [webhook], [tailnet]
 ├── bay.v3.state.json                     # bay v3 per-box migration / engine state (`bayd`)
 ├── bay.v3.keys.json                      # Authorized Ed25519 signer public keys + box X25519 pubkeys
+├── bay.acl.toml                          # Optional declarative Headscale ACL input for `bay v3 acl`
 ├── hosts/<box-env>                       # Ansible inventory ([group] + [<box-env>:children])
 ├── group_vars/
 │   ├── all/services.yml                  # COMPILED by `bay compile` (hash header; never hand-edit)
@@ -48,61 +49,7 @@ Rule of thumb: **an app with its own repo keeps `bay.toml` in that repo** (`bay 
 └── plans/                                # Committed plan records (CLI prunes to last 50 + active pins)
 ```
 
-### Scaffolding & Selecting a Fleet
-
-- **New fleet:** `bay fleet init <name> --scaffold --domain example.com --email ops@example.com` creates `bay.fleet.toml`, `hosts/production`, `group_vars/` (with encrypted `secrets.yml`), `.gitignore`, and `.vault_pass` ([`src/bay_cli/commands/fleet_cmd.py`](../src/bay_cli/commands/fleet_cmd.py)).
-- **Existing fleet:** `bay fleet init <name> --from <url>` clones into `~/.config/bay/fleets/<name>/` (warns if `.gitignore` omits `.vault_pass`).
-- **Fleet selection precedence (5 rules):** `--fleet <path>` → `BAY_FLEET=<path>` → `fleet = "..."` in `./bay.toml` → `BAY_FLEET_NAME` → current/adjacent fleet folder (`bay init`, `bay adopt`, and `bay show --routes` require explicit selection; see [install.md](install.md#pick-a-fleet)).
-
-### Core Fleet & Lock Files
-
-`bay.fleet.toml` and `hosts/<box-env>` wire boxes, inventory groups, and shared resources:
-
-```toml
-# bay.fleet.toml (format = 2)
-format = 2
-name = "acme"
-default_box = "eu-1"
-default_domain = "acme.example"
-primary_env = "production"                # deploy env with bare container names
-
-[boxes.eu-1]
-env = "production"                        # box env -> hosts/production, group_vars/production/, receipt name
-group = "eu"                              # Ansible group [eu] in hosts/production
-
-[resources.postgres]                      # matched by `needs = ["postgres"]` when box is listed
-kind = "postgres"                         # postgres | redis | container (default: container)
-box = ["eu-1"]
-image = "pgvector/pgvector:pg17"
-```
-
-```ini
-# hosts/production
-[eu]
-eu-1 ansible_host=192.0.2.10
-[production:children]
-eu
-```
-
-`projects/<name>/bay.lock` (v2, CLI-owned; never stores local workstation paths):
-
-```json
-{
-  "lock_version": 2,
-  "name": "shop",
-  "repo": "git@github.com:acme/shop.git",
-  "toml_path": "bay.toml",
-  "commit": "0123456789ab",
-  "envs": {
-    "production": {
-      "box": "eu-1",
-      "adopted": { "database": "shop_prod", "role": "shop" },
-      "deployed_at": "2026-10-07T10:00:00Z",
-      "result": "ok"
-    }
-  }
-}
-```
+For runnable examples and exact field schemas, see [`example/bay.fleet.toml`](../example/bay.fleet.toml), [`example/hosts/`](../example/hosts/), [`src/bay_cli/schemas/bay_fleet.schema.json`](../src/bay_cli/schemas/bay_fleet.schema.json), and [`src/bay_cli/schemas/bay_lock.schema.json`](../src/bay_cli/schemas/bay_lock.schema.json) (`projects/<name>/bay.lock` is CLI-owned and never stores local workstation paths).
 
 ### Direct Control Plane Files (`bay v3`)
 
@@ -122,7 +69,7 @@ Four terms name distinct concepts (never conflate them):
 | **Primary env** | `primary_env` in `bay.fleet.toml` | Deploy env with bare container names (`shop` instead of `shop-<env>`). Default: `production`. |
 
 - **Secret values are per box env:** `group_vars/<box-env>/secrets.yml` is shared by every deploy env whose box belongs to `<box-env>`. Use separate box envs (or distinct key names / `fleet_secrets`) to isolate values.
-- **Three truths:** **WANTED** (`bay.toml` at app `HEAD`), **PINNED** (`projects/<name>/bay.lock`), and **RUNNING** (box receipt / `bayd` `/v1/status`); see [deploy-workflow.md](deploy-workflow.md) and [plan.md](plan.md).
+- **Three truths:** **WANTED** (`bay.toml` at app `HEAD`), **PINNED** (`projects/<name>/bay.lock`), and **RUNNING** (box receipt / `bayd` `/v1/status`); see [plan.md](plan.md).
 
 ### Which env does a verb take?
 
@@ -142,7 +89,7 @@ A one-project `bay up` (run in an app repo or with `--project <name>`) deploys *
 | App repo or `--project <p>` | `<p>` only | Keep existing pins |
 | Fleet directory (no `--project`) | Every covered project in `<env>` | All move together |
 
-- **Verdicts (`bay plan <env> --json`):** `0` (`auto`), `10` (`approve` → `bay approve <id> --reason "..."`), `20` (`blocked`), `30` (`stale`). Steps carry `risk` (`safe` | `shared` | `destructive`) and `source` (`compile` | `box`, with `--remote`). See [deploy-workflow.md](deploy-workflow.md#plan-exit-codes) and [plan.md](plan.md).
+- **Verdicts (`bay plan <env> --json`):** `0` (`auto`), `10` (`approve` → `bay approve <id> --reason "..."`), `20` (`blocked`), `30` (`stale`). Steps carry `risk` (`safe` | `shared` | `destructive`) and `source` (`compile` | `box`, with `--remote`). See [plan.md#verbs--exit-codes](plan.md#verbs--exit-codes).
 - **Fleet inside a larger repo:** Bay uses path-scoped commits and skips `git push` (`push_skipped`).
 
 ## Common Lifecycle Patterns
@@ -152,7 +99,7 @@ A one-project `bay up` (run in an app repo or with `--project <name>`) deploys *
 - **Multi-tenant apps:** One repo with `tenants/<customer>/bay.toml` (`bay init --toml-path ...`) gives each customer an independent `bay.lock` pin and rollback boundary (unlike multiple `[deploy.*]` tables, which share one lock `commit`).
 - **Adding or moving a box:** Add `[boxes.<name>]` in `bay.fleet.toml`, add the host and `[<box-env>:children]` in `hosts/<box-env>`, provision (`bay provision <group>` + `bay deploy --rig <box-env> -- --limit <box>`), and list the new box on any required `[resources.*].box`. Moving a stateful project between boxes requires `--data keep` (Bay stops old containers, starts empty data on the new box, and prints manual `docker volume rm` / `DROP DATABASE` commands).
 - **Removing a project (`bay remove <name>`):** Removes containers, jobs, and backup timers (never volumes/databases) and deletes `projects/<name>/` once the receipt confirms removal; clean up external GitHub hooks with `bay service prune-webhooks`.
-- **Direct v3 control plane (`bay v3`):** Signs `HostManifest` payloads (Ed25519) and seals secrets (X25519) directly to `bayd` without reading or updating `bay.lock` or `services.yml` ([deploy-workflow.md](deploy-workflow.md#bay-v3-direct-control-plane-bay-v3)).
+- **Direct v3 control plane (`bay v3`):** Signs `HostManifest` payloads (Ed25519) and seals secrets (X25519) directly to `bayd` without reading or updating `bay.lock` or `services.yml` ([plan.md#bay-v3-direct-control-plane-bay-v3](plan.md#bay-v3-direct-control-plane-bay-v3)).
 
 ## Bay does not do
 

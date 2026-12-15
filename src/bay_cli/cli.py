@@ -77,7 +77,7 @@ def skill_callback(ctx: typer.Context, value: bool) -> None:
             "SKILL.md not found in the framework checkout",
             hint="Update to a version that ships it: bay self update.",
         )
-    typer.echo(skill.read_text(), nl=False)
+    typer.echo(skill.read_text(encoding="utf-8"), nl=False)
     raise typer.Exit()
 
 
