@@ -2,6 +2,17 @@
 # SSH daemon hardening — drop-in config
 # Deploys directives not supported by geerlingguy.security
 
+- name: Deploy sshd access drop-in config
+  ansible.builtin.template:
+    src: 00-bay-hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/00-bay-hardening.conf
+    owner: root
+    group: root
+    mode: '0644'
+    validate: sshd -t -f %s
+  notify: Restart sshd
+  when: sshd_hardening_enabled | bool
+
 - name: Deploy sshd hardening drop-in config
   ansible.builtin.template:
     src: 99-hardening.conf.j2
@@ -9,5 +20,47 @@
     owner: root
     group: root
     mode: '0644'
+    validate: sshd -t -f %s
   notify: Restart sshd
   when: sshd_hardening_enabled | bool
+
+# Restart now, not at the end of the play. A later task that fails would drop
+# the pending restart, and the next run sees no change: the old settings would
+# stay live. Open sessions, also the one of Ansible, survive the restart.
+- name: Restart sshd now if its configuration changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Read the effective sshd configuration
+  ansible.builtin.command:
+    cmd: sshd -T
+  register: _sshd_effective
+  changed_when: false
+  when:
+    - sshd_hardening_enabled | bool
+    - not ansible_check_mode
+
+# "without-password" is the old name of "prohibit-password"; sshd prints one or
+# the other by version. The case of the output also depends on the version.
+- name: Check that the access settings are in effect
+  ansible.builtin.assert:
+    that:
+      - _sshd_want | lower in _sshd_lines
+    fail_msg: >-
+      sshd does not use "{{ _sshd_want }}". It uses
+      "{{ _sshd_lines | select('match', (item.key | lower) ~ ' ') | join(', ') or 'nothing' }}".
+      Another file sets this option before
+      /etc/ssh/sshd_config.d/00-bay-hardening.conf, or sshd_config does not
+      include that folder. Find it with: sudo grep -rn {{ item.key }} /etc/ssh
+    quiet: true
+  loop:
+    - { key: PasswordAuthentication, value: "{{ sshd_hardening_password_authentication }}" }
+    - { key: KbdInteractiveAuthentication, value: "{{ sshd_hardening_kbd_interactive_authentication }}" }
+    - { key: PermitRootLogin, value: "{{ sshd_hardening_permit_root_login }}" }
+  loop_control:
+    label: "{{ item.key }} {{ item.value }}"
+  vars:
+    _sshd_want: "{{ item.key }} {{ item.value | replace('without-password', 'prohibit-password') }}"
+    _sshd_lines: "{{ (_sshd_effective.stdout | lower | replace('without-password', 'prohibit-password')).splitlines() }}"
+  when:
+    - sshd_hardening_enabled | bool
+    - not ansible_check_mode

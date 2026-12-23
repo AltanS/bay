@@ -73,4 +73,8 @@ case "${current_state}" in
   warn) bay_notify host.disk_warn "${message}" ;;
   ok)   bay_notify host.disk_recovered "${message}" ;;
 esac
-echo "${current_state}" > "${STATE_FILE}"
+# Save the new state only when a sink took the alert (or none is configured).
+# After a failed or muted send the next run sends it again.
+case "${BAY_NOTIFY_RESULT:-nosink}" in
+  sent | nosink) echo "${current_state}" > "${STATE_FILE}" ;;
+esac

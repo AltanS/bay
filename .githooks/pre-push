@@ -34,6 +34,14 @@
 #      rewrite. A commit's own (older, weaker) copy of the scanner is never
 #      executed.
 #
+#      A push publishes more than file contents, so the same scanner also
+#      reads each commit's message, author and committer, each annotated tag's
+#      message and tagger, and the ref names. (File names are part of the
+#      scanner's own ref scan.)
+#
+#      Gate B fails CLOSED: when git cannot list or read what is being
+#      pushed, the push is refused.
+#
 # Installed by `make hooks` (sets core.hooksPath=.githooks). A fresh clone,
 # INCLUDING the public one, has no hooks until that runs.
 #
@@ -42,6 +50,11 @@
 #   BAY_PUBLIC_REMOTE_PATTERN     extra ERE marking a remote URL as public.
 #   BAY_PRIVATE_ROOTS             space-separated root SHAs (overrides default).
 #   BAY_PUBLIC_ROOTS              space-separated public root SHAs (overrides).
+#
+# Git config:
+#   bay.publicIdentity            an exact "Name <email>" that may be published
+#                                 (multi-valued). An identity that the remote
+#                                 already carries needs no entry.
 #
 # Every one of those env vars weakens or re-points a gate, so every one of them
 # prints the same loud warning. A quiet bypass is worse than a loud one.
@@ -103,6 +116,12 @@ if [ -n "${BAY_PUBLIC_ROOTS:-}" ]; then
          " Gate A identifies the public remote by the root you supplied," \
          " not the one this hook ships with."
 fi
+
+# A commit that is public already. Messages and identities are scanned only
+# since this commit: nine older messages carry a denylisted name, they are
+# published and cannot be recalled, and without this line a first push to a new
+# fork would be refused forever. File contents get no such exemption.
+METADATA_BASELINE="215de2bd88dcb9941b49549a093854a8645805ec"
 
 if [ -n "${BAY_PUBLIC_REMOTE_PATTERN:-}" ]; then
     loud "WARNING: public-remote URL pattern OVERRIDDEN" \
@@ -214,18 +233,106 @@ if [ ! -x "$SCAN" ] && [ ! -f "$SCAN" ]; then
     exit 1
 fi
 
+refuse() {
+    {
+        echo "pre-push: DENIED — $1"
+        echo "  Nothing was pushed. An unverified push is refused, not waved through."
+        echo "  See $RUNBOOK"
+    } >&2
+    exit 1
+}
+
+# scan_text <label> <text>: hold text to the same rules as a file.
+scan_text() {
+    if ! out=$(printf '%s\n' "$2" | bash "$SCAN" --stdin "$1" 2>&1); then
+        {
+            echo "pre-push: DENIED — leak-scan failed on $1"
+            echo "$out"
+            echo ""
+            echo "  This text is published with the push. Reword it (git commit"
+            echo "  --amend, interactive rebase, git tag -f, or rename the ref)."
+            echo "  See $RUNBOOK"
+        } >&2
+        exit 1
+    fi
+}
+
+# Remote-tracking refs of THIS remote only. Falling back to every remote would
+# count a commit as published here because a private remote has it.
+remote_glob="${remote_name:-origin}"
+
 commits=$(
     printf '%s' "$refs" | while read -r local_ref local_sha remote_ref remote_sha; do
-        if is_zero_sha "$remote_sha"; then
-            # New branch on the remote: everything not already published there.
-            git rev-list "$local_sha" --not --remotes="${remote_name:-origin}" 2>/dev/null \
-                || git rev-list "$local_sha" --not --remotes 2>/dev/null \
-                || true
+        git rev-parse --verify --quiet "${local_sha}^{commit}" >/dev/null || exit 1
+        # The remote's commit is known here: publish exactly the difference.
+        # Otherwise (new ref, or a forced push over commits that were never
+        # fetched) publish everything this remote is not known to have.
+        if ! is_zero_sha "$remote_sha" \
+            && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+            git rev-list "${remote_sha}..${local_sha}" || exit 1
         else
-            git rev-list "${remote_sha}..${local_sha}" 2>/dev/null || true
+            git rev-list "$local_sha" --not --remotes="$remote_glob" || exit 1
         fi
     done | sort -u
-)
+) || refuse "cannot list the commits in this push"
+
+baseline=""
+if git cat-file -e "${METADATA_BASELINE}^{commit}" 2>/dev/null; then
+    baseline="$METADATA_BASELINE"
+fi
+
+# Identities that are public already, one "Name <email>" per line.
+known_identities=$(
+    git log --encoding=UTF-8 --format='%an <%ae>%n%cn <%ce>' \
+        --remotes="$remote_glob" ${baseline:+"$baseline"} -- | sort -u
+) || refuse "cannot read the published history"
+known_identities="$known_identities
+$(git config --get-all bay.publicIdentity || true)"
+
+# scan_identity <"Name <email>"> <where>
+scan_identity() {
+    if grep -qxF -- "$1" <<<"$known_identities"; then return 0; fi
+    if ! out=$(printf '%s\n' "$1" | bash "$SCAN" --stdin "identity" 2>&1); then
+        {
+            echo "pre-push: DENIED — new identity on $2: $1"
+            echo "$out"
+            echo ""
+            echo "  This remote does not carry that name and address yet, and a push"
+            echo "  publishes them. If they may be public, allow them once:"
+            echo ""
+            echo "    git config --add bay.publicIdentity '$1'"
+            echo ""
+            echo "  Otherwise fix user.name / user.email and rewrite the commit or tag."
+        } >&2
+        exit 1
+    fi
+    known_identities="$known_identities
+$1"
+}
+
+# ── Ref names and annotated tags ────────────────────────────────────────────
+# Before the "no commits" exit: a tag on a published commit adds no commit.
+ref_names=$(printf '%s' "$refs" | awk '{print $3}')
+scan_text "the pushed ref names" "$ref_names"
+
+for sha in $(printf '%s' "$refs" | awk '{print $2}' | sort -u); do
+    # A tag can point at another tag.
+    while true; do
+        kind=$(git cat-file -t "$sha") || refuse "cannot read object $sha"
+        [ "$kind" = "tag" ] || break
+        tag=$(git cat-file tag "$sha") || refuse "cannot read tag $sha"
+        name=$(printf '%s\n' "$tag" | sed -n '1,/^$/s/^tag //p')
+        tagger=$(printf '%s\n' "$tag" | sed -n '1,/^$/s/^tagger \(.*>\).*/\1/p')
+        # A signature is random base64 by design, so it is cut out. Only the
+        # block between its own markers goes.
+        body=$(printf '%s\n' "$tag" | sed -e '1,/^$/d' \
+            -e '/^-----BEGIN [A-Z ]*SIGNATURE-----$/,/^-----END [A-Z ]*SIGNATURE-----$/d')
+        if [ -n "$tagger" ]; then scan_identity "$tagger" "tag $name"; fi
+        scan_text "the message of tag $name" "$name
+$body"
+        sha=$(printf '%s\n' "$tag" | sed -n '1s/^object //p')
+    done
+done
 
 if [ -z "$commits" ]; then
     exit 0
@@ -237,7 +344,6 @@ if [ "$count" -gt 200 ]; then
     echo "pre-push: that is a lot of commits; scanning all of them, this will take a while" >&2
 fi
 
-failed=0
 for sha in $commits; do
     if ! out=$(bash "$SCAN" "$sha" 2>&1); then
         {
@@ -250,14 +356,22 @@ for sha in $commits; do
             echo "  in a later commit does not remove it from the pushed history."
             echo "  See $RUNBOOK"
         } >&2
-        failed=1
-        break
+        exit 1
     fi
-done
 
-if [ "$failed" -ne 0 ]; then
-    exit 1
-fi
+    if [ -n "$baseline" ] && git merge-base --is-ancestor "$sha" "$baseline"; then
+        continue
+    fi
+    message=$(git log -1 --encoding=UTF-8 --format=%B "$sha") \
+        || refuse "cannot read the message of commit $sha"
+    author=$(git log -1 --encoding=UTF-8 --format='%an <%ae>' "$sha") \
+        || refuse "cannot read the author of commit $sha"
+    committer=$(git log -1 --encoding=UTF-8 --format='%cn <%ce>' "$sha") \
+        || refuse "cannot read the committer of commit $sha"
+    scan_text "the message of commit $sha" "$message"
+    scan_identity "$author" "commit $sha"
+    scan_identity "$committer" "commit $sha"
+done
 
 echo "pre-push: guards passed"
 exit 0

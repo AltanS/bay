@@ -989,20 +989,36 @@ def _render_systemd_unit(
     )
 
 
+class TestImageRegionMapDefaultStrategy:
+    """The fan-out map uses the fleet default for a build without a strategy."""
+
+    @pytest.mark.parametrize(("default", "mapped"), [("remote", True), ("local", False)])
+    def test_build_without_a_strategy(self, default, mapped):
+        rendered = _render_rebuild_sh(
+            {"web": {"build": {"repo": "https://github.com/acme/web.git", "branch": "main"},
+                     "image": "zot.example.com/acme/web:latest", "regions": ["na"],
+                     "access": "public", "domains": ["web.example.com"],
+                     "ports": {"internal": 8000}}},
+            ["web"], git_deploy_build_strategy=default,
+            peer_urls={"na": "https://hooks.example.com/"},
+        )
+        assert ('["zot.example.com/acme/web:latest"]="na"' in rendered) is mapped
+
+
 class TestBuildTimeout:
     """Systemd timeout and OnFailure alert unit."""
 
     def test_timeout_in_service_unit(self):
-        """bay-build@.service includes TimeoutStartSec."""
+        """TimeoutStartSec is the build time plus the build lock wait (1200 + 3600)."""
         rendered = _render_systemd_unit("bay-build@.service.j2")
-        assert "TimeoutStartSec=1200" in rendered
+        assert "TimeoutStartSec=4800" in rendered
 
     def test_timeout_custom_value(self):
-        """TimeoutStartSec uses configured value."""
+        """TimeoutStartSec uses the configured build time (600 + 3600)."""
         rendered = _render_systemd_unit(
             "bay-build@.service.j2", build_timeout=600
         )
-        assert "TimeoutStartSec=600" in rendered
+        assert "TimeoutStartSec=4200" in rendered
 
     def test_onfailure_in_service_unit(self):
         """bay-build@.service includes OnFailure directive."""

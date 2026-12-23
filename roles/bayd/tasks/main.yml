@@ -9,6 +9,30 @@
   when: bayd_enabled | bool
   become: true
   block:
+    # bayd needs tomllib (Python 3.11). With an older interpreter the unit
+    # restarts in a loop, so stop here, before any file is written.
+    - name: Read the Python version of bayd_python_bin
+      ansible.builtin.command:
+        argv:
+          - "{{ bayd_python_bin }}"
+          - -c
+          - "import sys; print('%d.%d' % sys.version_info[:2])"
+      register: _bayd_python_version
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Require Python 3.11 or newer for bayd
+      ansible.builtin.assert:
+        that:
+          - (_bayd_python_version.stdout | default('') | trim or '0') is version('3.11', '>=')
+        fail_msg: >-
+          bayd needs Python 3.11 or newer. bayd_python_bin
+          ({{ bayd_python_bin }}) reports
+          '{{ _bayd_python_version.stdout | default('') | trim or 'nothing: it does not run' }}'.
+          Point bayd_python_bin at a newer interpreter, or set bayd_enabled: false.
+        quiet: true
+
     - name: Ensure bayd installation directory exists
       ansible.builtin.file:
         path: "{{ bayd_install_dir }}"
@@ -111,15 +135,10 @@
             dest: "{{ bayd_install_dir }}/"
             owner: root
             group: "{{ bayd_service_group }}"
+          # Always, while the marker is stale: a failed run may have unpacked
+          # these files and never restarted bayd.
+          changed_when: true
           notify: Restart bayd
-
-        - name: Record shipped bayd package version marker
-          ansible.builtin.copy:
-            content: "{{ _bayd_pkg_marker | trim }}\n"
-            dest: "{{ bayd_install_dir }}/.version"
-            owner: root
-            group: "{{ bayd_service_group }}"
-            mode: "0640"
 
     - name: Render bayd configuration file
       ansible.builtin.template:
@@ -193,6 +212,41 @@
       loop:
         - /usr/local/bin/bay-pg-wal-archive.sh
         - /usr/local/bin/bay-pg-pitr-restore.sh
+
+# Restart now. The package marker is written only after bayd answers, so a run
+# that fails before then ships the code and restarts again the next time.
+- name: Run the pending bayd restart
+  ansible.builtin.meta: flush_handlers
+
+- name: Confirm bayd and record the shipped package
+  when: bayd_enabled | bool
+  become: true
+  block:
+    - name: Wait for bayd to answer /v1/health
+      vars:
+        _bayd_health_host: >-
+          {{ '127.0.0.1' if bayd_bind_ip in ['0.0.0.0', '::'] else
+             ('[' ~ bayd_bind_ip ~ ']' if ':' in bayd_bind_ip else bayd_bind_ip) }}
+      ansible.builtin.uri:
+        url: "http://{{ _bayd_health_host }}:{{ bayd_port }}/v1/health"
+        status_code: 200
+        use_proxy: false
+      register: _bayd_health
+      until: _bayd_health.status | default(0) == 200
+      retries: 15
+      delay: 2
+      when: not ansible_check_mode
+
+    - name: Record shipped bayd package version marker
+      ansible.builtin.copy:
+        content: "{{ _bayd_pkg_marker | trim }}\n"
+        dest: "{{ bayd_install_dir }}/.version"
+        owner: root
+        group: "{{ bayd_service_group }}"
+        mode: "0640"
+      when: >-
+        (_bayd_marker_on_host.stdout | default('') | trim)
+        != (_bayd_pkg_marker | trim)
 
 - name: Roll back bayd daemon to pure Bay v2 mode
   when: not (bayd_enabled | bool)

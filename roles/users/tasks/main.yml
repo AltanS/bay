@@ -2,6 +2,42 @@
 # User and SSH key management
 # Creates users, assigns groups, deploys SSH authorized keys
 
+# ── Checks before any change ────────────────────────────────────────────────
+# `'keys' in item` and item['keys'] on purpose: item.keys resolves to Python's
+# dict.keys method in Jinja2.
+- name: Check the key list of each user
+  ansible.builtin.assert:
+    that:
+      - _keys is sequence and _keys is not string and _keys is not mapping
+      - _keys | map('string') | map('trim') | reject('equalto', '') | list | length == _keys | length
+      - _keys | length > 0 or item.name not in [ansible_user | default(''), admin_user | default('')]
+    fail_msg: >-
+      users: the `keys` of {{ item.name }} cannot be used. It must be a list
+      with no empty entry. For the user that Ansible connects as and for
+      admin_user it must hold at least one key, or the next run cannot log in.
+      To manage the keys of a user by hand, remove `keys` from the entry.
+      Nothing was changed.
+    quiet: true
+  vars:
+    _keys: "{{ item['keys'] }}"
+  loop: "{{ users }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: "'keys' in item"
+
+- name: Check the names in users_removed
+  ansible.builtin.assert:
+    that:
+      - item is string and item | trim | length > 0
+      - item not in ['root', ansible_user | default(''), admin_user | default(''), app_user | default('')]
+      - item not in users | map(attribute='name') | list
+    fail_msg: >-
+      users_removed: Bay does not remove "{{ item }}". It is empty, root,
+      admin_user, app_user, the user that Ansible connects as, or a name that
+      is still in `users`. Nothing was changed.
+    quiet: true
+  loop: "{{ users_removed | default([], true) }}"
+
 - name: Ensure user groups exist
   ansible.builtin.group:
     name: "{{ item }}"
@@ -33,6 +69,35 @@
   loop_control:
     label: "{{ item.name }}"
   when: item.get('keys', []) | length > 0
+  become: true
+
+# A user without `keys` is not touched: those keys are managed by hand.
+- name: Remove all SSH keys of a user with an empty key list
+  ansible.posix.authorized_key:
+    user: "{{ item.name }}"
+    key: ""
+    state: present
+    exclusive: true
+  loop: "{{ users }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: "'keys' in item and item['keys'] | length == 0"
+  become: true
+
+- name: Remove former user accounts
+  ansible.builtin.user:
+    name: "{{ item }}"
+    state: absent
+  loop: "{{ users_removed | default([], true) }}"
+  become: true
+
+# Bay writes this file for admin_user. After a change of admin_user the old
+# rule would wait for the next account with that name.
+- name: Remove the sudo rule of former user accounts
+  ansible.builtin.file:
+    path: "/etc/sudoers.d/{{ item }}"
+    state: absent
+  loop: "{{ users_removed | default([], true) }}"
   become: true
 
 - name: Configure passwordless sudo for admin user

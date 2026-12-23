@@ -12,6 +12,10 @@
 #   - [a-zA-Z0-9]{2,8} = excludes WordPress params with underscores (page_id, post_type)
 #   - [0-9]{4,} = excludes legitimate short-digit params (?cat=5, ?page=2, ?author=1)
 #   - static_ressource == 'false' = excludes ?ver=12345 on CSS/JS files
+#
+# Off by default: an app URL such as /orders?id=12345 has the same form. The
+# `distinct` below counts each query string once, so a client that polls one
+# URL does not fill the bucket.
 
 type: leaky
 name: custom/cache-buster-probe
@@ -21,6 +25,7 @@ filter: |
   evt.Parsed.static_ressource == 'false' and
   evt.Meta.http_args matches "^[a-zA-Z0-9]{2,8}=[0-9]{4,}$"
 groupby: evt.Meta.source_ip
+distinct: "evt.Meta.http_args"
 capacity: {{ crowdsec_scenario_cache_buster_probe_capacity }}
 leakspeed: {{ crowdsec_scenario_cache_buster_probe_leakspeed }}
 blackhole: {{ crowdsec_scenario_cache_buster_probe_blackhole }}

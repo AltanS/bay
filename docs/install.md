@@ -178,7 +178,7 @@ Standard fleet verbs resolve the fleet in one order ([`src/bay_cli/context.py`](
 Exceptions:
 - `bay init`, `bay toml move --to repo` (`adopt`), and `bay show --routes` skip rule 5 (`bay init` also accepts its own `--fleet <name>`).
 - `bay mcp` locks to a fleet only with `--fleet` / `BAY_FLEET`; otherwise it serves registered fleets by name (see [The MCP server](#the-mcp-server)).
-- `bay v3`, `bay preview`, and `bay migrate` use a narrower resolver (`--fleet` / `BAY_FLEET` / ancestor `bay.fleet.toml` for `v3`, or cwd fallback, so pass `--fleet <path>` or `BAY_FLEET` explicitly outside the fleet dir; see [`src/bay_cli/commands/v3_cmd.py`](../src/bay_cli/commands/v3_cmd.py) and [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py)). `bay dev` takes local `--fleet <path>` only; `bay fleet validate` checks `--fleet` / `BAY_FLEET` or its path argument.
+- `bay v3` and `bay preview` use a narrower resolver (`--fleet` / `BAY_FLEET` / ancestor `bay.fleet.toml`, else the cwd, so pass `--fleet <path>` or `BAY_FLEET` explicitly outside the fleet dir; see [`src/bay_cli/commands/v3_cmd.py`](../src/bay_cli/commands/v3_cmd.py)). `bay migrate` uses the standard order above, `BAY_FLEET_NAME` and `bay.toml` included. `bay dev` takes local `--fleet <path>` only; `bay fleet validate` checks `--fleet` / `BAY_FLEET` or its path argument.
 
 ## Where Bay reads an app repo
 
@@ -218,7 +218,7 @@ builds it again; the repo cache is cloned again on the next plan.
 These commands belong to Bay v3 and are optional:
 
 - `bay dev [--write-compose] [--out-dir <dir>]` compiles `./bay.toml` into `compose.bay-dev.yml` + `.env.bay-dev` (`BAY_DEV=1`, auto `postgres`/`redis` from `needs`, `--profile release` for release commands). Without `--write-compose`, Compose YAML prints to stdout ([`src/bay_cli/v3_dev.py`](../src/bay_cli/v3_dev.py)).
-- `bay preview up <pr_number> --project <p> --image <img> --domain <d> [--ttl-hours 72] [--apply]` and `bay preview down <pr_number> --project <p> [--domain <d>] [--apply]` generate an isolated `pr-<n>.preview.<domain>` manifest (dry-run unless `--apply` is passed; see `bay preview --help`).
+- `bay preview up <pr_number> --project <p> --image <img> --domain <d> [--ttl-hours 72] [--apply]` and `bay preview down <pr_number> --project <p> [--domain <d>] [--apply]` generate an isolated `pr-<n>.preview.<domain>` manifest (dry-run unless `--apply` is passed; see `bay preview --help`). `preview up --apply` needs a dedicated box with `env = "preview"` in `bay.fleet.toml` that runs no other managed container, because `bayd` takes a manifest as the full box. `preview down --apply` refuses, because that apply would remove every container on the box. It prints the preview container and database to remove by hand.
 - `bay mcp` starts Bay's MCP server for coding agents (see [The MCP server](#the-mcp-server)).
 
 See [architecture.md](architecture.md), [v3-migration.md](v3-migration.md), and [reference-v3.md](reference-v3.md).
@@ -248,12 +248,12 @@ There are 15 tools. Arguments and descriptions are in [reference-v3.md](referenc
 | Mode | Tools it adds | What they reach |
 |---|---|---|
 | `knowledge` | `bay_context`, `bay_docs_search`, `bay_docs_read`, `bay_check` (`kind` = `toml` or `fleet`) | Docs and local files. No box. |
-| `read-only` | `bay_status`, `bay_plan`, `bay_v3_plan`, `bay_logs`, `bay_forensics`, `bay_op_status`, and the other `bay_check` kinds | Fleet and boxes. No box changes. |
-| `deploy` | `bay_up`, `bay_rollback`, `bay_deploy`, `bay_restart`, `bay_op_cancel` | Changes boxes. |
+| `read-only` | `bay_status`, `bay_plan`, `bay_v3_plan`, `bay_logs`, `bay_forensics`, `bay_op_status`, `bay_op_cancel` (operations that change nothing), and the other `bay_check` kinds | Fleet and boxes. No box changes. |
+| `deploy` | `bay_up`, `bay_rollback`, `bay_deploy`, `bay_restart`. `bay_op_cancel` now also stops operations that change a box or the fleet. | Changes boxes. |
 
 - **Local writes in `read-only` mode.** `bay_plan` saves the plan under `plans/` and fast-forwards a fleet clone that is behind its remote.
 - **`bay_up`** takes only a `plan_id` from `bay_plan`. A plan with verdict `approve` first needs `bay approve` from a human. It refuses blocked and stale plans, and plans that remove a project.
-- **`bay_deploy`** runs Ansible in check mode by default. A live run needs the `check_operation_id` of a successful check run with the same arguments and the same fleet commit.
+- **`bay_deploy`** runs Ansible in check mode by default. A live run needs the `check_operation_id` of a successful check run with the same arguments and the same fleet commit. That check must be less than 60 minutes old, and the live run keeps its choice about the infrastructure roles.
 - **`bay_restart`** restarts only app services listed in the compiled `services.yml`.
 - **Boxes.** `bay_v3_plan`, `bay_logs` and `bay_forensics` talk to `bayd`; there is no SSH path for logs or crash bundles. `bay_v3_plan` needs the box's X25519 key. Give the server `BAYD_TOKEN` through its environment, never in a committed client config.
 - **Long commands** run as operations that `bay_op_status` follows. A deploy goes on when the client closes the server. Logs are scrubbed and kept in `<fleet>/.bay-cache/mcp-ops/`. A fleet runs one change at a time.

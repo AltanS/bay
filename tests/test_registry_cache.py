@@ -127,7 +127,10 @@ def _remote_build_block(rendered: str) -> str:
     re-maps these lines on every change, and a line-pinned slice here would
     silently start testing the local build instead.
     """
-    marker = '_remote_buildx() {\n      docker buildx build \\\n        --builder "$1"'
+    marker = (
+        '_remote_buildx() {\n      timeout --kill-after=30 1200 docker buildx build \\\n'
+        '        --builder "$1"'
+    )
     start = rendered.index(marker)
     end = rendered.index('"${CONTEXT}"', start)
     return " ".join(rendered[start:end].replace("\\\n", " ").split())
@@ -138,7 +141,8 @@ def test_webhook_remote_build_pushes_from_buildx():
     # The builder is an argument now: _build_with_fallback passes the one
     # select-builder.sh chose, or the local one on a fallback retry.
     assert block.startswith(
-        '_remote_buildx() { docker buildx build --builder "$1" --provenance=false --push'
+        '_remote_buildx() { timeout --kill-after=30 1200 docker buildx build --builder "$1" '
+        '--provenance=false --push'
     ), block
     assert block.count("--push") == 1
     assert "--load" not in block

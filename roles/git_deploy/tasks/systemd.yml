@@ -29,6 +29,9 @@
     dest: "{{ stack_dir }}/bin/rebuild.sh"
     owner: "{{ app_user }}"
     mode: "0700"
+    # As in render_rebuild_script.yml: never replace a working script with one
+    # that is not valid bash.
+    validate: bash -n %s
   no_log: true
 
 # ── Trigger stall watchdog ─────────────────────────────────────────────────

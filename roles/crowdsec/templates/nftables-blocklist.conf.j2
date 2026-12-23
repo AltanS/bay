@@ -5,10 +5,12 @@
 # The bouncer creates nftables sets with `type ipv4_addr; flags timeout` which
 # cannot match CIDR ranges (known bug). This table uses `flags interval` to
 # enforce both single IPs and CIDR ranges from the ip_blocklist variable.
+# IPv4 and IPv6 entries go into one set each: nft refuses a mixed set.
 #
 # Flush existing table on re-apply so nft doesn't fail with "File exists".
 # auto-merge merges overlapping CIDR ranges instead of rejecting them.
 
+{% set _blocked = ip_blocklist | default([], true) | crowdsec_ip_entries %}
 table inet trellis_blocklist {}
 delete table inet trellis_blocklist
 
@@ -17,11 +19,20 @@ table inet trellis_blocklist {
     type ipv4_addr
     flags interval
     auto-merge
-{% if ip_blocklist | default([]) | length > 0 %}
+{% if _blocked.v4 %}
     elements = {
-{% for ip in ip_blocklist | default([]) %}
-      {{ ip }}{{ "," if not loop.last else "" }}
-{% endfor %}
+      {{ _blocked.v4 | join(',\n      ') }}
+    }
+{% endif %}
+  }
+
+  set blocked_v6 {
+    type ipv6_addr
+    flags interval
+    auto-merge
+{% if _blocked.v6 %}
+    elements = {
+      {{ _blocked.v6 | join(',\n      ') }}
     }
 {% endif %}
   }
@@ -29,5 +40,6 @@ table inet trellis_blocklist {
   chain input {
     type filter hook input priority -1; policy accept;
     ip saddr @blocked_v4 drop
+    ip6 saddr @blocked_v6 drop
   }
 }

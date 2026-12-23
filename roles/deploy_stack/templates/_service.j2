@@ -57,12 +57,13 @@
       - "traefik.http.middlewares.{{ name }}-ratelimit.ratelimit.average={{ rl.average | default(traefik_rate_limit_average) }}"
       - "traefik.http.middlewares.{{ name }}-ratelimit.ratelimit.burst={{ rl.burst | default(traefik_rate_limit_burst) }}"
       - "traefik.http.middlewares.{{ name }}-ratelimit.ratelimit.period={{ rl.period | default(traefik_rate_limit_period) }}"
-      - "traefik.http.middlewares.{{ name }}-ratelimit.ratelimit.sourceCriterion.ipStrategy.depth=1"
+{# No sourceCriterion: the rateLimit default is the client's remote address. #}
 {% endif %}
 {% if mw.in_flight_req is defined %}
 {% set ifr = mw.in_flight_req %}
+{# depth=0 is the remote address. Without it inFlightReq groups by request host. #}
       - "traefik.http.middlewares.{{ name }}-inflightreq.inflightreq.amount={{ ifr.amount | default(traefik_in_flight_req_amount) }}"
-      - "traefik.http.middlewares.{{ name }}-inflightreq.inflightreq.sourceCriterion.ipStrategy.depth=1"
+      - "traefik.http.middlewares.{{ name }}-inflightreq.inflightreq.sourceCriterion.ipStrategy.depth=0"
 {% endif %}
 {% if mw.basic_auth is defined %}
 {% set ba = mw.basic_auth %}
@@ -130,8 +131,8 @@
 {% if svc.public_routes is defined and svc.public_routes | length > 0 %}
       # VPN service with public route exceptions
       - "traefik.http.services.{{ name }}.loadbalancer.server.port={{ svc.ports.internal }}"
-      # Public routes - higher priority
-      - "traefik.http.routers.{{ name }}-public.rule={{ _sec_host }} && ({{ svc.public_routes | map('regex_replace', '^(.+)$', 'PathPrefix(`\\1`)') | join(' || ') }})"
+      # Public routes - higher priority. On a `/` boundary, same as _public_route_matcher in bay_filters.py
+      - "traefik.http.routers.{{ name }}-public.rule={{ _sec_host }} && ({{ svc.public_routes | map('regex_replace', '^(.*[^/])$', '(Path(`\\1`) || PathPrefix(`\\1/`))') | map('regex_replace', '^(/(?:.*/)?)$', 'PathPrefix(`\\1`)') | join(' || ') }})"
       - "traefik.http.routers.{{ name }}-public.service={{ name }}"
       - "traefik.http.routers.{{ name }}-public.priority=20"
       - "traefik.http.routers.{{ name }}-public.entrypoints={{ public_entrypoints | default('websecure') }}"

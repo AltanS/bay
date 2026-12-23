@@ -463,6 +463,7 @@ case "$1" in
       "{{.Image}}") cat "${FAKE}/container" ;;
       "{{.Id}}") echo "abcdef1234567890" ;;
       "{{.State.Running}} {{.State.Restarting}}") echo "true false" ;;
+      "{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}") echo "true false 0" ;;
       "{{.State.Running}}") echo "true" ;;
       *"State.Health"*) echo healthy ;;
       *) echo "" ;;

@@ -118,7 +118,7 @@ class TestVpnRouteRule:
         }
         labels = filters.bay_traefik_labels(svc, "api", _CONFIG)
         assert labels["traefik.http.routers.api-public.rule"] == (
-            "Host(`api.example.com`) && (PathPrefix(`/webhook`))"
+            "Host(`api.example.com`) && ((Path(`/webhook`) || PathPrefix(`/webhook/`)))"
         )
 
 

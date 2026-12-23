@@ -130,7 +130,9 @@ def test_job_units_render_and_prune(tmp_path: Path) -> None:
     assert words[:4] == ["exec", "docker", "run", "--rm"]
     assert words[words.index("--name") + 1] == "shop-job-small"
     assert words[words.index("--network") + 1] == "services"
-    assert words[words.index("--env-file") + 1] == "/opt/bay/env/shop.env"
+    # The file is in compose syntax ($$ is a literal $), so the job unescapes it.
+    assert "\nENV_FILE=/opt/bay/env/shop.env\n" in script
+    assert r"""--env-file <(sed 's/\$\$/$/g' "${ENV_FILE}") """ in run
     assert ["-v", "bay_shop-data:/app/data"] == words[words.index("-v"):words.index("-v") + 2]
     assert words[words.index("--memory") + 1] == "128m"  # the job's own cap wins
     assert words[-5:] == ["--entrypoint", "/bin/sh", "${IMAGE}", "-c", "bin/tick"]

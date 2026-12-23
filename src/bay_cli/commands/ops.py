@@ -1284,15 +1284,17 @@ def _scrub_count_matches(
     directory, regex = _shell_arg(log_dir), _shell_arg(pattern)
     # The marker says that the scan ran, also on a host without the folder.
     # grep returns 1 on zero matches and 2 or more when it could not search.
+    # Same files and same -a as scrub-logs.sh: rotation without compression
+    # leaves a plain <date>.log, and a NUL byte must not make a log binary.
     snippet = (
         f"printf '{_SCRUB_MARKER}\\n'; "
         f"[ -d {directory} ] || exit 0; cd {directory} || exit 1; "
-        f"for f in live.log *.log.gz; do "
+        f"for f in live.log [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].log *.log.gz; do "
         f"  [ -e \"$f\" ] || continue; "
         f"  if [ \"${{f##*.}}\" = \"gz\" ]; then "
-        f"    n=$(zgrep -cE -- {regex} \"$f\" 2>/dev/null); rc=$?; "
+        f"    n=$(zgrep -a -cE -- {regex} \"$f\" 2>/dev/null); rc=$?; "
         f"  else "
-        f"    n=$(grep -cE -- {regex} \"$f\" 2>/dev/null); rc=$?; "
+        f"    n=$(grep -a -cE -- {regex} \"$f\" 2>/dev/null); rc=$?; "
         f"  fi; "
         f"  if [ \"$rc\" -gt 1 ]; then n=error; fi; "
         f"  printf '%s\\t%s\\n' \"$f\" \"$n\"; "

@@ -60,6 +60,19 @@ def _alert_filters() -> dict:
     }
 
 
+def _bay_on_calendar():
+    """The `bay_on_calendar` filter of the backup timer (filter_plugins/bay_cron.py)."""
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location(
+        "bay_cron_for_tests", root / "filter_plugins" / "bay_cron.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.bay_on_calendar
+
+
 def _ansible_bool(value) -> bool:
     """Ansible's `bool` filter: strings such as "true" and "yes" are true."""
     if isinstance(value, str):
@@ -85,6 +98,7 @@ def make_ansible_env(
     env.filters["quote"] = shlex.quote
     env.filters["to_json"] = json.dumps
     env.filters["bool"] = _ansible_bool
+    env.filters["bay_on_calendar"] = _bay_on_calendar()
     return env
 
 
@@ -179,6 +193,7 @@ def run_role_tasks(
         "ANSIBLE_FORCE_COLOR": "0",
         "ANSIBLE_LOCALHOST_WARNING": "0",
         "ANSIBLE_INVENTORY_UNPARSED_WARNING": "0",
+        "ANSIBLE_FILTER_PLUGINS": str(Path(__file__).resolve().parent.parent / "filter_plugins"),
     }
     if path_dir is not None:
         env["PATH"] = f"{path_dir}:{env['PATH']}"

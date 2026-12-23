@@ -22,6 +22,11 @@
       bay_notify <id> <message>  fan one Telegram-HTML message out to all sinks
       bay_html_escape <text>     escape untrusted text for embedding in a message
 
+  After bay_notify, BAY_NOTIFY_RESULT says what happened (the return code is
+  always 0): sent (at least one sink took it), failed (every attempt failed),
+  muted, or nosink (no sink is configured for this ID). A script that saves
+  state to send an alert once saves it only on sent or nosink.
+
   <id> is the alert's registry ID from alerts/registry.yml (e.g. build.failed).
   It MUST be written as a bare literal at the call site — never a variable.
   tests/test_alert_registry.py enforces that, because the registry drift check
@@ -68,6 +73,7 @@ if [[ -r "${BAY_ALERT_ENV_FILE}" ]]; then . "${BAY_ALERT_ENV_FILE}"; fi
 BAY_TG_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 BAY_TG_CHAT="${TELEGRAM_CHAT_ID:-}"
 BAY_ALERT_URL="${ALERT_WEBHOOK_URL:-}"
+BAY_NOTIFY_RESULT=""
 
 {#
   Host identity. One definition for every emitter, shell and Python alike —
@@ -171,6 +177,7 @@ _bay_alert_level() {
 # bay_notify sets the ID and level for the senders it calls. The write never
 # fails the caller, even with stderr closed.
 _bay_log_sent() {
+  _bay_sink_sent=1
   printf 'alert %s %s sent %s\n' "${_bay_alert_cur_id:-unknown}" \
     "${_bay_alert_cur_level:-unknown}" "$1" >&2 2>/dev/null || true
 }
@@ -180,6 +187,7 @@ _bay_log_sent() {
 # one. $1 is the sink name of that record, $2 the HTTP code (000: curl could
 # not connect), $3 the adapter of the stderr line (default: $1). Never fails.
 _bay_log_send_failure() {
+  _bay_sink_failed=1
   local reason="http_code=$2"
   [[ "$2" == "000" ]] && reason="unreachable"
   printf 'alert %s failed %s %s\n' "${_bay_alert_cur_id:-unknown}" \
@@ -196,6 +204,7 @@ _bay_send_telegram() {
   [[ -z "${BAY_TG_TOKEN}" || -z "${BAY_TG_CHAT}" ]] && return 0
   local http_code
   http_code=$(curl -s -o /dev/null -w '%{http_code}' \
+    --connect-timeout 5 --max-time "${BAY_ALERT_TIMEOUT}" \
     -X POST "https://api.telegram.org/bot${BAY_TG_TOKEN}/sendMessage" \
     --data-urlencode "chat_id=${BAY_TG_CHAT}" \
     --data-urlencode "text=${message}" \
@@ -429,11 +438,21 @@ bay_notify() {  # bay-alert-id: forwarder
   # alert" would still deliver to the two sinks people actually have.
   if _bay_muted "${alert_id}"; then
     printf 'alert %s %s muted\n' "${alert_id}" "${_bay_alert_cur_level}" >&2 2>/dev/null || true
+    BAY_NOTIFY_RESULT=muted
     return 0
   fi
+  # Set by _bay_log_sent / _bay_log_send_failure in the senders.
+  local _bay_sink_sent="" _bay_sink_failed=""
   _bay_send_telegram "${message}"
   _bay_send_webhook "${message}"
   _bay_route "${alert_id}" "${message}"
+  if [[ -n "${_bay_sink_sent}" ]]; then
+    BAY_NOTIFY_RESULT=sent
+  elif [[ -n "${_bay_sink_failed}" ]]; then
+    BAY_NOTIFY_RESULT=failed
+  else
+    BAY_NOTIFY_RESULT=nosink
+  fi
   return 0
 }
 # ── end alert fan-out ────────────────────────────────────────────────────────

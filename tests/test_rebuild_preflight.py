@@ -262,7 +262,7 @@ def test_a_tailnet_service_of_another_box_is_never_started_here() -> None:
 def test_a_tailnet_service_of_this_box_gets_its_labels() -> None:
     services = {"app": _service(tailnet_domains=["admin.example.com"], regions=["eu2"])}
     rendered = _render(services, group_names=["eu2"])
-    assert "-l 'traefik.http.routers.app-tailnet.entrypoints=websecure_tailnet'" in rendered
+    assert "-l traefik.http.routers.app-tailnet.entrypoints=websecure_tailnet " in rendered
     assert "not started here" not in rendered
 
 

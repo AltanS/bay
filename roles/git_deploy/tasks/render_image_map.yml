@@ -124,7 +124,12 @@
 
 - name: Render image-map — set git_deploy_rebuild_services (build server)
   ansible.builtin.set_fact:
-    git_deploy_rebuild_services: "{{ (git_deploy_services | default([])) + (_global_remote_build_services | default([])) }}"
+    git_deploy_rebuild_services: >-
+      {{
+        ((git_deploy_services | default([]))
+         + (_global_remote_build_services | default([]))
+         + (git_deploy_pull_only_services | default([]))) | unique
+      }}
   when:
     - git_deploy_rebuild_services is not defined
     - _is_build_server | bool

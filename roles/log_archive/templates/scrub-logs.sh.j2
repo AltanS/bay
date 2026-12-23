@@ -6,6 +6,12 @@
 #   - live.log (pauses archiver timer during the edit)
 #   - every <date>.log.gz in the service directory (decompress → filter →
 #     recompress → update sha256 sidecar)
+#   - every plain <date>.log, which rotation leaves with `compress: false`
+#
+# A file is replaced only when the filtered copy is proven good: every stage
+# of the pipe succeeded, and the copy is shorter by exactly the number of
+# matching lines. A file that fails keeps its content, the other files are
+# still scrubbed, and the script exits 1.
 #
 # Every affected file gets a .prune-log entry with reason=scrub so the
 # GDPR erasure leaves an audit trail alongside age/size prunes.
@@ -75,8 +81,14 @@ maybe_chattr_a() {
 # out mid-flow doesn't leave archival silently disabled.
 
 ARCHIVER_STOPPED=0
+WORK=""
+drop_work() {
+  [[ -z "$WORK" ]] || rm -f "$WORK"
+  WORK=""
+}
 cleanup() {
   local rc=$?
+  drop_work
   if (( ARCHIVER_STOPPED )); then
     systemctl start "$ARCHIVER_TIMER" 2>/dev/null || true
   fi
@@ -87,8 +99,8 @@ trap cleanup EXIT
 # Wait up to 30s on the archiver's lock so no tick is mid-append when
 # we rewrite live.log. Stop the timer too so the next tick doesn't
 # race us.
-systemctl stop "$ARCHIVER_TIMER" 2>/dev/null || true
 ARCHIVER_STOPPED=1
+systemctl stop "$ARCHIVER_TIMER" 2>/dev/null || true
 
 exec 8>"$LOCK"
 if ! flock -w 30 8; then
@@ -97,15 +109,16 @@ if ! flock -w 30 8; then
 fi
 
 # ── file list ────────────────────────────────────────────────────────
-# live.log first, then every <date>.log.gz in the dir. .sha256 sidecars
-# are handled alongside their .gz — not scrubbed independently.
+# live.log first, then every rotated file in the dir, compressed or plain.
+# .sha256 sidecars are handled alongside their file, not scrubbed
+# independently.
 
 targets=()
 [[ -f "$LIVE" ]] && targets+=("$LIVE")
 while IFS= read -r f; do
   [[ -z "$f" ]] && continue
   targets+=("$f")
-done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.log.gz' 2>/dev/null | sort)
+done < <(find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log.gz' -o -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].log' \) 2>/dev/null | sort)
 
 total_removed=0
 any_changed=0
@@ -121,83 +134,109 @@ audit_append() {
   maybe_chattr_unlock "$PRUNE_LOG"
   printf '%s %s/%s %s sha256:%s reason=scrub pattern=%q lines_removed=%s operator=%s\n' \
     "$ts" "$SVC" "$(basename "$path")" "$bytes" "$hex" "$PATTERN" "$removed" "$OPERATOR" \
-    >>"$PRUNE_LOG"
+    >>"$PRUNE_LOG" || return 1
   maybe_chattr_a "$PRUNE_LOG"
 }
 
-# ── scrub live.log ──────────────────────────────────────────────────
-if [[ -f "$LIVE" ]]; then
-  before="$(wc -l <"$LIVE" || echo 0)"
-  tmp="${LIVE}.scrub.$$"
-  # grep -v with -E, fixed pattern. If no lines match, grep exits 1 —
-  # normalize to "copy unchanged".
-  if grep -vE -- "$PATTERN" "$LIVE" >"$tmp" 2>/dev/null; then
-    :
-  else
-    # rc=1 means no lines matched the pattern (grep -v kept everything).
-    # rc≥2 is a real error.
-    rc=$?
-    if (( rc >= 2 )); then
-      rm -f "$tmp"
-      echo "scrub-logs[$SVC]: grep failed on live.log (rc=$rc)" >&2
-      exit "$rc"
-    fi
+# ── scrub one file ───────────────────────────────────────────────────
+# Every grep needs -a. Without it one NUL byte makes grep treat the log as
+# binary: it writes no lines, exits 0, and the whole log would be lost.
+
+# How to read and write the current target; set per file by scrub_file.
+UNPACK=(cat)
+PACK=(cat)
+
+# count_lines <file> <grep args...>: print the number of lines grep selects.
+# Fails unless the reader exited 0 and grep exited 0 or 1 (1: no such line).
+count_lines() {
+  local path="$1"
+  shift
+  local -a st
+  { "${UNPACK[@]}" <"$path" | grep -a -c "$@"; st=("${PIPESTATUS[@]}"); } || true
+  (( st[0] == 0 && st[1] <= 1 ))
+}
+
+# Runs as an `if` condition, where `set -e` is off, so each step is checked.
+scrub_file() {
+  local path="$1" name before matched after removed sha_path new_hex
+  local -a st
+  name="$(basename "$path")"
+  UNPACK=(cat)
+  PACK=(cat)
+  if [[ "$path" == *.gz ]]; then
+    UNPACK=(zcat)
+    PACK=(gzip -9)
   fi
-  after="$(wc -l <"$tmp" || echo 0)"
+
+  if ! matched="$(count_lines "$path" -E -- "$PATTERN")" || ! before="$(count_lines "$path" '')"; then
+    echo "scrub-logs[$SVC]: cannot search $name, file not changed" >&2
+    return 1
+  fi
+  (( matched > 0 )) || return 0
+
+  WORK="${path}.scrub.$$"
+  { "${UNPACK[@]}" <"$path" | grep -a -vE -- "$PATTERN" | "${PACK[@]}" >"$WORK"; st=("${PIPESTATUS[@]}"); } || true
+  if (( st[0] != 0 || st[1] > 1 || st[2] != 0 )); then
+    echo "scrub-logs[$SVC]: cannot filter $name (read=${st[0]} grep=${st[1]} write=${st[2]}), file not changed" >&2
+    return 1
+  fi
+  if ! after="$(count_lines "$WORK" '')"; then
+    echo "scrub-logs[$SVC]: cannot read back the filtered $name, file not changed" >&2
+    return 1
+  fi
   removed=$((before - after))
-  if (( removed > 0 )); then
-    chown "${FILE_OWNER}:${FILE_GROUP}" "$tmp" 2>/dev/null || true
-    chmod "$FILE_MODE" "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$LIVE"
-    audit_append "$LIVE" "$removed"
-    total_removed=$((total_removed + removed))
-    any_changed=1
-    echo "scrub-logs[$SVC]: live.log — removed $removed line(s)" >&2
-  else
-    rm -f "$tmp"
+  if (( removed != matched )); then
+    echo "scrub-logs[$SVC]: $name has $matched matching line(s) but the filter removed $removed, file not changed" >&2
+    return 1
   fi
-fi
 
-# ── scrub each .log.gz ──────────────────────────────────────────────
-for gz in "${targets[@]}"; do
-  [[ "$gz" == "$LIVE" ]] && continue
-
-  before="$(zcat "$gz" 2>/dev/null | wc -l || echo 0)"
-  work="${gz}.scrub.$$"
-  # Stream: decompress → filter → recompress to temp.
-  if zcat "$gz" | grep -vE -- "$PATTERN" | gzip -9 >"$work"; then
-    :
+  chown "${FILE_OWNER}:${FILE_GROUP}" "$WORK" 2>/dev/null || true
+  chmod "$FILE_MODE" "$WORK" 2>/dev/null || true
+  maybe_chattr_unlock "$path"
+  if ! mv -f "$WORK" "$path"; then
+    echo "scrub-logs[$SVC]: cannot replace $name, file not changed" >&2
+    return 1
   fi
-  after="$(zcat "$work" 2>/dev/null | wc -l || echo 0)"
-  removed=$((before - after))
-  if (( removed > 0 )); then
-    maybe_chattr_unlock "$gz"
-    chown "${FILE_OWNER}:${FILE_GROUP}" "$work" 2>/dev/null || true
-    chmod "$FILE_MODE" "$work" 2>/dev/null || true
-    mv -f "$work" "$gz"
-    maybe_chattr_a "$gz"
+  total_removed=$((total_removed + removed))
+  any_changed=1
+  echo "scrub-logs[$SVC]: $name — removed $removed line(s)" >&2
 
-    # New sha256 sidecar.
-    sha_path="${gz}.sha256"
-    new_hex="$(sha256_of "$gz")"
+  if [[ "$path" != "$LIVE" ]]; then
+    maybe_chattr_a "$path"
+    # Rotation names the checksum <date>.log.gz.sha256 also for a plain
+    # <date>.log. rotate-logs.sh uses the same rule.
+    sha_path="${path%.gz}.gz.sha256"
     maybe_chattr_unlock "$sha_path"
-    printf '%s  %s\n' "$new_hex" "$(basename "$gz")" >"$sha_path"
+    if ! new_hex="$(sha256_of "$path")" || ! printf '%s  %s\n' "$new_hex" "$name" >"$sha_path"; then
+      echo "scrub-logs[$SVC]: $name was scrubbed, but its checksum file was not updated" >&2
+      return 1
+    fi
     chown "${FILE_OWNER}:${FILE_GROUP}" "$sha_path" 2>/dev/null || true
     chmod "$FILE_MODE" "$sha_path" 2>/dev/null || true
     maybe_chattr_a "$sha_path"
-
-    audit_append "$gz" "$removed"
-    total_removed=$((total_removed + removed))
-    any_changed=1
-    echo "scrub-logs[$SVC]: $(basename "$gz") — removed $removed line(s)" >&2
-  else
-    rm -f "$work"
   fi
+
+  if ! audit_append "$path" "$removed"; then
+    echo "scrub-logs[$SVC]: $name was scrubbed, but .prune-log was not updated" >&2
+    return 1
+  fi
+}
+
+failed=0
+for path in "${targets[@]}"; do
+  if ! scrub_file "$path"; then
+    failed=$((failed + 1))
+  fi
+  drop_work
 done
 
 flock -u 8
 exec 8>&-
 
+if (( failed )); then
+  echo "scrub-logs[$SVC]: INCOMPLETE — $failed file(s) failed, total lines removed = $total_removed" >&2
+  exit 1
+fi
 if (( any_changed )); then
   echo "scrub-logs[$SVC]: total lines removed = $total_removed"
 else

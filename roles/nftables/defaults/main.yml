@@ -11,11 +11,11 @@ firewall_allowed_tcp_ports:
 
 firewall_allowed_udp_ports: []
 
-# IPs that bypass CrowdSec bouncer enforcement entirely.
-# These are accepted at priority -20 (before CrowdSec's -10) so CAPI
-# community blocklist decisions cannot lock out admin access.
-# Set in consumer group_vars — e.g., your company VPN exit IP.
-crowdsec_trusted_ips: []
+# The fingerprint of the ruleset that was loaded last. The role compares the
+# config file with it and loads the file when they differ. /run is empty after a
+# boot, so the first run after a reboot loads the ruleset once more. That is
+# harmless: the load replaces only Bay's own tables, in one transaction.
+nftables_loaded_marker: /run/bay/nftables.loaded
 
 # ── Container-to-host input policy ──────────────────────────────────────────
 # Ports the host serves to containers over the docker/bridge/veth interfaces.

@@ -287,14 +287,18 @@
           --label org.opencontainers.image.revision={{ _remote_sha.stdout }}
           --label com.bay.commit={{ _remote_sha.stdout }}
           -f {{ _dockerfile }}
-          {% for key, value in (_build.args | default({})).items() %}
-          --build-arg {{ key }}={{ value }}
+          {% for key in (_build.args | default({})).keys() %}
+          --build-arg {{ key }}
           {% endfor %}
           {% for key in (_build.secrets | default({})).keys() %}
           --secret id={{ key }},src={{ git_deploy_remote_build_dir }}/.secrets/{{ _svc_name }}-{{ key }}
           {% endfor %}
           {{ _context }}
         chdir: "{{ _remote_clone_dir }}/repo"
+      # Names only on the argument list; buildx reads each value from this
+      # environment (see build.yml). A value with a space or a quote stays
+      # whole, and no value shows in the process list.
+      environment: "{{ _build.args | default({}) }}"
 
   always:
     - name: "{{ _svc_name }} — Clean up build secret temp files"

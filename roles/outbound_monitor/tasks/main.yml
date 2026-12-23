@@ -75,13 +75,14 @@
     - not (ansible_check_mode and _outbound_check_timer_unit is changed)
 
 # ── Disable path ─────────────────────────────────────────────────────────────
+# No mask, despite the task names: `systemctl mask` refuses a unit that has a
+# real file in /etc/systemd/system, and this role writes one.
 
 - name: Stop, disable and mask outbound check timer
   ansible.builtin.systemd:
     name: bay-outbound-check.timer
     enabled: false
     state: stopped
-    masked: true
     daemon_reload: true
   become: true
   when:
@@ -136,7 +137,6 @@
     name: bay-disk-alert.timer
     enabled: false
     state: stopped
-    masked: true
     daemon_reload: true
   become: true
   when:
@@ -191,7 +191,6 @@
     name: bay-reboot-alert.timer
     enabled: false
     state: stopped
-    masked: true
     daemon_reload: true
   become: true
   when:

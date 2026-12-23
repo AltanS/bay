@@ -18,7 +18,7 @@ Traefik access.log ──┐
 - `-350`: `inet bay_prerouting` (nftables role, prerouting hook), runs before all input and forward chains
 - `-10`: CrowdSec bouncer (`ip crowdsec` / `ip6 crowdsec6`), drops banned IPs
 - `-5`: `inet bay_egress` (only for `egress` services)
-- `-1`: `inet trellis_blocklist` (only with `crowdsec_nftables_blocklist: true`), drops `ip_blocklist` ranges
+- `-1`: `inet trellis_blocklist` (only with `crowdsec_nftables_blocklist: true`), drops every `ip_blocklist` entry, IPv4 and IPv6
 - `0`: Base filter (`inet filter`) — port allowlist + default drop
 
 The bouncer chains run **before** the base filter. A banned IP is dropped before SSH/HTTP allow rules are evaluated.
@@ -33,11 +33,23 @@ The bouncer receives ~22,000 community blocklist (CAPI) decisions. If your admin
 # group_vars/all/security.yml
 crowdsec_trusted_ips:
   - 203.0.113.20/32    # Company VPN exit IP
+  - 2001:db8:20::/48   # IPv6 works too
 ```
 
-This adds the IP to the bouncer's `exclude_ips` config, which prevents the bouncer from adding it to nftables sets regardless of CAPI decisions.
+The role keeps the CrowdSec allowlist `bay-trusted` equal to this list: it adds what is missing, removes what you deleted, and reads the list back to check it. Do not add entries to `bay-trusted` by hand, the next provision removes them. For an address on the list, CrowdSec (checked with 1.7.6 and 1.8.2):
 
-**Important:** The nftables bypass chain approach does **not** work — in nftables, `accept` in one base chain does not prevent `drop` in the next chain on the same hook. Only the bouncer's `exclude_ips` is effective.
+- removes the bans that already exist, local and community,
+- makes no new local ban and no alert,
+- leaves the address out each time it downloads the community blocklist.
+
+**Limit:** when the community blocklist bans a whole *range* and you trust only one address inside it, the range stays banned. Trust the range, and always keep a second way in (tailnet or provider console).
+
+The role refuses an address that is also in `ip_blocklist`, and it stops on a CrowdSec without the `cscli allowlists` command (1.6.2 has none).
+
+> [!IMPORTANT]
+> Older Bay releases wrote `exclude_ips` into the bouncer config. No bouncer version reads that key, so `crowdsec_trusted_ips` protected nothing. Run `bay provision <env> --tags crowdsec` once on every box.
+
+**Important:** The nftables bypass chain approach does **not** work: in nftables, `accept` in one base chain does not prevent `drop` in the next chain on the same hook. Only the CrowdSec allowlist is effective.
 
 ## Recovery from lockout
 
@@ -59,14 +71,14 @@ If you're locked out by CrowdSec:
 5. **Verify** — decisions still being made, and your IP allowlisted:
    ```bash
    sudo cscli decisions list
-   sudo cscli allowlists inspect argo-inventory   # kept-argo: live CrowdSec allowlist name on hosts, migrate separately
+   sudo cscli allowlists check <your-ip>          # must name bay-trusted
    sudo systemctl status crowdsec-firewall-bouncer
    ```
    Confirm your own IP does not show up in `cscli decisions list`, and that the bouncer service is `active (running)`, not just enabled.
 
 ## Requests refused by the VPN allowlist
 
-A client outside the VPN that asks for a VPN path gets a `403` from Bay's `vpn-only` middleware. Traefik answers it, and no backend sees the request. The Hub HTTP scenarios cannot tell that `403` from an app's own `403`. For example, `crowdsecurity/http-admin-interface-probing` bans after three different admin paths answer `403` or `404`. An operator who tried `/admin`, `/Admin`, and `/ADMIN/x` from outside the VPN got a 24h ban; because the bouncer drops at priority `-10` before the SSH rule, SSH went too. `crowdsec_trusted_ips` does not prevent this because it only exempts an IP from the bouncer while the alert still fires.
+A client outside the VPN that asks for a VPN path gets a `403` from Bay's `vpn-only` middleware. Traefik answers it, and no backend sees the request. The Hub HTTP scenarios cannot tell that `403` from an app's own `403`. For example, `crowdsecurity/http-admin-interface-probing` bans after three different admin paths answer `403` or `404`. An operator who tried `/admin`, `/Admin`, and `/ADMIN/x` from outside the VPN got a 24h ban; because the bouncer drops at priority `-10` before the SSH rule, SSH went too. `crowdsec_trusted_ips` prevents this only for an operator whose IP is fixed and on that list.
 
 So the role installs a whitelist parser, `/etc/crowdsec/parsers/s02-enrich/bay-vpn-allowlist-refusals.yaml` ([`../roles/crowdsec/templates/parsers/vpn-refusals-whitelist.yaml.j2`](../roles/crowdsec/templates/parsers/vpn-refusals-whitelist.yaml.j2)). It drops an event before any scenario sees it when **all** of these are true:
 
@@ -87,10 +99,10 @@ ssh -J <user>@<jump-host> <admin-user>@<server> 'sudo cscli decisions delete --i
 
 ## Collections & custom scenarios
 
-Default collections (`crowdsec_collections`) and all 11 custom scenarios with tunable thresholds live directly in [`../roles/crowdsec/defaults/main.yml`](../roles/crowdsec/defaults/main.yml) (9 enabled by default; 2 crawl scenarios opt-in).
+Default collections (`crowdsec_collections`) and all 11 custom scenarios with tunable thresholds live directly in [`../roles/crowdsec/defaults/main.yml`](../roles/crowdsec/defaults/main.yml) (8 enabled by default; 3 opt-in).
 
 > [!NOTE]
-> Crawl detection (`crowdsec_scenario_aggressive_crawl`, `crowdsec_scenario_sustained_crawl`) is disabled by default because modern JS apps load 40+ asset chunks per page view and trigger false-positive bans on legitimate users. When enabling it, tune `crowdsec_scenario_aggressive_crawl_capacity` and `crowdsec_crawl_exclude_paths`.
+> Crawl detection (`crowdsec_scenario_aggressive_crawl`, `crowdsec_scenario_sustained_crawl`) is disabled by default because modern JS apps load 40+ asset chunks per page view and trigger false-positive bans on legitimate users. When enabling it, tune `crowdsec_scenario_aggressive_crawl_capacity` and `crowdsec_crawl_exclude_paths`. `crowdsec_scenario_cache_buster_probe` is also off by default. It matches any URL with one short parameter and a number of four or more digits, and an ordinary app URL such as `/orders?id=12345` has that form. Turn it on for a WordPress box.
 
 ## Log acquisition & custom parsers
 
@@ -104,7 +116,7 @@ See [`../roles/crowdsec/defaults/main.yml`](../roles/crowdsec/defaults/main.yml)
 
 `crowdsecurity/geoip-enrich` populates `evt.Enriched.ASNumber` from `/var/lib/crowdsec/data/GeoLite2-ASN.mmdb` and `GeoLite2-City.mmdb`. The vendor's daily `crowdsec-hubupdate.timer` runs `cscli hub upgrade` without `--force`, and `cscli` 1.7 has no command that re-fetches present-but-stale data files — so mmdbs pin to provision-day snapshots and rot unless refreshed directly.
 
-The role installs `/usr/local/bin/crowdsec-data-refresh.sh` with `crowdsec-data-refresh.service` and `crowdsec-data-refresh.timer` (weekly, `Sat *-*-* 05:00:00` + up to 1h jitter). It runs surgical conditional GETs (`curl -z`) only for parsers in `crowdsec_data_refresh_parsers` (default `[crowdsecurity/geoip-enrich]`, never disturbing tainted hub items), atomically replaces changed files, and reloads CrowdSec only when content changes and `crowdsec -t -error` passes. Note that upstream mirrors can lag too, in which case weekly runs are cheap conditional GETs transferring nothing.
+The role installs `/usr/local/bin/crowdsec-data-refresh.sh` with `crowdsec-data-refresh.service` and `crowdsec-data-refresh.timer` (weekly, `Sat *-*-* 05:00:00` + up to 1h jitter). It runs surgical conditional GETs (`curl -z`) only for parsers in `crowdsec_data_refresh_parsers` (default `[crowdsecurity/geoip-enrich]`, never disturbing tainted hub items), atomically replaces changed files, and reloads CrowdSec only when content changes and `crowdsec -t -error` passes. Note that upstream mirrors can lag too, in which case weekly runs are cheap conditional GETs transferring nothing. `crowdsec_data_refresh_enabled: false` stops and disables the timer on the next `bay provision <env> --tags crowdsec`.
 
 ```bash
 sudo systemctl start crowdsec-data-refresh.service   # run manually
@@ -114,8 +126,8 @@ systemctl list-timers crowdsec-data-refresh.timer    # next scheduled run
 
 ## IP management
 
-- **Parser whitelist (`ip_whitelist`):** Prevents CrowdSec from creating **local** decisions for listed ranges. The role default is `127.0.0.0/8` only; the example fleet sets `vpn_allowed_ips` + `127.0.0.0/8`. Does **not** stop CAPI decisions — use `crowdsec_trusted_ips` for that.
-- **Manual bans (`ip_blocklist`):** Permanently bans listed IPs/CIDRs (`crowdsec_ip_blocklist_duration`, default `87600h`). `crowdsec_nftables_blocklist: true` deploys an nftables interval set for CIDR ranges (working around a CrowdSec firewall bouncer bug where sets lack the `interval` flag).
+- **Parser whitelist (`ip_whitelist`):** Prevents CrowdSec from creating **local** decisions for listed ranges. The role default is `127.0.0.0/8` only; the example fleet sets `vpn_allowed_ips` + `127.0.0.0/8`. Does **not** stop CAPI decisions; use `crowdsec_trusted_ips` for that.
+- **Manual bans (`ip_blocklist`):** Permanently bans listed IPs/CIDRs, IPv4 and IPv6 (`crowdsec_ip_blocklist_duration`, default `87600h`). The role stops before any change when an entry is not an IP or a CIDR, and `nft -c` checks the rendered file before it is written. `crowdsec_nftables_blocklist: true` deploys an nftables interval set for CIDR ranges (working around a CrowdSec firewall bouncer bug where sets lack the `interval` flag).
 
 See [`../roles/crowdsec/defaults/main.yml`](../roles/crowdsec/defaults/main.yml) for variable defaults (and [`../roles/crowdsec_allowlist/tasks/main.yml`](../roles/crowdsec_allowlist/tasks/main.yml) for automatic inventory peer allowlisting). Server-side `cscli` commands:
 

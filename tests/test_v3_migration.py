@@ -722,10 +722,15 @@ def test_bayd_role_structure_and_defaults() -> None:
     assert defaults["bayd_authorized_signers"] == {}
 
     tasks = yaml.safe_load((ROLE_DIR / "tasks" / "main.yml").read_text(encoding="utf-8"))
-    assert isinstance(tasks, list) and len(tasks) == 2
+    assert isinstance(tasks, list) and len(tasks) == 4
 
-    enable_block = tasks[0]
-    rollback_block = tasks[1]
+    enable_block, flush, confirm_block, rollback_block = tasks
+    # The restart runs, bayd answers, and only then the package marker is written.
+    assert flush["ansible.builtin.meta"] == "flush_handlers"
+    assert confirm_block["when"] == "bayd_enabled | bool"
+    wait, marker = confirm_block["block"]
+    assert wait["ansible.builtin.uri"]["url"].endswith("/v1/health")
+    assert marker["ansible.builtin.copy"]["dest"] == "{{ bayd_install_dir }}/.version"
     assert enable_block["when"] == "bayd_enabled | bool"
     assert rollback_block["when"] == "not (bayd_enabled | bool)"
 

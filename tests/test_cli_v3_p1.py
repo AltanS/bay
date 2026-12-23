@@ -207,9 +207,10 @@ def test_import_json_error_and_validate_local_json(tmp_path: Path) -> None:
     (fleet_dir / "group_vars" / "all" / "main.yml").write_text("stack_name: teststack\n")
     r_val = runner.invoke(app, ["--fleet", str(fleet_dir), "validate", "--json"])
     doc = json.loads(r_val.stdout)
-    assert doc["ok"] is True
+    assert doc["ok"] is False
     assert doc["command"] == "validate"
     assert "passed" in doc["data"]
+    assert doc["data"]["failed"]
 
 
 # ── 2. Cached JSON Schema validators ────────────────────────────────────────

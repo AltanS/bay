@@ -40,6 +40,8 @@
 #   5. Email addresses (allowlist + systemd instance-name exclusion)
 #   6. Tracked junk (git ls-files denylist — .pyc, __pycache__/, .retry,
 #      .env, .swp/.swo, *~, .DS_Store)
+#   7. File NAMES (every section above, run over the tracked file list — a
+#      client name in a path is published just like one in a file)
 #
 # `vendor/` is excluded ONLY from 3(b)/3(c) (entropy/hex) — vendored
 # third-party content is where a legitimate high-entropy or hex blob lives,
@@ -52,35 +54,90 @@
 # working tree, e.g. `bash scripts/leak-scan.sh HEAD~3`. The pre-push hook
 # uses it to scan every commit it is about to publish — a leak that was
 # introduced and then fixed is still in the history that gets pushed.
+#
+# `bash scripts/leak-scan.sh --stdin <label>` scans the text on stdin instead
+# of a tree. The hook uses it for what a push publishes outside file contents:
+# commit messages, tag messages and author identities.
+#
+# Exit codes: 0 clean, 1 leak found, 2 the scan could not run or could not
+# finish. 2 is NOT clean: a git error looks exactly like "no match" to a
+# pipeline, and this script once printed "clean" for a ref that did not exist.
 set -uo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 
-REF="${1:-}"
-
-# git grep, with the REF spliced in immediately before the `--` pathspec
-# separator. With no REF this is plain `git grep` over the worktree/index.
-ggrep() {
-    if [ -z "$REF" ]; then
-        git grep "$@"
-        return
-    fi
-    local args=() a
-    for a in "$@"; do
-        if [ "$a" = "--" ]; then args+=("$REF"); fi
-        args+=("$a")
-    done
-    git grep "${args[@]}"
+die() {
+    echo "leak-scan: ERROR: $1 — nothing was verified" >&2
+    exit 2
 }
 
-# The tracked-file LIST for section 6. With a REF that is the ref's tree, not
-# the index — same reasoning as ggrep.
-gls() {
-    if [ -z "$REF" ]; then
-        git ls-files
+REF=""
+STDIN_LABEL=""
+if [ "${1:-}" = "--stdin" ]; then
+    STDIN_LABEL="${2:-stdin}"
+elif [ "$#" -gt 0 ]; then
+    # `^{tree}` accepts a commit, a tag or a bare tree, and nothing else. An
+    # EMPTY argument is an unset variable in the caller, not a request to scan
+    # the working tree.
+    REF="$1"
+    git rev-parse --verify --quiet "${REF}^{tree}" >/dev/null \
+        || die "'$REF' is not a commit or tree in this repository"
+fi
+
+SCAN_TMP=$(mktemp -d) || die "mktemp failed"
+trap 'rm -rf "$SCAN_TMP"' EXIT
+# Every git failure lands here. ggrep runs in pipelines and subshells, so it
+# cannot set a variable; the file is checked once, at the end.
+GIT_ERRORS="$SCAN_TMP/git-errors"
+: >"$GIT_ERRORS" || die "cannot write to $SCAN_TMP"
+
+if [ -n "$STDIN_LABEL" ]; then
+    mkdir "$SCAN_TMP/text" && cat >"$SCAN_TMP/text/line" || die "cannot read stdin"
+fi
+
+# git grep, with the REF spliced in immediately before the `--` pathspec
+# separator. With no REF this is plain `git grep` over the worktree/index, or
+# over the stdin text (GIT_DIR is unset there because a hook inherits it).
+#
+# Exit 0 and 1 are "match" and "no match". Anything else is a failed scan. An
+# unreadable object is worse: git prints `error:` and still exits 1. So stderr
+# is recorded too, with LANGUAGE=C to keep the prefixes untranslated.
+ggrep() {
+    local rc=0
+    if [ -n "$STDIN_LABEL" ]; then
+        LANGUAGE=C env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+            git -C "$SCAN_TMP/text" grep --no-index "$@" 2>>"$GIT_ERRORS" || rc=$?
+    elif [ -z "$REF" ]; then
+        LANGUAGE=C git grep "$@" 2>>"$GIT_ERRORS" || rc=$?
     else
-        git ls-tree -r --name-only "$REF"
+        local args=() a
+        for a in "$@"; do
+            if [ "$a" = "--" ]; then args+=("$REF"); fi
+            args+=("$a")
+        done
+        LANGUAGE=C git grep "${args[@]}" 2>>"$GIT_ERRORS" || rc=$?
     fi
+    if [ "$rc" -gt 1 ]; then
+        echo "fatal: git grep exited $rc" >>"$GIT_ERRORS"
+    fi
+    return "$rc"
+}
+
+# The tracked-file LIST for sections 6 and 7. With a REF that is the ref's
+# tree, not the index — same reasoning as ggrep. quotePath=false keeps
+# non-ASCII names readable instead of octal-escaped.
+gls() {
+    local rc=0
+    if [ -z "$REF" ]; then
+        LANGUAGE=C git -c core.quotePath=false ls-files 2>>"$GIT_ERRORS" || rc=$?
+    else
+        LANGUAGE=C git -c core.quotePath=false ls-tree -r --name-only "$REF" \
+            2>>"$GIT_ERRORS" || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+        echo "fatal: listing tracked files exited $rc" >>"$GIT_ERRORS"
+    fi
+    return "$rc"
 }
 
 # When a REF is given, `git grep -n` prefixes each line with `REF:`. Strip it
@@ -113,6 +170,8 @@ status=0
 
 if [ -n "$REF" ]; then
     echo "leak-scan: scanning ref $REF"
+elif [ -n "$STDIN_LABEL" ]; then
+    echo "leak-scan: scanning $STDIN_LABEL"
 fi
 
 fail() {
@@ -153,7 +212,7 @@ pattern=$(IFS='|'; echo "${TERMS[*]}")
 # — it is the clone URL every adopter needs — but a bare `SPRQVNTRS` or a
 # bare account name ANYWHERE ELSE still fails, which is the point.
 REPO_SLUG_RE='(github\.com[:/])?(SPRQVNTRS|AltanS)/(argo|bay)(\.git)?|altans\.github\.io/bay'  # kept-argo: old slug still a leak vector
-hits=$(ggrep -IinE "$pattern" -- "${EXCLUDES[@]}" 2>/dev/null \
+hits=$(ggrep -IinE "$pattern" -- "${EXCLUDES[@]}" \
         | strip_ref \
         | sed -E "s#${REPO_SLUG_RE}##g" \
         | grep -iE "$pattern" \
@@ -188,7 +247,7 @@ ALLOW+='|1\.2\.3\.4|5\.6\.7\.8|9\.8\.7\.6|2\.2\.2\.2|3\.3\.3\.3|999\.'
 ALLOW+='|169\.254\.|192\.0\.0\.|198\.1[89]\.|22[4-9]\.|2[34][0-9]\.|25[0-4]\.'
 ALLOW+='|185\.12\.64\.[12])'
 
-bad_ips=$(ggrep -IhoE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- "${EXCLUDES[@]}" 2>/dev/null \
+bad_ips=$(ggrep -IhoE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- "${EXCLUDES[@]}" \
             | sort -u | grep -vE "$ALLOW" || true)
 
 if [ -n "$bad_ips" ]; then
@@ -216,7 +275,7 @@ IPV6_ALLOW='^::1?$'
 IPV6_ALLOW+='|^f[cd][0-9a-f]{2}:'
 IPV6_ALLOW+='|^fe80:'
 IPV6_ALLOW+='|^2001:0?db8:'
-bad_ipv6=$(ggrep -IihoE '\b([0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b' -- "${EXCLUDES[@]}" 2>/dev/null \
+bad_ipv6=$(ggrep -IihoE '\b([0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b' -- "${EXCLUDES[@]}" \
              | tr 'A-Z' 'a-z' | sort -u | grep -E '::|[a-f]' | grep -viE "($IPV6_ALLOW)" || true)
 
 if [ -n "$bad_ipv6" ]; then
@@ -262,7 +321,7 @@ CRED_PATTERNS+='|\$2[aby]\$[0-9]{2}\$[A-Za-z0-9./]{53}'
 #     real credential hide by sharing a line with the fixture.
 CRED_FIXTURE_LITERALS='-----BEGIN OPENSSH PRIVATE KEY-----'
 
-if hits=$(ggrep -InE "$CRED_PATTERNS" -- "${NO_LOCK[@]}" 2>/dev/null | strip_ref); then
+if hits=$(ggrep -InE "$CRED_PATTERNS" -- "${NO_LOCK[@]}" | strip_ref); then
     hits=$(printf '%s\n' "$hits" \
             | sed -E "s#${CRED_FIXTURE_LITERALS}##g" \
             | grep -E "$CRED_PATTERNS" || true)
@@ -308,7 +367,7 @@ LOWER_ENTROPY_ALLOW+='|^sha256$'
 # the same line is a separate candidate and is still reported.
 LOWER_ENTROPY_ALLOW+='|^kaqs5jwr4rzaug5jlv5cvj9agu8olh4s05clrx5t$'
 
-ent=$(ggrep -IhoE '\b[A-Za-z0-9+/_-]{32,}={0,2}\b' -- "${VENDOR_NO_LOCK[@]}" 2>/dev/null \
+ent=$(ggrep -IhoE '\b[A-Za-z0-9+/_-]{32,}={0,2}\b' -- "${VENDOR_NO_LOCK[@]}" \
         | grep -E '[A-Z]' | grep -E '[a-z]' | grep -E '[0-9]' | sort -u \
         | grep -vE "($ENTROPY_ALLOW)" || true)
 if [ -n "$ent" ]; then
@@ -338,7 +397,7 @@ fi
 #      flood this tier with the image digests and commit SHAs that section (c)
 #      below already handles with a context allowlist.
 LOWER_ENTROPY_MIN_BITS="${LOWER_ENTROPY_MIN_BITS:-3.6}"
-lower_cands=$(ggrep -IhoE '\b[a-z0-9]{32,}\b' -- "${VENDOR_NO_LOCK[@]}" 2>/dev/null \
+lower_cands=$(ggrep -IhoE '\b[a-z0-9]{32,}\b' -- "${VENDOR_NO_LOCK[@]}" \
         | grep -E '[a-z]' | grep -E '[0-9]' | sort -u \
         | grep -vE '^[0-9a-f]+$' \
         | grep -vE "($ENTROPY_ALLOW|$LOWER_ENTROPY_ALLOW)" || true)
@@ -381,10 +440,10 @@ fi
 #     so the digest case is allowlisted by re-checking each candidate's
 #     context (`sha256:<hex>` on the same line) instead of its bare value.
 #
-#     `PRIVATE_ROOTS="<sha>"` and `PUBLIC_ROOTS="<sha>"` in .githooks/pre-push
-#     are the same shape: git commit SHAs, not secrets. So is
-#     `backup_restic_checksum` — a published upstream release digest, pinned so
-#     the download fails closed. All three are allowlisted by context rather
+#     `PRIVATE_ROOTS="<sha>"`, `PUBLIC_ROOTS="<sha>"` and
+#     `METADATA_BASELINE="<sha>"` in .githooks/pre-push are the same shape: git
+#     commit SHAs, not secrets. So is `backup_restic_checksum` — a published upstream release digest, pinned so
+#     the download fails closed. All of them are allowlisted by context rather
 #     than by value: the values change when a pin is bumped, so pinning them
 #     here would rot.
 #     `_FROZEN_SPEC_HASH` is a test freezing one `bay_spec_hash` output, so a
@@ -393,12 +452,17 @@ fi
 #     of public inventory shape, authenticates nothing, and has to be written
 #     literally or the freeze asserts nothing. Allowlisted by that variable
 #     name so the value can be re-frozen without editing this file.
-HEX_CONTEXT_ALLOW='(sha256:|(PRIVATE|PUBLIC)_ROOTS="|backup_restic_checksum: "|_FROZEN_SPEC_HASH = ")'
-hex_raw=$(ggrep -IihoE '\b[0-9a-f]{32,}\b' -- "${VENDOR_NO_LOCK[@]}" 2>/dev/null \
+HEX_CONTEXT_ALLOW='(sha256:|(PRIVATE|PUBLIC)_ROOTS="|METADATA_BASELINE="|backup_restic_checksum: "|_FROZEN_SPEC_HASH = ")'
+hex_raw=$(ggrep -IihoE '\b[0-9a-f]{32,}\b' -- "${VENDOR_NO_LOCK[@]}" \
              | tr 'A-Z' 'a-z' | sort -u || true)
 hex_hits=""
 for hx in $hex_raw; do
-    if ! ggrep -qiE "${HEX_CONTEXT_ALLOW}${hx}\b" -- "${VENDOR_NO_LOCK[@]}" 2>/dev/null; then
+    # Messages quote commit SHAs ("This reverts commit <sha>"). Only an object
+    # that really is a commit here passes, so no wording can shield a secret.
+    if [ -n "$STDIN_LABEL" ] && git cat-file -e "${hx}^{commit}" 2>/dev/null; then
+        continue
+    fi
+    if ! ggrep -qiE "${HEX_CONTEXT_ALLOW}${hx}\b" -- "${VENDOR_NO_LOCK[@]}"; then
         hex_hits="${hex_hits}${hx}"$'\n'
     fi
 done
@@ -452,19 +516,25 @@ ALLOWED_DOMAINS+='|githubusercontent\.com|raw\.githubusercontent\.com'  # public
 ALLOWED_DOMAINS+='|gatus\.io|networkgenomics\.com|jsdelivr\.net'  # Gatus/Mitogen docs, Mermaid CDN for static docs site
 ALLOWED_DOMAINS+='|a\.com|app\.com|b\.com|y\.com|z\.com|test\.com'          # test fixtures
 ALLOWED_DOMAINS+='|blogco\.de|wrong-domain\.com|yourdomain\.com'           # test fixtures / wizard prompt example
+ALLOWED_DOMAINS+='|routers\.shop|via\.eu'          # Traefik label path / geo-routing fixture
+ALLOWED_DOMAINS+='|anthropic\.com'                 # Co-Authored-By trailer in commit messages
 
-# TLDs are split into two tiers. `com|de|net|io|org|dev|ai|me|co|cloud` are
-# unambiguously domain-shaped, so a bare 2-label apex (`example.com`) is
+# TLDs are split into two tiers. `com|de|net|io|org|dev|ai|me|co|cloud` and
+# `ch|uk|xyz|biz|tech` are unambiguously domain-shaped, so a bare 2-label apex (`example.com`) is
 # matched. `sh|app|internal|local` collide constantly with this repo's own
 # filenames (`rebuild.sh`) and Traefik label fragments (`routers.app`), so
 # those still require 3+ labels, same as the original regex — a bare
 # `rebuild.sh` is not flagged, but `evil.rebuild.sh` would be.
-APEX_TLDS='com|de|net|io|org|dev|ai|me|co|cloud'
-CHAIN_TLDS='sh|app|internal|local'
+# `eu|at|fr|nl|shop|store|info` are in the second tier for the same reason
+# (`console.info`, `self.store`). KNOWN LIMIT: a bare 2-label apex at one of
+# those TLDs passes, and so does any TLD not listed here. The denylist in
+# section 1 has to cover known client names.
+APEX_TLDS='com|de|net|io|org|dev|ai|me|co|cloud|ch|uk|xyz|biz|tech'
+CHAIN_TLDS='sh|app|internal|local|eu|at|fr|nl|shop|store|info'
 bad_hosts=$( { ggrep -IihoE "\\b[a-z0-9][a-z0-9-]*(\\.[a-z0-9-]+)*\\.(${APEX_TLDS})\\b" \
-                -- "${NO_LOCK[@]}" 2>/dev/null; \
+                -- "${NO_LOCK[@]}"; \
               ggrep -IihoE "\\b[a-z0-9][a-z0-9-]*(\\.[a-z0-9-]+)+\\.(${CHAIN_TLDS})\\b" \
-                -- "${NO_LOCK[@]}" 2>/dev/null; } \
+                -- "${NO_LOCK[@]}"; } \
               | tr 'A-Z' 'a-z' \
               | sed -E "s/.*\\.([a-z0-9-]+\\.(${APEX_TLDS}|${CHAIN_TLDS}))\$/\\1/" \
               | sort -u | grep -vE "^($ALLOWED_DOMAINS)$" || true)
@@ -485,9 +555,11 @@ SYSTEMD_UNIT_RE='^[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]*\.(service|timer|path|socket|mo
 # RFC 2606 reserves .test, .example, .invalid and .localhost (alongside the
 # example.com/org/net/de domains already excluded above) for documentation —
 # any address at those TLDs is a placeholder, not a real leak.
+# GitHub's noreply addresses and the Co-Authored-By trailer address exist to be
+# published. The user part of a GitHub one is still held to section 1.
 bad_mail=$(ggrep -IhoE '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b' \
-             -- "${NO_LOCK[@]}" 2>/dev/null \
-             | grep -viE '@([a-z0-9-]+\.)*(example|test)\.(com|org|net|de)$|@github\.com$|@([a-z0-9-]+\.)*(test|example|invalid|localhost)$' \
+             -- "${NO_LOCK[@]}" \
+             | grep -viE '@([a-z0-9-]+\.)*(example|test)\.(com|org|net|de)$|@(users\.noreply\.)?github\.com$|^noreply@anthropic\.com$|@([a-z0-9-]+\.)*(test|example|invalid|localhost)$' \
              | grep -vE "$SYSTEMD_UNIT_RE" \
              | sort -u || true)
 if [ -n "$bad_mail" ]; then
@@ -501,20 +573,43 @@ fi
 # only need to be checked against the tracked file LIST, not scanned by
 # content, so this uses `git ls-files` rather than `git grep`.
 JUNK_RE='\.pyc$|(^|/)__pycache__/|\.retry$|(^|/)\.env$|\.swp$|\.swo$|~$|(^|/)\.DS_Store$'
-bad_junk=$(gls | grep -E "$JUNK_RE" || true)
-if [ -n "$bad_junk" ]; then
-    fail "Tracked dev-artifact file found — should not be committed:"
-    echo "$bad_junk" >&2
+if [ -z "$STDIN_LABEL" ]; then
+    names=$(gls || true)
+    bad_junk=$(printf '%s\n' "$names" | grep -E "$JUNK_RE" || true)
+    if [ -n "$bad_junk" ]; then
+        fail "Tracked dev-artifact file found — should not be committed:"
+        echo "$bad_junk" >&2
+    fi
+
+    # ── 7. File names ───────────────────────────────────────────────────────
+    # `git grep` reads contents, never paths. Re-run this script over the list
+    # so that a name is held to exactly the same rules as a line of text.
+    names_rc=0
+    names_out=$(printf '%s\n' "$names" | bash "$SELF" --stdin "file names" 2>&1) || names_rc=$?
+    if [ "$names_rc" -eq 1 ]; then
+        fail "Leak in a tracked file NAME:"
+        printf '%s\n' "$names_out" >&2
+    elif [ "$names_rc" -ne 0 ]; then
+        printf 'fatal: file name scan exited %s\n%s\n' "$names_rc" "$names_out" >>"$GIT_ERRORS"
+    fi
 fi
 
 # A scan of the working tree reads tracked files only. A new untracked file
 # once made a pre-commit scan report "clean", and the release then failed.
 # Say so, but keep the status.
-if [ -z "$REF" ]; then
+if [ -z "$REF" ] && [ -z "$STDIN_LABEL" ]; then
     untracked=$(git ls-files --others --exclude-standard | wc -l | tr -d ' ')
     if [ "$untracked" -gt 0 ]; then
         echo "leak-scan: note: ${untracked} untracked file(s) were not scanned (the scan reads tracked files only); git add them and run again" >&2
     fi
+fi
+
+# A section that git could not run has verified nothing. Leaks found by the
+# sections that did run still win: exit 1 names something to fix.
+if grep -qE '^(fatal|error):' "$GIT_ERRORS"; then
+    echo "leak-scan: ERROR: git failed during the scan — the result is incomplete:" >&2
+    sort -u "$GIT_ERRORS" | head -20 >&2
+    [ "$status" -ne 0 ] || status=2
 fi
 
 if [ "$status" -eq 0 ]; then

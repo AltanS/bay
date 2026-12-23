@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # {{ ansible_managed }}
 # Rebuild and deploy a single service triggered by webhook/systemd
-set -euo pipefail
+# -E: the ERR trap (_deploy_failed) also covers a failure inside a function.
+set -Eeuo pipefail
 {#-
     publish_flags(cfg) — emit `docker run` -p flags for a service's host-port
     binding. Mirrors deploy_stack/templates/_macros.j2:container_base exactly so
@@ -868,6 +869,35 @@ _config_only_source() {
   printf '%s' "${id}"
 }
 
+# ── Aliases of a shared local build ──
+# The services that share this service's build (`services | bay_build_dedup_map`)
+# get their image from the fan-out at the end of a deploy. A push that ends
+# before it (held, config-only, no-input-change) gives them the pushed commit's
+# tag here, else `bay up` stops with "is not on this box" for an alias. Only a
+# tag: no :latest move, no trigger. An alias that has the tag keeps it: its own
+# build made it. A failed tag is a failed push, as in _config_only_push.
+#   $1  the primary's image ref at this commit   $2  the stage of a failure
+#   $3...  the image repos of the aliases (no tag)
+_tag_aliases() {
+  local src="$1" stage="$2" repo out err=""
+  shift 2
+  for repo in "$@"; do
+    if docker image inspect "${repo}:${SHA}" >/dev/null 2>&1; then
+      continue
+    fi
+    if out=$(docker tag "${src}" "${repo}:${SHA}" 2>&1); then
+      _log "alias image ${repo}:${SHA} tagged from ${src}"
+    else
+      err+="${repo}:${SHA}: ${out} "
+    fi
+  done
+  [[ -n "${err}" ]] || return 0
+  _log "push ${SHA} of ${SERVICE}: alias tag failed"
+  _record_failure "${SHA}" "${stage}" "tagging the images of the services that share this build from ${src} failed: $(printf '%s' "${err}" | tail -c 400)"
+  trap - ERR
+  exit 1
+}
+
 # End a config-only or a no-input-change push: no build, no :latest move, no
 # recreate, no alert, the circuit breaker untouched; the trigger was consumed at
 # the start of the run. The code is the previous commit's, so its image also
@@ -912,6 +942,11 @@ _config_only_push() {
       _record_failure "${SHA}" "${stage}" "tagging ${src} as ${repo}:${SHA} failed: $(printf '%s' "${tag_err}" | tail -c 400)"
       exit 1
     fi
+  fi
+  # Only the aliases with the same inputs: for another `watch` this push may
+  # carry code, and the image of the previous commit would hide that.
+  if [[ -n "${ALIAS_IMAGES_SAME_INPUTS[*]:-}" ]]; then
+    _tag_aliases "${repo}:${SHA}" "${stage}" "${ALIAS_IMAGES_SAME_INPUTS[@]}"
   fi
   if [[ "${kind}" == "no-input-change" ]]; then
     echo "[rebuild] [${CORR_ID:-no-corr}] no-input-change push ${SHA}: tagged, run bay up"
@@ -1000,10 +1035,15 @@ _no_input_change_push() {
 # A held build is not a failure. The image stays under its commit tag, `:latest`
 # and the running container are not touched, the circuit breaker is not touched
 # (no _record_failure, no _reset_cb), and the trigger was consumed at the start
-# of the run. One build.held alert says what to do. Always exits 0.
+# of the run. One build.held alert says what to do. Exits 0, except when an
+# alias of the build could not get the commit tag (_tag_aliases, a failure).
 #   $1  the reason _hold_reason printed   $2  the image ref the build left
 _hold_build() {
   local reason="$1" image="$2" todo
+  # A held build is a real build of this commit, so it is every alias's image.
+  if [[ -n "${ALIAS_IMAGES[*]:-}" ]]; then
+    _tag_aliases "${image}" "Alias tag" "${ALIAS_IMAGES[@]}"
+  fi
   trap - ERR
   case "${reason}" in
     "config not checked"*) todo="config not checked, run bay up" ;;
@@ -1078,10 +1118,13 @@ _release_or_fail() {
 #    tailnet address guard for this box's tailnet address (Host spoofing on
 #    the public address would reach its tailnet routers without it);
 #  - a CPU limit above the box's CPU count makes Docker refuse the create
-#    after the old container is gone.
+#    after the old container is gone;
+#  - a missing env file would start the container with no env at all, because
+#    `docker run` reads it through a pipe. bay_reconcile.swap checks its own.
 # A refusal is a failed build: the circuit breaker counts it, build.failed
 # alerts, and the old container keeps running.
-#   NEEDS_TAILNET_GUARD, TAILNET_GUARD_IP, CPUS come from the per-service block.
+#   NEEDS_TAILNET_GUARD, TAILNET_GUARD_IP, CPUS, NEEDS_ENV_FILE come from the
+#   per-service block.
 
 # Exit 0 when the nft table text ($1) has `ip daddr $2 jump tailnet_dst` in
 # chain prerouting and a drop in chain tailnet_dst. Same rule as the filter
@@ -1120,6 +1163,12 @@ _preflight_recreate() {
       trap - ERR
       exit 1
     fi
+  fi
+  if [[ -n "${NEEDS_ENV_FILE:-}" && ! -r "${STACK_DIR}/env/${SERVICE}.env" ]] && ! _can_reconcile_swap; then
+    _log "Env file missing for ${SERVICE}: ${STACK_DIR}/env/${SERVICE}.env; old container kept"
+    _record_failure "${SHA}" "Env file" "${STACK_DIR}/env/${SERVICE}.env is missing, so ${SERVICE} would start without its settings and secrets. Run bay up to write it."
+    trap - ERR
+    exit 1
   fi
   # A live restore holds the clients of its database stopped; a recreate here
   # would start one in the middle. A lock older than 12 hours is from a
@@ -1186,6 +1235,15 @@ _can_reconcile_swap() {
   [[ -f "${STACK_DIR}/.reconcile-specs/${SERVICE}.json" && -d "${RECONCILE_PYTHONPATH}" ]]
 }
 
+# True when the shipped bay_reconcile.swap knows --skip-release. This script can
+# be newer than the package beside it: `bay deploy --tags git_deploy` renders
+# only the script, and an older package refuses an unknown flag.
+_swap_can_skip_release() {
+  local usage
+  usage=$(PYTHONPATH="${RECONCILE_PYTHONPATH}" python3 -m bay_reconcile.swap --help 2>/dev/null || true)
+  [[ "${usage}" == *"--skip-release"* ]]
+}
+
 _reconcile_swap() {
   local target_image="$1"
   local swap_args=(
@@ -1201,6 +1259,16 @@ _reconcile_swap() {
       --log-flush-timeout "${LOG_FLUSH_LIMIT}"
       --log-flush-systemctl "${LOG_ARCHIVE_SYSTEMCTL}"
     )
+  fi
+  # A rollback starts the previous image. Its release command must not run: the
+  # database already has the changes of the newer release, and the failed
+  # container is gone, so a release that fails here leaves no container at all.
+  if [[ "${_IN_ROLLBACK:-0}" -eq 1 ]]; then
+    if _swap_can_skip_release; then
+      swap_args+=(--skip-release)
+    elif declare -F _run_release >/dev/null; then
+      _log "the bay_reconcile package on this box has no --skip-release: the rollback runs the release command of ${SERVICE}; run bay deploy ${RECEIPT_ENV}"
+    fi
   fi
   _LOG_OLD_ID=$(docker inspect --format '{% raw %}{{.Id}}{% endraw %}' "${SERVICE}" 2>/dev/null || true)
   PYTHONPATH="${RECONCILE_PYTHONPATH}" python3 -m bay_reconcile.swap "${swap_args[@]}"
@@ -1251,6 +1319,8 @@ _stamp_receipt() {
 # The same image: the pushed commit. Another image: one log line, and the
 # started image's own commit label, or no commit when it has none; never the
 # pushed commit, and no failed-build record for it.
+# _PULLED_OTHER (pull path only): the promoted image is itself another commit
+# than the one the trigger names. Then that commit counts, not the trigger's.
 # Sets STARTED_ID, STARTED_COMMIT, STARTED_REF (the receipt's image) and
 # STARTED_FAILED_TAG (the commit tag a failed health check untags).
 #   $1  container   $2  the promoted image ID   $3  the pushed commit (may be empty)
@@ -1263,6 +1333,11 @@ _started_commit() {
     STARTED_COMMIT="$3"
     STARTED_REF="${4:-$5}"
     STARTED_FAILED_TAG="${3:+$4}"
+    if [[ -n "${_PULLED_OTHER:-}" ]]; then
+      STARTED_COMMIT="${_PULLED_OTHER:0:12}"
+      STARTED_REF="$5"
+      STARTED_FAILED_TAG=""
+    fi
     return 0
   fi
   STARTED_COMMIT=""
@@ -1277,25 +1352,47 @@ _started_commit() {
   return 0
 }
 
+# "<Running> <Restarting> <RestartCount>" of a container, read in one call so
+# the three belong to one moment. In a restart loop Docker reports Running=true
+# and Restarting=true together, so Running alone never shows the loop. A
+# container Docker cannot find reads as "false false 0".
+_run_state() {
+  local out running restarting restarts
+  out=$(docker inspect --format '{% raw %}{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}{% endraw %}' "$1" 2>/dev/null || true)
+  read -r running restarting restarts <<<"${out}"
+  [[ "${restarts}" =~ ^[0-9]+$ ]] || restarts=0
+  printf '%s %s %s\n' "${running:-false}" "${restarting:-false}" "${restarts}"
+}
+
 # Poll container health after restart. Returns 0 if healthy, 1 if failed.
 # For containers with HEALTHCHECK: waits for healthy/unhealthy status.
 # For containers without: polls State.Running repeatedly to catch crash loops.
+# Both kinds fail when the container restarts: State.Restarting is true, or
+# RestartCount is above the first read. That also holds at the timeout, where a
+# container that is only slow ("starting") still passes.
 # Consecutive-unhealthy guard: requires 2 consecutive unhealthy reads before
 # returning 1. A single unhealthy read during Docker's StartPeriod window
 # may be a transient inspect race (Docker 29.x quirk) — one extra read with
 # a 2s gap is enough to distinguish a real failure from a race condition.
 _wait_healthy() {
   local name="$1" timeout="${2:-${HEALTH_CHECK_TIMEOUT}}"
-  local deadline running health checks=0 unhealthy_count=0
+  local deadline running restarting restarts first_restarts health checks=0 unhealthy_count=0
   deadline=$(( $(date +%s) + timeout ))
+
+  # The first read, before the settle time: a crash in those 2 s counts too.
+  read -r running restarting first_restarts <<<"$(_run_state "$name")"
 
   # Initial settle time
   sleep 2
 
   while [[ $(date +%s) -lt $deadline ]]; do
-    running=$(docker inspect --format '{% raw %}{{.State.Running}}{% endraw %}' "$name" 2>/dev/null || echo "false")
+    read -r running restarting restarts <<<"$(_run_state "$name")"
     if [[ "$running" != "true" ]]; then
       _log "Container ${name} is not running (exited or crashed)"
+      return 1
+    fi
+    if [[ "$restarting" == "true" || $restarts -gt $first_restarts ]]; then
+      _log "Container ${name} is in a restart loop (${restarts} restarts)"
       return 1
     fi
 
@@ -1335,7 +1432,11 @@ _wait_healthy() {
   done
 
   # Timeout — check final state
-  running=$(docker inspect --format '{% raw %}{{.State.Running}}{% endraw %}' "$name" 2>/dev/null || echo "false")
+  read -r running restarting restarts <<<"$(_run_state "$name")"
+  if [[ "$restarting" == "true" || $restarts -gt $first_restarts ]]; then
+    _log "Container ${name} is in a restart loop (${restarts} restarts) after ${timeout}s"
+    return 1
+  fi
   if [[ "$running" == "true" ]]; then
     health=$(docker inspect --format '{% raw %}{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}{% endraw %}' "$name" 2>/dev/null || echo "unknown")
     if [[ "$health" == "starting" || "$health" == "none" ]]; then
@@ -1440,7 +1541,13 @@ _handle_rollback() {
   exit 1
 }
 
+# The ERR trap. `set -E` passes it to functions, so a failed `docker run` in
+# _run_container is reported too, and also into every $(...), pipe and
+# background job. A failure in there is often expected (`x=$(cmd || true)`), and
+# when it is not, the command around it fails in the main shell and fires the
+# trap there. So only the main shell counts: one failure, one record.
 _deploy_failed() {
+  (( BASH_SUBSHELL == 0 )) || return 0
   _record_failure "${SHA}" "Webhook deploy"
 }
 trap '_deploy_failed' ERR
@@ -1584,6 +1691,7 @@ _log "Starting rebuild for ${SERVICE} at $(date -Iseconds)"
   NEEDS_TAILNET_GUARD="{{ '1' if svc.tailnet_domains | default([]) else '' }}"
   TAILNET_GUARD_IP="{{ dq(_tailnet_guard_ip) if svc.tailnet_domains | default([]) else '' }}"
   CPUS="{{ dq(svc.cpus) if svc.cpus is defined else '' }}"
+  NEEDS_ENV_FILE="{{ '1' if svc.env is defined or svc.database is defined else '' }}"
 {% if strategy == 'remote' and svc.image is defined %}
   IMAGE_REF="{{ dq(svc.image) }}"
   IMAGE_REPO="{{ dq(svc.image | regex_replace(':.*$', '')) }}"
@@ -1633,6 +1741,27 @@ _log "Starting rebuild for ${SERVICE} at $(date -Iseconds)"
 {% endif %}
   # The services that share this checkout (local builds: one per repo and branch).
   CHECKOUT_SERVICES=({% for s in _checkout %}"{{ dq(s) }}"{% if not loop.last %} {% endif %}{% endfor %})
+{#
+  The aliases of this local build, the same ones as the fan-out at the end.
+  bay_build_dedup_map does not look at `watch`, `ignore` or the bay.toml, so
+  _alias_same holds the aliases for which "this push changes no input" is as
+  true as for the primary. `shared_from` copies the build, so it always is one.
+#}
+{% set _alias_all = [] %}
+{% set _alias_same = [] %}
+{% if _dedup[svc_name].primary %}
+{% for _other in _checkout if _other in git_deploy_services and _dedup[_other].primary_svc == svc_name and not _dedup[_other].primary %}
+{% set _ob = services[_other].build %}
+{% set _ = _alias_all.append(git_deploy_image_prefix ~ '-' ~ _other) %}
+{% if (_ob.paths | default({})) == _paths and (_ob.bay_toml_path | default('')) == (build.bay_toml_path | default('')) and (_ob.bay_toml_files | default([])) == (build.bay_toml_files | default([])) %}
+{% set _ = _alias_same.append(git_deploy_image_prefix ~ '-' ~ _other) %}
+{% endif %}
+{% endfor %}
+{% endif %}
+  # Image repos of the services that share this build (_tag_aliases): all of
+  # them, and those whose build inputs are the same as this service's.
+  ALIAS_IMAGES=({% for i in _alias_all %}"{{ dq(i) }}"{% if not loop.last %} {% endif %}{% endfor %})
+  ALIAS_IMAGES_SAME_INPUTS=({% for i in _alias_same %}"{{ dq(i) }}"{% if not loop.last %} {% endif %}{% endfor %})
 {#
   The command string below (FETCH_CMD) is handed to `eval`, so every consumer
   value in them is referenced as an ESCAPED parameter expansion — `\"\${BRANCH}\"`
@@ -1703,6 +1832,7 @@ _log "Starting rebuild for ${SERVICE} at $(date -Iseconds)"
   NEEDS_TAILNET_GUARD="{{ '1' if svc.tailnet_domains | default([]) else '' }}"
   TAILNET_GUARD_IP="{{ dq(_tailnet_guard_ip) if svc.tailnet_domains | default([]) else '' }}"
   CPUS="{{ dq(svc.cpus) if svc.cpus is defined else '' }}"
+  NEEDS_ENV_FILE="{{ '1' if svc.env is defined or svc.database is defined else '' }}"
   IMAGE_REF="{{ svc.image }}"
   IMAGE_REPO="{{ svc.image | regex_replace(':.*$', '') }}"
   IMAGE_NAME=""
@@ -1716,6 +1846,8 @@ _log "Starting rebuild for ${SERVICE} at $(date -Iseconds)"
   SHARED_TOML_PATHS=()
   INPUT_ARGS=()
   CHECKOUT_SERVICES=()
+  ALIAS_IMAGES=()
+  ALIAS_IMAGES_SAME_INPUTS=()
   PRIMARY_IMAGE=""
   BUILD_ARGS=()
   declare -A BUILD_SECRETS=()
@@ -1735,6 +1867,12 @@ fi
   exec-form ENTRYPOINT ["node"] would make `sh -c ...` into `node sh -c ...`).
   Same network, env file and mounts as the container, no ports, no Traefik labels,
   label com.bay.release-of (never bay.managed). `timeout` exits 124 past the limit.
+
+  --env-file, here and in the two _run_container blocks: env.j2 doubles every `$`
+  for Docker Compose, and bay_reconcile undoes that. `docker run` takes the value
+  as it is, so it reads the file through sed. A pipe: no secret goes to disk. A
+  missing file would be an empty env then, not an error: _preflight_recreate
+  refuses it first (NEEDS_ENV_FILE).
 #}
 {% for svc_name in git_deploy_rebuild_services if services[svc_name].release is defined %}
 {% set svc = services[svc_name] %}
@@ -1749,7 +1887,7 @@ if [[ "${SERVICE}" == '{{ svc_name }}' ]]; then
       --network "{{ traefik_docker_network | default('services') }}" \
 {% endif %}
 {% if svc.env is defined or svc.database is defined %}
-      --env-file "${STACK_DIR}/env/{{ svc_name }}.env" \
+      --env-file <(sed 's/\$\$/$/g' "${STACK_DIR}/env/{{ svc_name }}.env") \
 {% endif %}
 {% for vol in svc.volumes | default([]) | bay_prefix_volumes(stack_name | default('bay')) %}
       -v "{{ vol }}" \
@@ -1815,7 +1953,9 @@ fi
 # buildx_buildkit_argo-builder0 container concurrently and OOM-kill it.  # kept-argo: live buildx builder name on hosts, migrate separately
 # fd-based flock here means the kernel releases the lock on process exit
 # (no stale-lockfile cleanup needed). A 1-hour timeout bounds deadlocks if
-# any single build legitimately hangs that long.
+# any single build legitimately hangs that long. The wait has its own share of
+# the unit's TimeoutStartSec (bay-build@.service): a push that queues here still
+# has the full build time after it.
 #
 # Held until exit, so it also spans the :latest promotion and the container
 # start: bay_reconcile.codepin (bay up, bay rollback) takes this same lock
@@ -1865,9 +2005,27 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
     trap - ERR
     exit 1
   fi
-  # Keep the pulled image under its commit tag too, for `bay rollback --to`.
-  [[ -z "${EXPECTED_REVISION}" ]] \
-    || docker tag "${IMAGE_REF}" "${IMAGE_REPO}:${EXPECTED_REVISION}" 2>/dev/null || true
+  # Keep the pulled image under its commit tag too, for `bay rollback --to`. The
+  # moving tag can already hold a newer build than the one this trigger names:
+  # that image must not get this commit's tag, or a later rollback to the commit
+  # deploys other code. So the image's own revision label decides. An image from
+  # before the label (nothing to compare) is tagged as announced.
+  #   _PULLED_TAG    <repo>:<revision>, set only when the tag was made
+  #   _PULLED_OTHER  the commit the image names, set only when it is another one
+  _PULLED_TAG=""
+  _PULLED_OTHER=""
+  if [[ -n "${EXPECTED_REVISION}" ]]; then
+    # The whole JSON, not --format: see _config_only_source.
+    _PULLED_REV=$(docker image inspect "${IMAGE_REF}" 2>/dev/null \
+      | jq -r '.[0].Config.Labels // {} | .["org.opencontainers.image.revision"] // ""' 2>/dev/null || true)
+    if [[ -n "${_PULLED_REV}" && "${_PULLED_REV}" != "${EXPECTED_REVISION}" ]] \
+       && ! _same_commit "${_PULLED_REV}" "${EXPECTED_REVISION}"; then
+      _PULLED_OTHER="${_PULLED_REV}"
+      _log "${IMAGE_REF} holds ${_PULLED_REV}, not the announced ${EXPECTED_REVISION}: not tagged as ${EXPECTED_REVISION}"
+    elif docker tag "${IMAGE_REF}" "${IMAGE_REPO}:${EXPECTED_REVISION}" 2>/dev/null; then
+      _PULLED_TAG="${IMAGE_REPO}:${EXPECTED_REVISION}"
+    fi
+  fi
 
   # Tag running container's image as :previous for rollback, unless it is the
   # image just pulled (a re-pull of the running commit): then :previous stays.
@@ -1885,7 +2043,8 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
     _LIVE_STATE=$(docker inspect --type container --format '{% raw %}{{.State.Running}} {{.State.Restarting}}{% endraw %}' "${SERVICE}" 2>/dev/null || true)
     if [[ "${_LIVE_STATE}" == "true false" ]]; then
       _SAME_ID="${_PULLED_ID#sha256:}"
-      _log "Pull signal for ${IMAGE_REF}: ${SERVICE} already runs this image (${_SAME_ID:0:12}${EXPECTED_REVISION:+ as ${EXPECTED_REVISION}}); container left alone"
+      _SAME_AS="${_PULLED_OTHER:-${EXPECTED_REVISION}}"
+      _log "Pull signal for ${IMAGE_REF}: ${SERVICE} already runs this image (${_SAME_ID:0:12}${_SAME_AS:+ as ${_SAME_AS}}); container left alone"
       _started_commit "${SERVICE}" "${_PULLED_ID}" "${EXPECTED_REVISION}" \
         "${EXPECTED_REVISION:+${IMAGE_REPO}:${EXPECTED_REVISION}}" "${IMAGE_REF}"
       _stamp_receipt "${SERVICE}" "${STARTED_COMMIT}" "${STARTED_REF}"
@@ -1969,7 +2128,7 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
         _reconcile_swap "${IMAGE_REF}"
         return $?
       fi
-      _reconcile_swap_or_fail "${IMAGE_REF}" "${_PREV_DIGEST}" "${EXPECTED_REVISION:+${IMAGE_REPO}:${EXPECTED_REVISION}}"
+      _reconcile_swap_or_fail "${IMAGE_REF}" "${_PREV_DIGEST}" "${_PULLED_TAG}"
       return 0
     fi
     docker {{ 'create' if _egress_nets else 'run -d' }} \
@@ -1982,7 +2141,7 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
       --network "{{ traefik_docker_network | default('services') }}" \
 {% endif %}
 {% if svc.env is defined or svc.database is defined %}
-      --env-file "${STACK_DIR}/env/{{ svc_name }}.env" \
+      --env-file <(sed 's/\$\$/$/g' "${STACK_DIR}/env/{{ svc_name }}.env") \
 {% endif %}
 {{ publish_flags(svc) -}}
 {% for vol in svc.volumes | default([]) | bay_prefix_volumes(stack_name | default('bay')) %}
@@ -2004,13 +2163,13 @@ if [[ "${PULL_SIGNAL}" -eq 1 && -n "${IMAGE_REF}" ]]; then
       --dns "{{ resolver }}" \
 {% endfor %}
 {% for k, v in (svc | bay_traefik_labels(svc_name, _tc)).items() %}
-      -l '{{ k }}={{ v }}' \
+      -l {{ (k ~ '=' ~ v) | quote }} \
 {% endfor %}
       -l 'bay.managed=true' \
       -l 'bay.stack={{ stack_name }}' \
 {% set _wt_labels = (svc['update'] | default('monitor')) | bay_watchtower_labels(watchtower_enabled | default(false)) %}
 {% for k, v in _wt_labels.items() %}
-      -l '{{ k }}={{ v }}' \
+      -l {{ (k ~ '=' ~ v) | quote }} \
 {% endfor %}
       "${EXTRA_LABELS[@]}" \
       "${IMAGE_REF}"{{ ' ' ~ svc.command if svc.command is defined else '' }}{{ ' || return 1' if _egress_nets else '' }}
@@ -2118,24 +2277,38 @@ BAY_PUSH_RETRY_PATTERN='blob upload invalid|unexpected EOF|status code 499|statu
 # Seconds to sleep before each extra attempt (overridable for tests).
 BAY_PUSH_RETRY_DELAYS="${BAY_PUSH_RETRY_DELAYS:-15 45}"
 
+# Seconds one `docker buildx build` may take (git_deploy_build_timeout). The unit
+# allows this plus the build lock wait, so a hung build ends here, with an alert
+# that says so, and not in a kill by systemd.
+BUILD_TIMEOUT={{ git_deploy_build_timeout | default(1200) | int }}
+# 1 when the last build ended because of BUILD_TIMEOUT.
+BUILD_TIMED_OUT=""
+
 # Run one build attempt; on a transient push failure re-run it on the SAME
-# builder, once per delay in BAY_PUSH_RETRY_DELAYS.
+# builder, once per delay in BAY_PUSH_RETRY_DELAYS. A build that ran into its
+# time limit is not tried again (BUILD_TIMED_OUT).
 #   $1  build function   $2  builder name
 # The failure text is read from ${BUILD_OUTPUT}, which each attempt overwrites.
 _build_with_push_retry() {
-  local build_fn="$1" builder="$2" delay attempt=1
-  if "${build_fn}" "${builder}"; then
-    return 0
-  fi
-  for delay in ${BAY_PUSH_RETRY_DELAYS}; do
-    if [[ -z "${BUILD_OUTPUT:-}" ]] || ! grep -Eq "${BAY_PUSH_RETRY_PATTERN}" "${BUILD_OUTPUT}" 2>/dev/null; then
+  local build_fn="$1" builder="$2" delay attempt=1 rc start
+  for delay in "" ${BAY_PUSH_RETRY_DELAYS}; do
+    if [[ -n "${delay}" ]]; then
+      attempt=$(( attempt + 1 ))
+      _log "Transient registry push error on builder ${builder}; retry ${attempt} in ${delay}s"
+      sleep "${delay}"
+    fi
+    rc=0
+    start=${EPOCHSECONDS}
+    "${build_fn}" "${builder}" || rc=$?
+    [[ ${rc} -ne 0 ]] || return 0
+    # `timeout` exits 124, or 137 when the client ignored the TERM and got KILL.
+    if [[ ${rc} -eq 124 ]] || [[ ${rc} -eq 137 && $(( EPOCHSECONDS - start )) -ge ${BUILD_TIMEOUT:-1200} ]]; then
+      BUILD_TIMED_OUT=1
+      _log "Build of ${SERVICE} on builder ${builder} timed out after ${BUILD_TIMEOUT:-1200}s"
       return 1
     fi
-    attempt=$(( attempt + 1 ))
-    _log "Transient registry push error on builder ${builder}; retry ${attempt} in ${delay}s"
-    sleep "${delay}"
-    if "${build_fn}" "${builder}"; then
-      return 0
+    if [[ -z "${BUILD_OUTPUT:-}" ]] || ! grep -Eq "${BAY_PUSH_RETRY_PATTERN}" "${BUILD_OUTPUT}" 2>/dev/null; then
+      return 1
     fi
   done
   return 1
@@ -2147,9 +2320,10 @@ _build_with_push_retry() {
 #   - remote now unreachable: send build.remote_fallback and retry ONCE on the
 #     local builder;
 #   - remote still answers: the failure is the build's own, so no retry.
-# A failure on the local builder is never retried. Only the last attempt's
-# status reaches the caller, and only the caller calls _record_failure, so a
-# fallback is never counted against the circuit breaker. A probe that picks
+# A failure on the local builder is never retried, and neither is a build that
+# ran into its time limit: the retry would need that time again. Only the last
+# attempt's status reaches the caller, and only the caller calls _record_failure,
+# so a fallback is never counted against the circuit breaker. A probe that picks
 # the local builder before the build is silent: just the builder= line.
 _build_with_fallback() {
   local build_fn="$1"
@@ -2159,7 +2333,7 @@ _build_with_fallback() {
   if _build_with_push_retry "${build_fn}" "${builder}"; then
     return 0
   fi
-  if [[ "${builder}" != "${REMOTE_BUILDER}" ]]; then
+  if [[ "${builder}" != "${REMOTE_BUILDER}" || -n "${BUILD_TIMED_OUT:-}" ]]; then
     return 1
   fi
   reprobe=$(_select_builder)
@@ -2273,7 +2447,7 @@ if [[ "${BUILD_STRATEGY}" == "remote" ]]; then
     # $1 = builder. Each attempt overwrites BUILD_OUTPUT, so the failure tail
     # below always comes from the last attempt.
     _remote_buildx() {
-      docker buildx build \
+      timeout --kill-after=30 {{ git_deploy_build_timeout | default(1200) | int }} docker buildx build \
         --builder "$1" \
         --provenance=false \
         --push \
@@ -2291,7 +2465,7 @@ if [[ "${BUILD_STRATEGY}" == "remote" ]]; then
         "${CONTEXT}" 2>&1 | tee "${BUILD_OUTPUT}"
     }
     if ! _build_with_fallback _remote_buildx; then
-      TAIL_OUTPUT=$(tail -c 500 "${BUILD_OUTPUT}")
+      TAIL_OUTPUT="${BUILD_TIMED_OUT:+timed out after ${BUILD_TIMEOUT}s: }$(tail -c 500 "${BUILD_OUTPUT}")"
       _record_failure "${SHA}" "Remote build" "${TAIL_OUTPUT}"
       rm -f "${BUILD_OUTPUT}"
       # Clean up secret temp files
@@ -2382,7 +2556,7 @@ if [[ "${BUILD_STRATEGY}" == "remote" ]]; then
   # restarts all local containers using it.
   # Uses associative arrays for image->region mapping, computed from all
   # services sharing each built image across all regions.
-{% set _image_region_map = services | bay_image_region_map(git_deploy_rebuild_services) %}
+{% set _image_region_map = services | bay_image_region_map(git_deploy_rebuild_services, git_deploy_build_strategy | default('local')) %}
 {% set _peer_urls = git_deploy_peer_webhook_urls | default({}) %}
 {% if _image_region_map and _peer_urls %}
   # Image-to-region mapping (computed at deploy time)
@@ -2525,7 +2699,7 @@ else
   BUILD_OUTPUT=$(mktemp)
   # $1 = builder. See _remote_buildx above for the BUILD_OUTPUT contract.
   _local_buildx() {
-    docker buildx build \
+    timeout --kill-after=30 {{ git_deploy_build_timeout | default(1200) | int }} docker buildx build \
       --builder "$1" \
       --load \
       -t "${IMAGE_NAME}:${SHA}" \
@@ -2537,7 +2711,7 @@ else
       "${CONTEXT}" 2>&1 | tee "${BUILD_OUTPUT}"
   }
   if ! _build_with_fallback _local_buildx; then
-    TAIL_OUTPUT=$(tail -c 500 "${BUILD_OUTPUT}")
+    TAIL_OUTPUT="${BUILD_TIMED_OUT:+timed out after ${BUILD_TIMEOUT}s: }$(tail -c 500 "${BUILD_OUTPUT}")"
     _record_failure "${SHA}" "Build" "${TAIL_OUTPUT}"
     rm -f "${BUILD_OUTPUT}"
     # Clean up secret temp files on failure
@@ -2576,6 +2750,10 @@ if ! _can_reconcile_swap; then
 fi
 
 # ── The push may deploy: move :latest to this commit ──
+# The image :latest named before. A failed swap puts :latest back on it, by ID:
+# `:previous` is an older build after a rebuild of the running commit
+# (_promote_latest leaves it alone then). Empty on a first build.
+_LATEST_BEFORE=$(docker image inspect --format '{% raw %}{{.Id}}{% endraw %}' "${IMAGE_NAME}:latest" 2>/dev/null || true)
 _promote_latest "${IMAGE_NAME}" "${SHA}"
 # The image :latest names now; _started_commit compares it with what started.
 _PROMOTED_ID=$(docker image inspect --format '{% raw %}{{.Id}}{% endraw %}' "${IMAGE_NAME}:latest" 2>/dev/null || true)
@@ -2634,7 +2812,7 @@ fi
         _reconcile_swap "${IMAGE_NAME}:latest"
         return $?
       fi
-      _reconcile_swap_or_fail "${IMAGE_NAME}:latest" "${IMAGE_NAME}:previous" "${IMAGE_NAME}:${SHA}"
+      _reconcile_swap_or_fail "${IMAGE_NAME}:latest" "${_LATEST_BEFORE}" "${IMAGE_NAME}:${SHA}"
       return 0
     fi
     docker {{ 'create' if _egress_nets else 'run -d' }} \
@@ -2647,7 +2825,7 @@ fi
       --network "{{ traefik_docker_network | default('services') }}" \
 {% endif %}
 {% if svc.env is defined or svc.database is defined %}
-      --env-file "${STACK_DIR}/env/{{ svc_name }}.env" \
+      --env-file <(sed 's/\$\$/$/g' "${STACK_DIR}/env/{{ svc_name }}.env") \
 {% endif %}
 {{ publish_flags(svc) -}}
 {% for vol in svc.volumes | default([]) | bay_prefix_volumes(stack_name | default('bay')) %}
@@ -2669,13 +2847,13 @@ fi
       --dns "{{ resolver }}" \
 {% endfor %}
 {% for k, v in (svc | bay_traefik_labels(svc_name, _tc)).items() %}
-      -l '{{ k }}={{ v }}' \
+      -l {{ (k ~ '=' ~ v) | quote }} \
 {% endfor %}
       -l 'bay.managed=true' \
       -l 'bay.stack={{ stack_name }}' \
 {% set _wt_labels = (svc['update'] | default('monitor')) | bay_watchtower_labels(watchtower_enabled | default(false)) %}
 {% for k, v in _wt_labels.items() %}
-      -l '{{ k }}={{ v }}' \
+      -l {{ (k ~ '=' ~ v) | quote }} \
 {% endfor %}
       "${EXTRA_LABELS[@]}" \
       "${IMAGE_NAME}:latest"{{ ' ' ~ svc.command if svc.command is defined else '' }}{{ ' || return 1' if _egress_nets else '' }}

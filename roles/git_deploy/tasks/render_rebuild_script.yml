@@ -50,6 +50,9 @@
         dest: "{{ stack_dir }}/bin/rebuild.sh"
         owner: "{{ app_user }}"
         mode: "0700"
+        # One rebuild.sh serves every service of the box: a render that is not
+        # valid bash must not replace the one that works.
+        validate: bash -n %s
       no_log: true
 
     # The git credential helper of each remote-strategy build, on the build

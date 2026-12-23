@@ -16,7 +16,9 @@ EnvironmentFile=-/etc/bay/bayd.env
 ExecStart={{ bayd_python_bin | default('/usr/bin/python3') }} -m bayd --config /etc/bay/bayd.toml
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=10
+# Above bayd's shutdown_grace_seconds (900): a stop waits for a running apply
+# instead of a SIGKILL in the middle of it.
+TimeoutStopSec=960
 SuccessExitStatus=143
 NoNewPrivileges=true
 PrivateTmp=true

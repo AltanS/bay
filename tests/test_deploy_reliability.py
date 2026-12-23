@@ -163,7 +163,9 @@ class TestRevision:
         pulled_img: str = "sha256:bbb",
     ):
         m = re.search(
-            r"  if \[\[ -n \"\$\{EXPECTED_REVISION\}\" \]\]; then.*?\n  fi\n", rendered, re.DOTALL
+            r"  if \[\[ -n \"\$\{EXPECTED_REVISION\}\" \]\]; then\n    _live_rev=.*?\n  fi\n",
+            rendered,
+            re.DOTALL,
         )
         assert m, "revision check block not found"
         script = f"""set -uo pipefail

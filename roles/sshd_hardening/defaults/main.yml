@@ -11,3 +11,12 @@ sshd_hardening_max_startups: "10:30:60"
 
 # LoginGraceTime: seconds allowed for authentication before disconnect
 sshd_hardening_login_grace_time: "30"
+
+# Who may log in, and how. geerlingguy.security writes the same values into the
+# main sshd_config, but sshd uses the first value it reads, and a cloud image
+# can ship a drop-in that comes first. So this role writes them again into
+# sshd_config.d/00-bay-hardening.conf, and checks what sshd really uses.
+# The values follow the security_ssh_* variables: change those, not these.
+sshd_hardening_password_authentication: "{{ security_ssh_password_authentication | default('no') }}"
+sshd_hardening_kbd_interactive_authentication: "{{ security_ssh_challenge_response_auth | default('no') }}"
+sshd_hardening_permit_root_login: "{{ security_ssh_permit_root_login | default('no') }}"

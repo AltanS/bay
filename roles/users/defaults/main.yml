@@ -14,3 +14,27 @@ users_admin_sudo_nopasswd: true
 # provider console; SSH for root is already refused. Recovery without network
 # is the provider's rescue system. Set false to keep a console root password.
 users_lock_root_password: true
+
+# ── The `users` list ────────────────────────────────────────────────────────
+# Each entry: name, groups, and optionally shell and keys.
+#
+#   keys: [a, b]    exactly these keys may log in; every other key is removed
+#   keys: []        no key may log in; all keys of the user are removed
+#   (no `keys`)     Bay leaves the key file as it is (keys managed by hand)
+#
+# Bay refuses an empty key list for the user that Ansible connects as and for
+# admin_user, because the next run could not log in.
+#
+# Groups are only added. A group that you delete from an entry stays on the
+# account: remove it on the box with `sudo gpasswd -d <user> <group>`.
+
+# Accounts to delete, by name. To delete an entry from `users` is not enough:
+# the account and its keys stay on the box. Name it here too.
+#
+#   users_removed:
+#     - former-colleague
+#
+# The home folder stays. Bay refuses root, admin_user, app_user, the user that
+# Ansible connects as, and a name that is still in `users`. The run fails when
+# the user still has a process: end that session, then run it again.
+users_removed: []

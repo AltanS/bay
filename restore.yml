@@ -8,6 +8,7 @@
 # Direct ansible-playbook usage:
 #   ansible-playbook restore.yml -e target_host=production -e accessory=postgres -e confirm=yes
 #   Optional: -e snapshot=abc123 -e skip_pre_backup=true -e database=mydb
+#   Redis that cannot start: -e restore_redis_appendonly=yes|no (docs/backups.md)
 #
 # restore_into (2.24.0, pg_dump only for scratch):
 #   live     (default here) restore into the running container; the clients in
@@ -96,6 +97,79 @@
     _restore_lock: "{{ backup_lock_dir | default(stack_dir ~ '/backup/locks') }}/restore-{{ accessory }}.lock"
     _restore_tmp_dir: "{{ stack_dir }}/backup/restore-tmp"
     _into: "{{ restore_into | default('live') }}"
+    # The env of the accessory, read the way env.j2 writes it: a name in
+    # env.secret comes from the vault (a list entry under <ACCESSORY>_<NAME>, a
+    # mapping value as is) and wins over env.clear. backup.sh.j2 has the same
+    # rule. _acc_vault_keys holds names only: {env name: vault key}.
+    # `.get`: without that key, `env['clear']` is the dict method in Jinja.
+    _acc_env: "{{ _accessory_config.env | default({}, true) }}"
+    _acc_clear: "{{ _acc_env.get('clear') | default({}, true) }}"
+    _acc_secret: "{{ _acc_env.get('secret') | default([], true) }}"
+    _acc_vault_keys: >-
+      {{ _acc_secret if _acc_secret is mapping
+         else dict(_acc_secret | zip(_acc_secret
+              | map('regex_replace', '^', (accessory | upper | replace('-', '_')) ~ '_'))) }}
+    # MySQL: the user and the password are one pair, root with the root
+    # password, else MYSQL_USER with MYSQL_PASSWORD.
+    _mysql_root_password: >-
+      {{ (secrets[_acc_vault_keys['MYSQL_ROOT_PASSWORD']] if 'MYSQL_ROOT_PASSWORD' in _acc_vault_keys
+          else _acc_clear['MYSQL_ROOT_PASSWORD'] | default('', true)) | string }}
+    _mysql_password: >-
+      {{ _mysql_root_password if _mysql_root_password | length > 0
+         else (secrets[_acc_vault_keys['MYSQL_PASSWORD']] if 'MYSQL_PASSWORD' in _acc_vault_keys
+               else _acc_clear['MYSQL_PASSWORD'] | default('', true)) | string }}
+    _mysql_user: >-
+      {{ 'root' if _mysql_root_password | length > 0
+         else (secrets[_acc_vault_keys['MYSQL_USER']] if 'MYSQL_USER' in _acc_vault_keys
+               else _acc_clear['MYSQL_USER'] | default('root', true)) | string }}
+    _mysql_database: >-
+      {{ (secrets[_acc_vault_keys['MYSQL_DATABASE']] if 'MYSQL_DATABASE' in _acc_vault_keys
+          else _acc_clear['MYSQL_DATABASE'] | default('app', true)) | string }}
+    # Redis: a literal --requirepass in the command, else REDIS_PASSWORD or
+    # VALKEY_PASSWORD of the env. A `$NAME` in the command is a shell reference,
+    # not the password. REDISCLI_AUTH in the container works by itself.
+    _redis_command: "{{ _accessory_config.command | default([], true) }}"
+    _redis_words: >-
+      {{ _redis_command.split() | map('trim', '"\'') | list if _redis_command is string
+         else _redis_command | map('string') | list }}
+    _redis_requirepass: >-
+      {{ (_redis_words[_redis_words.index('--requirepass') + 1:] | first | default(''))
+         if '--requirepass' in _redis_words else '' }}
+    _redis_password_key: >-
+      {{ ['REDIS_PASSWORD', 'VALKEY_PASSWORD']
+         | select('in', (_acc_vault_keys | list) + (_acc_clear | list)) | first | default('') }}
+    _redis_password: >-
+      {{ (_redis_requirepass if (_redis_requirepass | length > 0 and not _redis_requirepass.startswith('$'))
+          else secrets[_acc_vault_keys[_redis_password_key]] if _redis_password_key in _acc_vault_keys
+          else _acc_clear[_redis_password_key] | default('', true)) | string }}
+    # The password goes only to a server that asks for one (NOAUTH): a server
+    # without requirepass answers AUTH with an error.
+    _redis_auth: >-
+      {{ 'NOAUTH' in (_redis_open.stdout | default('')) and (_redis_password | length) > 0 }}
+    _redis_env: "{{ {'REDISCLI_AUTH': _redis_password} if _redis_auth | bool else {} }}"
+    _redis_cli: >-
+      {{ ['docker', 'exec', '-i'] + (['-e', 'REDISCLI_AUTH'] if _redis_auth | bool else [])
+         + [accessory, 'redis-cli'] }}
+    # `CONFIG GET` prints a name and its value on two lines.
+    _redis_lines: "{{ _redis_config.stdout_lines | default([]) }}"
+    _redis_appendonly: >-
+      {{ (restore_redis_appendonly | bool | ternary('yes', 'no')) if restore_redis_appendonly is defined
+         else (_redis_lines[_redis_lines.index('appendonly') + 1:] | first | default(''))
+              if 'appendonly' in _redis_lines else '' }}
+    # Redis 6 and older have no appenddirname.
+    _redis_aof_args: >-
+      {{ [(_redis_lines[_redis_lines.index('databases') + 1:] | first | default('16', true))
+          if 'databases' in _redis_lines else '16',
+          (_redis_lines[_redis_lines.index('appendfilename') + 1:] | first | default('appendonly.aof', true))
+          if 'appendfilename' in _redis_lines else 'appendonly.aof',
+          (_redis_lines[_redis_lines.index('appenddirname') + 1:] | first | default('', true))
+          if 'appenddirname' in _redis_lines else ''] }}
+    # A file restore: `docker cp <container>:<path> -` puts the last part of the
+    # path at the top of the archive (`/data` gives `data/...`), so the archive
+    # goes into the parent. Only a path that ends in `/.` gives entries without
+    # that folder (`./...`), and they go into the path itself.
+    _file_source: "{{ _accessory_config.backup.source_path | default('/data') | regex_replace('(?<=.)/+$', '') }}"
+    _file_target: "{{ _file_source[:-2] | default('/', true) if _file_source.endswith('/.') else _file_source | dirname }}"
 
   pre_tasks:
     - name: Validate required variables
@@ -320,6 +394,52 @@
             fail_msg: >-
               Restore requires explicit confirmation. Re-run with -e confirm=yes
               or use 'bay backup restore' for interactive confirmation.
+
+        # -- Redis settings ----------------------------------------------------
+        #
+        # Asked before the safety backup, so a refused restore pays for none.
+
+        - name: Ask Redis if it wants a password
+          ansible.builtin.command:
+            argv: [docker, exec, "{{ accessory }}", redis-cli, PING]
+          register: _redis_open
+          changed_when: false
+          failed_when: false
+          when:
+            - _restore_method == 'redis'
+            - _snap is defined
+
+        - name: Read the append-only settings of Redis
+          ansible.builtin.command:
+            argv: "{{ _redis_cli }}"
+            stdin: |
+              CONFIG GET appendonly
+              CONFIG GET appendfilename
+              CONFIG GET appenddirname
+              CONFIG GET databases
+          environment: "{{ _redis_env }}"
+          no_log: "{{ _redis_auth | bool }}"
+          register: _redis_config
+          changed_when: false
+          failed_when: false
+          when:
+            - _restore_method == 'redis'
+            - _snap is defined
+
+        # With `appendonly yes` Redis ignores dump.rdb at start. A restore that
+        # does not know the setting could report success over the old data.
+        - name: Refuse a Redis restore while its append-only setting is unknown
+          ansible.builtin.assert:
+            that: _redis_appendonly in ['yes', 'no']
+            fail_msg: >-
+              Bay cannot read `appendonly` from {{ accessory }}. With `appendonly yes` Redis
+              ignores a restored dump.rdb, so nothing was restored. The container must run. If it
+              asks for a password, set REDIS_PASSWORD in its env or --requirepass in its command.
+              If it cannot start, re-run with -e restore_redis_appendonly=yes (or no) and
+              -e skip_pre_backup=true.
+          when:
+            - _restore_method == 'redis'
+            - _snap is defined
 
         # -- Pre-restore backup ------------------------------------------------
 
@@ -568,139 +688,287 @@
                     path: "{{ _restore_lock }}"
                     state: absent
 
-        - name: Restore MySQL database
-          ansible.builtin.shell:
-            cmd: >-
-              set -o pipefail &&
-              {{ _backup_restic_bin }} dump {{ _snap.short_id }}
-              /{{ accessory }}.sql
-              --no-cache --retry-lock 15m |
-              docker exec -i
-              -e MYSQL_PWD="{{ _accessory_config.env['clear'].MYSQL_ROOT_PASSWORD | default(_accessory_config.env['clear'].MYSQL_PASSWORD | default('')) }}"
-              {{ accessory }}
-              mysql -u {{ _accessory_config.env['clear'].MYSQL_USER | default('root') }} {{ _accessory_config.env['clear'].MYSQL_DATABASE | default('app') }}
-            executable: /bin/bash
-          environment: "{{ _restic_env }}"
-          become: true
-          become_user: root
+        # Every other live restore holds the lock too, and for the same reason:
+        # it stops containers, and the nightly docker prune would remove them or
+        # a deploy would start a writer in the middle of the copy.
+        - name: Restore with the restore lock held
           when:
-            - _restore_method == 'mysql'
-            - _snap is defined
-
-        # The `<accessory>.rdb` snapshot is NOT a bare RDB file: the backup
-        # script stores the output of `docker cp <accessory>:/data/dump.rdb -`,
-        # which is a tar archive with one entry, `dump.rdb`. `docker cp -`
-        # extracts such an archive into a directory of the container, so the
-        # RDB lands at /data/dump.rdb. (Copying the file as is wrote the tar
-        # itself to /data/dump.rdb.) Redis must be stopped while the file is
-        # replaced: on shutdown it saves its own data over dump.rdb. It starts
-        # again in any case, also when the restore fails.
-        - name: Restore a Redis backup
-          when:
-            - _restore_method == 'redis'
+            - _into == 'live'
+            - _restore_method != 'pg_dump'
             - _snap is defined
           block:
-            - name: Stop Redis container for restore
-              ansible.builtin.command:
-                cmd: "docker stop {{ accessory }}"
+            - name: Ensure the restore lock dir exists
+              ansible.builtin.file:
+                path: "{{ _restore_lock | dirname }}"
+                state: directory
+                mode: "0750"
 
-            - name: Restore Redis RDB file
+            - name: Hold the restore lock
+              ansible.builtin.copy:
+                dest: "{{ _restore_lock }}"
+                content: "live restore of {{ accessory }} since {{ lookup('ansible.builtin.pipe', 'date -Is') }}\n"
+                mode: "0640"
+
+            # The password goes through the environment and a bare `-e MYSQL_PWD`,
+            # so it is in no command line and in no output (no_log). The task below
+            # reports the error, because no_log hides it here.
+            - name: Restore MySQL database
               ansible.builtin.shell:
                 cmd: >-
                   set -o pipefail &&
                   {{ _backup_restic_bin }} dump {{ _snap.short_id }}
-                  /{{ accessory }}.rdb
-                  --no-cache --retry-lock 15m >
-                  {{ _restore_tmp_dir }}/dump.tar &&
-                  docker
-                  cp - {{ accessory }}:/data < {{ _restore_tmp_dir }}/dump.tar
-                executable: /bin/bash
-              environment: "{{ _restic_env }}"
-              become: true
-              become_user: root
-              # Also on the block; repeated so the check-mode guard test sees it here.
-              when: _snap is defined
-          always:
-            - name: Start Redis container after restore
-              ansible.builtin.command:
-                cmd: "docker start {{ accessory }}"
-
-        # A volume: the archive is `docker cp <container>:<path> -`, so its
-        # top entry is the last part of the path. It is written as root into
-        # the volume's Mountpoint (from `docker volume inspect`, so a moved
-        # Docker data root still works), with every container that mounts the
-        # volume stopped (a second writer would corrupt the restore), over the
-        # files that are there. The containers that ran before start again in
-        # any case, the container that owns the volume first; one that was already
-        # stopped stays stopped.
-        - name: Restore a volume backup
-          when:
-            - _is_volume | bool
-            - _snap is defined
-          block:
-            - name: List the running containers that mount the volume
-              ansible.builtin.command:
-                cmd: "docker ps --format '{{ '{{' }}.Names{{ '}}' }}' --filter volume={{ accessory }}"
-              register: _volume_users
-              changed_when: false
-
-            - name: Stop every container that mounts the volume for restore
-              ansible.builtin.command:
-                cmd: "docker stop {{ _volume_users.stdout_lines | join(' ') }}"
-              changed_when: true
-              when: _volume_users.stdout_lines | length > 0
-
-            - name: Read the mountpoint of the volume
-              ansible.builtin.command:
-                cmd: "docker volume inspect --format '{{ '{{' }}.Mountpoint{{ '}}' }}' {{ accessory }}"
-              register: _volume_mountpoint
-              changed_when: false
-
-            - name: Restore the volume into its mountpoint
-              ansible.builtin.shell:
-                cmd: >-
-                  set -o pipefail &&
-                  {{ _backup_restic_bin }} dump {{ _snap.short_id }}
-                  /{{ accessory }}.tar
+                  /{{ accessory }}.sql
                   --no-cache --retry-lock 15m |
-                  tar -C {{ _volume_mountpoint.stdout | trim | quote }}
-                  --strip-components=1 -xpf -
+                  docker exec -i
+                  -e MYSQL_PWD
+                  {{ accessory }}
+                  mysql -u {{ _mysql_user | quote }} {{ _mysql_database | quote }}
                 executable: /bin/bash
-              environment: "{{ _restic_env }}"
+              environment: "{{ _restic_env | combine({'MYSQL_PWD': _mysql_password}) }}"
+              no_log: true
+              register: _mysql_restore
               changed_when: true
+              failed_when: false
               become: true
               become_user: root
-              when: _snap is defined
-          always:
-            - name: Start the containers that ran on the volume before restore
-              ansible.builtin.command:
-                cmd: "docker start {{ _start_order | join(' ') }}"
-              vars:
-                # `docker ps` lists newest first. The container that owns the
-                # volume starts first, then the rest in the order docker gave.
-                _start_order: >-
-                  {{ ([_volume_backup.container] if _volume_backup.container in _volume_users.stdout_lines else [])
-                     + (_volume_users.stdout_lines | reject('equalto', _volume_backup.container) | list) }}
-              changed_when: true
-              when: (_volume_users.stdout_lines | default([])) | length > 0
+              when:
+                - _restore_method == 'mysql'
+                - _snap is defined
 
-        - name: Restore file backup
-          ansible.builtin.shell:
-            cmd: >-
-              set -o pipefail &&
-              {{ _backup_restic_bin }} dump {{ _snap.short_id }}
-              /{{ accessory }}.tar
-              --no-cache --retry-lock 15m |
-              docker
-              cp - {{ accessory }}:{{ _accessory_config.backup.source_path | default('/data') }}
-            executable: /bin/bash
-          environment: "{{ _restic_env }}"
-          become: true
-          become_user: root
-          when:
-            - _restore_method == 'file'
-            - not (_is_volume | bool)
-            - _snap is defined
+            - name: Fail when MySQL did not take the whole dump
+              ansible.builtin.fail:
+                msg: >-
+                  The restore into {{ accessory }} failed (exit code {{ _mysql_restore.rc | default('unknown') }}):
+                  {{ (_mysql_restore.stderr | default('', true))[-2000:] | default('no error text', true) }}
+              when:
+                - _restore_method == 'mysql'
+                - _snap is defined
+                - (_mysql_restore.rc | default(1)) != 0
+
+            # The `<accessory>.rdb` snapshot is NOT a bare RDB file: the backup
+            # script stores the output of `docker cp <accessory>:/data/dump.rdb -`,
+            # which is a tar archive with one entry, `dump.rdb`. `docker cp -`
+            # extracts such an archive into a directory of the container, so the
+            # RDB lands at /data/dump.rdb. (Copying the file as is wrote the tar
+            # itself to /data/dump.rdb.) Redis must be stopped while the file is
+            # replaced: on shutdown it saves its own data over dump.rdb. It starts
+            # again in any case, also when the restore fails.
+            # With `appendonly yes` Redis reads only its append-only file at start,
+            # so that file is written new from the restored dump.rdb first. When
+            # that fails, the old file goes back.
+            - name: Restore a Redis backup
+              when:
+                - _restore_method == 'redis'
+                - _snap is defined
+              block:
+                - name: Stop Redis container for restore
+                  ansible.builtin.command:
+                    cmd: "docker stop {{ accessory }}"
+
+                - name: Restore Redis RDB file
+                  ansible.builtin.shell:
+                    cmd: >-
+                      set -o pipefail &&
+                      {{ _backup_restic_bin }} dump {{ _snap.short_id }}
+                      /{{ accessory }}.rdb
+                      --no-cache --retry-lock 15m >
+                      {{ _restore_tmp_dir }}/dump.tar &&
+                      docker
+                      cp - {{ accessory }}:/data < {{ _restore_tmp_dir }}/dump.tar
+                    executable: /bin/bash
+                  environment: "{{ _restic_env }}"
+                  become: true
+                  become_user: root
+                  # Also on the block; repeated so the check-mode guard test sees it here.
+                  when: _snap is defined
+
+                - name: Write the append-only file of Redis from the restored RDB
+                  ansible.builtin.script:
+                    cmd: >-
+                      {{ ([playbook_dir ~ '/roles/backup/files/restore-redis-aof.sh', accessory] + _redis_aof_args)
+                         | map('quote') | join(' ') }}
+                  register: _redis_aof
+                  changed_when: true
+                  become: true
+                  become_user: root
+                  when: (_redis_appendonly | default('no')) == 'yes'
+              always:
+                - name: Start Redis container after restore
+                  ansible.builtin.command:
+                    cmd: "docker start {{ accessory }}"
+
+            # A volume: the archive is `docker cp <container>:<path> -`, so its
+            # top entry is the last part of the path. It is written as root into
+            # the volume's Mountpoint (from `docker volume inspect`, so a moved
+            # Docker data root still works), with every container that mounts the
+            # volume stopped (a second writer would corrupt the restore), over the
+            # files that are there. The containers that ran before start again in
+            # any case, the container that owns the volume first; one that was already
+            # stopped stays stopped.
+            # A SQLite side file (-wal, -shm, -journal) that is newer than the
+            # restored database next to it can corrupt it, so these files wait in
+            # <restore tmp>/pre-restore-<time>/ during the extract. After it, also
+            # after a failed one, a side file goes back when the restore did not
+            # write its database: it still belongs to that database.
+            - name: Restore a volume backup
+              when:
+                - _is_volume | bool
+                - _snap is defined
+              block:
+                - name: List the running containers that mount the volume
+                  ansible.builtin.command:
+                    cmd: "docker ps --format '{{ '{{' }}.Names{{ '}}' }}' --filter volume={{ accessory }}"
+                  register: _volume_users
+                  changed_when: false
+
+                - name: Stop every container that mounts the volume for restore
+                  ansible.builtin.command:
+                    cmd: "docker stop {{ _volume_users.stdout_lines | join(' ') }}"
+                  changed_when: true
+                  when: _volume_users.stdout_lines | length > 0
+
+                - name: Read the mountpoint of the volume
+                  ansible.builtin.command:
+                    cmd: "docker volume inspect --format '{{ '{{' }}.Mountpoint{{ '}}' }}' {{ accessory }}"
+                  register: _volume_mountpoint
+                  changed_when: false
+
+                - name: Restore the volume into its mountpoint
+                  ansible.builtin.shell:
+                    cmd: |
+                      set -euo pipefail
+                      cd {{ _volume_mountpoint.stdout | trim | quote }}
+                      aside={{ _restore_tmp_dir | quote }}/pre-restore-$(date -u +%Y%m%dT%H%M%SZ)
+                      declare -A database
+                      # The inode and the change time: tar replaces both.
+                      state() { stat -c '%i %z' -- "$1" 2> /dev/null || echo missing; }
+                      settle() {
+                        local rc=$? file
+                        for file in "${!database[@]}"; do
+                          [ -e "$aside/$file" ] || continue
+                          if [ ! -e "$file" ] && [ "$(state "${file%-*}")" = "${database[$file]}" ]; then
+                            mv -- "$aside/$file" "$file"
+                          else
+                            echo "$aside/${file#./}"
+                          fi
+                        done
+                        [ ! -d "$aside" ] || find "$aside" -depth -type d -empty -delete
+                        exit "$rc"
+                      }
+                      trap settle EXIT
+                      while IFS= read -r -d '' file; do
+                        database[$file]=$(state "${file%-*}")
+                        (umask 077 && mkdir -p -- "$aside/$(dirname -- "$file")")
+                        mv -- "$file" "$aside/$file"
+                      done < <(find . -type f \( -name '*-wal' -o -name '*-shm' -o -name '*-journal' \) -print0)
+                      {{ _backup_restic_bin }} dump {{ _snap.short_id }} \
+                        /{{ accessory }}.tar \
+                        --no-cache --retry-lock 15m |
+                        tar --strip-components=1 -xpf -
+                    executable: /bin/bash
+                  environment: "{{ _restic_env }}"
+                  register: _volume_restore
+                  changed_when: true
+                  become: true
+                  become_user: root
+                  when: _snap is defined
+              always:
+                - name: Start the containers that ran on the volume before restore
+                  ansible.builtin.command:
+                    cmd: "docker start {{ _start_order | join(' ') }}"
+                  vars:
+                    # `docker ps` lists newest first. The container that owns the
+                    # volume starts first, then the rest in the order docker gave.
+                    _start_order: >-
+                      {{ ([_volume_backup.container] if _volume_backup.container in _volume_users.stdout_lines else [])
+                         + (_volume_users.stdout_lines | reject('equalto', _volume_backup.container) | list) }}
+                  changed_when: true
+                  when: (_volume_users.stdout_lines | default([])) | length > 0
+
+            # `file` for an accessory: the container is stopped, so nothing writes to
+            # the files, and `docker cp` works on a stopped container. The archive
+            # goes into the parent of source_path (_file_target). Before that fix it
+            # went into source_path itself: the files landed in /data/data, the live
+            # ones did not change, and the play reported success. So the last step
+            # reads one file back, the newest of the archive, and compares its size
+            # and time.
+            - name: Restore file backup
+              when:
+                - _restore_method == 'file'
+                - not (_is_volume | bool)
+                - _snap is defined
+              block:
+                - name: Stop the container for the file restore
+                  ansible.builtin.command:
+                    cmd: "docker stop {{ accessory }}"
+                  changed_when: true
+
+                - name: Restore the file archive into the container
+                  ansible.builtin.shell:
+                    cmd: |
+                      set -euo pipefail
+                      container={{ accessory | quote }}
+                      target={{ _file_target | quote }}
+                      probe=$(mktemp)
+                      trap 'rm -f "$probe"' EXIT
+                      # tee gives the archive to docker and to this list, which keeps
+                      # `<size> <day> <time> <name>` of the newest plain file. cat reads
+                      # what tar leaves, so tee never writes into a closed pipe.
+                      exec 3> >(
+                        tar --full-time --numeric-owner -tvf - | awk '
+                          /^-/ {
+                            when = $4 " " $5; size = $3
+                            sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /, "")
+                            # No name that tar escapes or that `read` below would trim.
+                            if ($0 ~ /\\|^ | $/ || when < newest) next
+                            newest = when; line = size " " when " " $0
+                          }
+                          END { if (line != "") print line }' > "$probe"
+                        cat > /dev/null
+                      )
+                      lister=$!
+                      {{ _backup_restic_bin }} dump {{ _snap.short_id }} \
+                        /{{ accessory }}.tar \
+                        --no-cache --retry-lock 15m |
+                        tee /dev/fd/3 |
+                        docker cp - "$container:$target"
+                      exec 3>&-
+                      wait "$lister"
+                      if [ ! -s "$probe" ]; then
+                        echo "The archive holds no plain file to check."
+                        exit 0
+                      fi
+                      read -r size day clock name < "$probe"
+                      path="${target%/}/${name#./}"
+                      # The first bytes hold the header with the size and the time.
+                      found=$(docker cp "$container:$path" - 2> /dev/null | head -c 65536 |
+                        tar --full-time --numeric-owner -tvf - 2> /dev/null |
+                        awk 'NR == 1 { print $3, $4, $5 }' || true)
+                      if [ "$found" != "$size $day $clock" ]; then
+                        echo "ERROR: $path in $container is not the file of the snapshot." >&2
+                        echo "Snapshot: $size bytes, $day $clock. Container: ${found:-no such file}." >&2
+                        echo "The restored files are not where the container reads them." >&2
+                        exit 1
+                      fi
+                      echo "Checked $path: $size bytes, $day $clock"
+                    executable: /bin/bash
+                  environment: "{{ _restic_env }}"
+                  changed_when: true
+                  become: true
+                  become_user: root
+                  # Also on the block; repeated so the check-mode guard test sees it here.
+                  when: _snap is defined
+              always:
+                - name: Start the container after the file restore
+                  ansible.builtin.command:
+                    cmd: "docker start {{ accessory }}"
+                  changed_when: true
+
+          always:
+            - name: Release the restore lock
+              ansible.builtin.file:
+                path: "{{ _restore_lock }}"
+                state: absent
 
         # -- Validation --------------------------------------------------------
 
@@ -716,23 +984,85 @@
             - _restore_method == 'pg_dump'
             - _into == 'live'
 
+        # It answers LOADING until the whole data set is in memory, so this
+        # waits for up to 5 minutes.
         - name: Verify Redis is responding
-          ansible.builtin.shell:
-            cmd: >-
-              docker exec {{ accessory }}
-              redis-cli PING
+          ansible.builtin.command:
+            argv: "{{ _redis_cli + ['PING'] }}"
+          environment: "{{ _redis_env }}"
+          no_log: "{{ _redis_auth | bool }}"
           register: _redis_ping
+          changed_when: false
           failed_when: "'PONG' not in _redis_ping.stdout"
-          when: _restore_method == 'redis'
-          retries: 5
+          until: "'PONG' in _redis_ping.stdout | default('')"
+          # `_snap`: in check mode nothing answers, and this would wait in vain.
+          when:
+            - _restore_method == 'redis'
+            - _snap is defined
+          retries: 150
           delay: 2
+
+        - name: Count the keys that Redis loaded
+          ansible.builtin.command:
+            argv: "{{ _redis_cli + ['INFO', 'keyspace'] }}"
+          environment: "{{ _redis_env }}"
+          no_log: "{{ _redis_auth | bool }}"
+          register: _redis_keys
+          changed_when: false
+          when:
+            - _restore_method == 'redis'
+            - _redis_aof is defined
+            - _redis_aof is not skipped
+
+        # The one-shot server of restore-redis-aof.sh counted the keys of the
+        # snapshot. Clients are back by now and some keys expire, so a small
+        # difference is normal. Less than half of the keys that never expire
+        # means that Redis did not read the new append-only file.
+        - name: Fail when Redis did not load the restored keys
+          ansible.builtin.assert:
+            that:
+              - _loaded * 2 >= _keys - _expires
+              - _loaded > 0 or _keys == 0
+            success_msg: >-
+              The snapshot holds {{ _keys }} keys ({{ _expires }} of them expire); {{ accessory }} has {{ _loaded }}.
+              Its old append-only file is still in the volume, as /data/*.pre-restore-{{ _aside }}.
+              Remove it when you no longer need it.
+            fail_msg: >-
+              The snapshot holds {{ _keys }} keys ({{ _expires }} of them expire), but {{ accessory }} has {{ _loaded }}.
+              It did not load the restored data. Its old append-only file is in the volume,
+              as /data/*.pre-restore-{{ _aside }}.
+          vars:
+            _report: "{{ _redis_aof.stdout | regex_search('keys=[0-9]+ expires=[0-9]+ aside=[0-9TZ]+') }}"
+            _keys: "{{ _report | regex_search('(?<=keys=)[0-9]+') | int }}"
+            _expires: "{{ _report | regex_search('(?<=expires=)[0-9]+') | int }}"
+            _aside: "{{ _report | regex_search('(?<=aside=)[0-9TZ]+') }}"
+            _loaded: "{{ _redis_keys.stdout | regex_findall('(?<=:keys=)[0-9]+') | map('int') | sum }}"
+          when:
+            - _restore_method == 'redis'
+            - _redis_aof is defined
+            - _redis_aof is not skipped
+
+        - name: Show the SQLite side files that the restore moved aside
+          ansible.builtin.debug:
+            msg: >-
+              These SQLite side files were newer than the restored database, so they are not in the
+              volume any more: {{ _volume_restore.stdout_lines | join(', ') }}. Remove them when you
+              no longer need them.
+          when: (_volume_restore.stdout_lines | default([])) | length > 0
 
         # -- Cleanup -----------------------------------------------------------
 
-        - name: Clean up restore temp directory
+        # Not the whole folder: pre-restore-<time>/ holds the SQLite side files
+        # of a volume restore, and only the operator knows when they can go.
+        - name: Remove the temp file of a Redis restore
           ansible.builtin.file:
-            path: "{{ _restore_tmp_dir }}"
+            path: "{{ _restore_tmp_dir }}/dump.tar"
             state: absent
+
+        - name: Clean up restore temp directory
+          ansible.builtin.command:
+            argv: [rmdir, --ignore-fail-on-non-empty, "{{ _restore_tmp_dir }}"]
+          changed_when: true
 
         # -- Notification --------------------------------------------------
         #

@@ -23,13 +23,47 @@
     owner: "{{ app_user }}"
     group: docker
     mode: "0644"
-  register: _tailnet_identity_files
+  tags: [tailnet_identity]
+
+# The image carries a hash of its build context in a label. A build that failed
+# leaves no image with that hash, so the next run builds again, also when the
+# files did not change.
+- name: Hash the tailnet-identity build context
+  vars:
+    _context_files: >-
+      {{ query('ansible.builtin.fileglob', role_path ~ '/files/tailnet-identity/*') | sort }}
+  ansible.builtin.set_fact:
+    _tailnet_identity_context_hash: >-
+      {{ ((_context_files | map('basename') | list)
+          ~ query('ansible.builtin.file', *_context_files))
+         | string | hash('sha256') }}
+  tags: [tailnet_identity]
+
+- name: Read the build context hash of the tailnet-identity image
+  ansible.builtin.command:
+    argv:
+      - docker
+      - image
+      - inspect
+      - --format
+      - '{% raw %}{{ index .Config.Labels "bay.build-context" }}{% endraw %}'
+      - "{{ tailnet_identity_image }}"
+  register: _tailnet_identity_image_hash
+  changed_when: false
+  failed_when: false
+  check_mode: false
   tags: [tailnet_identity]
 
 - name: Build tailnet-identity image
   ansible.builtin.command:
-    cmd: "docker build -t {{ tailnet_identity_image }} {{ stack_dir }}/tailnet-identity/build/"
-  when: _tailnet_identity_files.changed
+    cmd: >-
+      docker build
+      --label bay.build-context={{ _tailnet_identity_context_hash }}
+      -t {{ tailnet_identity_image }}
+      {{ stack_dir }}/tailnet-identity/build/
+  when: >-
+    _tailnet_identity_image_hash.rc != 0
+    or (_tailnet_identity_image_hash.stdout | default('') | trim) != _tailnet_identity_context_hash
   changed_when: true
   tags: [tailnet_identity]
 

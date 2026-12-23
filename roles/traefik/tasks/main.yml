@@ -133,6 +133,30 @@
   become_user: root
   when: traefik_dns_challenge_enabled | default(false)
 
+# Without the sidecar the template leaves the identity middleware out, and the
+# upstream would trust an X-Tailnet-Device header that any tailnet client can
+# send. The conditions are those of the render below: a box that renders no
+# route is not stopped.
+- name: Refuse identity_inject without the tailnet-identity sidecar
+  ansible.builtin.assert:
+    that: _identity_routes | length == 0 or (tailnet_identity_enabled | default(false) | bool)
+    fail_msg: >-
+      Tailnet route(s) {{ _identity_routes | join(', ') }} set identity_inject
+      (`identity = true` in [tailnet.routes]), but tailnet_identity_enabled is
+      off on this host. Bay would serve them without the identity middleware,
+      and a client could send its own X-Tailnet-Device header to the upstream.
+      Set tailnet_identity_enabled: true, or remove identity from the route(s).
+    quiet: true
+  vars:
+    _identity_routes: >-
+      {{ tailnet_proxies | default({}, true) | dict2items
+         | selectattr('value.identity_inject', 'defined')
+         | selectattr('value.identity_inject')
+         | map(attribute='key') | list }}
+  when:
+    - traefik_dns_challenge_enabled | default(false)
+    - tailnet_proxies | default({}, true) | length > 0
+
 - name: Render tailnet-proxy dynamic routes (remote tailnet upstreams)
   ansible.builtin.template:
     src: dynamic/tailnet-proxies.yml.j2

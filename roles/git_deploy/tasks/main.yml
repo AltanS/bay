@@ -556,7 +556,14 @@
       block:
         - name: Set git_deploy_rebuild_services for build server
           ansible.builtin.set_fact:
-            git_deploy_rebuild_services: "{{ (git_deploy_services | default([])) + _global_remote_build_services }}"
+            # Pull-only services too: a service here that only uses a
+            # remote-built image needs its path unit and image-map entry.
+            git_deploy_rebuild_services: >-
+              {{
+                ((git_deploy_services | default([]))
+                 + _global_remote_build_services
+                 + (git_deploy_pull_only_services | default([]))) | unique
+              }}
 
         - name: Ensure bin directory exists (build server)
           ansible.builtin.file:

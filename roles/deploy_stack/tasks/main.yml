@@ -355,10 +355,14 @@
 
     # ── Config Change Restart ─────────────────────────────────────────
 
+    # Several containers can mount one config file, so each file maps to a
+    # list of owners.
     - name: Build config file to container mapping  # noqa: no-handler
       ansible.builtin.set_fact:
         docker_compose_config_file_owners: >-
-          {{ docker_compose_config_file_owners | default({}) | combine({item.1: item.0.key}) }}
+          {{ docker_compose_config_file_owners | default({})
+             | combine({item.1: ((docker_compose_config_file_owners | default({})).get(item.1, [])
+                                 + [item.0.key]) | unique}) }}
       loop: >-
         {{
           (((active_services | default({})) | dict2items
@@ -383,6 +387,7 @@
            | selectattr('changed')
            | map(attribute='item')
            | map('extract', docker_compose_config_file_owners | default({}))
+           | flatten
            | unique
            | list }}
       loop_control:

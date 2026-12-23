@@ -22,25 +22,83 @@ needing manual action is called out under **Upgrade notes**. Entries for
 ### Changed
 - `bay mcp` keeps the protocol on private copies of stdin and stdout, so output of Bay or of a child process cannot corrupt it.
 - `bay_cli.v3_mcp.serve_mcp_stdio` now starts the new server.
+- **`bay migrate` picks the fleet like every other command** (`--fleet`, `BAY_FLEET`, `bay.toml`, `BAY_FLEET_NAME`, the fleet folder). It could change a different fleet than the one it printed.
+- **`bay plan` rates more changes as risky.** A wider exposure or a removed backup is `shared`. A WANTED commit that is older than PINNED, or on another branch, is `destructive`.
+- **Canary swaps take longer** on a container with no Docker healthcheck, because the canary no longer passes at once. A zero-downtime service with a host port is now recreated, with a short stop.
+- **The `cache-buster-probe` CrowdSec scenario is off by default.** It banned clients of ordinary URLs such as `/orders?id=12345`.
 
 ### Fixed
+- **Plan, up and fleet state.** A tailnet allowlist change, a config change on a skipped box, a shared resource or route that leaves a box, and a sibling env's missing secrets now show in the plan. `--force-code` works for a whole env. A move between box envs shows as busy on both (`claimed_boxes`). `bay remove --env` keeps the project folder, `bay rollback --data keep` works, and a failed claim check no longer undoes a pushed claim.
+- **Compiler and validation.** `bay toml validate` and `bay compile` now refuse values that only failed at deploy time, such as variable collisions, a host port published twice or a domain of another project. `bay import` flags a shared volume. Bay reads `group_vars` in Ansible's order. `strategy: registry` deploys.
+- **Ops commands report what happened.** `logs --scrub`, `build reset`, `backup run` and `check`, gateway verbs, `healthcheck <env>`, `prune`, `self update`, and `server` and `region` add now fail or refuse where they reported success, ran on the wrong hosts or overwrote a file. `--json` output is one JSON document. `bay alerts disable --for` ends by itself. Two `bay vault set` runs at once keep both secrets.
+- **Reconciler.** A container whose first start failed is retried, a leftover `<name>-new` no longer blocks swaps, orphans stay when their replacement fails, and a crash just after the start is a failure.
+- **`bayd`.** It refuses a manifest made for another box, keeps the last good state for rollback, finishes a streamed apply when the client disconnects, and waits for a running apply before a restart. Webhooks match `owner/name`, a branch delete deploys nothing, a redelivery retries a failed build, a new fleet commit no longer promotes every held build, and the circuit breaker opens again. Without a build runner or host hooks it now reports builds as `unsupported`, and jobs, backups, egress rules and log archives as skipped, not as done.
 - **`bayd` returned no container logs.** `SdkDockerClient` now has `logs()` and `inspect_raw()`, which `GET /v1/logs/<service>` and crash forensics use.
 - **An empty `PolicySpec` list fell back to the default.** `auto_allowed_risks = []` now means that no risk level is auto-allowed, and `require_human_approval = []` stays empty.
+- **Webhook builds (`rebuild.sh`).** An apostrophe in a label broke the script for every service. `$` in a secret arrived as `$$` in release, fallback and job containers. A restart loop counted as healthy, a rollback ran the old release command, and a build that queued for the lock was killed and lost. A pulled image is no longer tagged with a commit that it does not hold.
+- **Restore and backup.** A `file` restore changed nothing, a Redis restore with AOF brought the old data back, and the safety backup could prune the snapshot under restore. Cron schedules with steps, lists or ranges ran at the wrong times.
+- **Log archive.** One NUL byte made `bay logs --scrub` empty a log. On Debian 12 and Ubuntu 22.04 (`mawk`) every line went to `.malformed/`.
+- **Host roles.** A disabled CrowdSec allowlist ended the whole play and skipped Docker and later roles. A failed run could leave `nftables`, Headscale or `bayd` changes on disk but not active. Disabled monitor timers failed the provision. Alerts that no sink took are sent again.
+- The test suite wrote into the real `~/.config/bay` and agent skill folders.
 
 ### Security
-- **Approvals check every authorized signer.** A fleet with `authorized_signers` now requires a signed approval record for a plan that needs approval; `direct_up(require_signed=True)` also refuses a fleet without any signer key.
-- **Shell and Jinja injection closed in commands run on a box.** The arguments of `bay logs` (also the scrub pattern) and `bay restart` are now quoted for both the shell and Ansible, and `bay logs --since` is validated.
-- **SSH bridge of Bay v3.** The SSH user and host are validated and passed after `--`, and the env name reaches the remote Python as an argument, not as source code. `bay admin-shell` also passes its target after `--`.
+- **`bay-readlog` could read any file as root.** Only the last path was checked, so an allowed path after `/etc/shadow` printed both. It now takes one path and only known flags.
+- **`open` paths opened more than they named.** `/api` also opened `/api-admin` without VPN or password. A `locked` path below an `open` path of a non-public app is now an error. Rate and concurrency limits shared one bucket for all clients.
+- **Host protection that did not work.** `crowdsec_trusted_ips` had no effect. One IPv6 entry or typo in `ip_blocklist` left a box without its firewall after a reboot. A cloud image could turn SSH password logins on again. Removed SSH keys and users stayed. An identity route without the sidecar trusted any `X-Tailnet-Device`.
+- **Bay v3 no longer fails open.** Unclear access rules, an unreadable vault or a box without a public key stop the apply. `bay preview down --apply` removed every managed container; it now refuses. `bay v3 up` refuses an apply that would drop volumes, routes or other apps.
+- **Keys, secrets and images.** `keys init`, `migrate prepare` and `add-signer` no longer overwrite keys. A pull signal can only deploy an image repository that the signed manifest names. A service named `x-1` could get the secrets of `x`. Log scrubbing in `bayd` and `bay mcp` catches many more secret forms.
+- **Approvals check every authorized signer.** A fleet with `authorized_signers` now requires a signed approval record for a plan that needs approval; `direct_up(require_signed=True)` also refuses a fleet without any signer key. An approval is bound to the compiled content, and a v3 approval expires after 24 hours.
+- **Shell and Jinja injection closed.** `bay logs`, `bay restart`, gateway and backup verbs, and the MySQL restore check or quote their values. `bay logs --since` is validated. The SSH bridge of Bay v3 and `bay admin-shell` pass the target after `--`. `bay secret --hash` keeps the password off the command line.
+- **`bay init` and `bay adopt` committed the token** of an `https://user:token@` origin into `bay.lock`. They now strip it.
 - **MCP tools accept registered fleet names, never fleet paths or `bayd` URLs,** and check every value before it reaches a `bay` command, so it cannot act as a flag.
+- **Publish gates.** The pre-push hook and `leak-scan.sh` now fail closed, and also scan commit and tag messages, file names, ref names and new identities.
 
 ### Upgrade notes
-- **Breaking: `bay mcp` now starts in `--mode read-only`, and `bay_apply` is gone.** For deploy tools add `--mode deploy` to the client settings. They deploy from a saved plan; no MCP tool applies a Bay v3 manifest. Other changes for MCP clients:
+
+**Do first**
+- **Security, `bay-readlog`:** run `bay provision <env> --tags users,agent-debug` on every box with `debug_agent_enabled: true`. Check the sudo log for `bay-readlog` calls with more than one path. Rotate secrets if the account was shared.
+- **Old tokens in locks:** run `git -C <fleet> grep -nE 'https?://[^/@]+@' -- 'projects/**'`. Revoke each token that it finds; git history keeps it.
+- **Run `bay alerts doctor`.** An old `disable --for` mute never ends. Run `bay alerts enable <id>` for each ID that it names, then a full deploy.
+
+**Breaking changes**
+- **`bay mcp` now starts in `--mode read-only`, and `bay_apply` is gone.** For deploy tools add `--mode deploy` to the client settings. They deploy from a saved plan; no MCP tool applies a Bay v3 manifest.
   - `bay_plan` is now the pinned `bay plan`. The `bayd` plan is `bay_v3_plan`.
   - `bay_fleet_status` is now `bay_status`, `bay_forensics_list` and `bay_forensics_get` are `bay_forensics`, and `bay_acl_audit` is `bay_check` with `kind="acl"`.
   - Tools take `fleet` (a registered name) instead of `fleet_dir`. The server no longer finds a fleet through the working directory: register it with `bay fleet link <path>`, or pass `--fleet`.
-- **Upgrade `bayd` on the boxes before you use an empty `PolicySpec` list.** An older `bayd` reads `[]` as the default, so the Ed25519 signature no longer matches. Run `bay deploy <env> --rig --tags bayd` for each box env that runs `bayd` (the tag runs the role even where `bayd_enabled` is false). This rollout also turns on container logs and the log tail in crash bundles.
-- **Fleets with `authorized_signers`:** `bay v3 up` now refuses a bare `sha256:` digest as `--approval-token`. It needs an Ed25519-signed approval record, and no `bay` command creates one yet. Plans that `PolicySpec` auto-approves apply as before.
-- **`bay logs --since`** accepts only a duration (`30m`, `1h30m`) or an RFC 3339 date or time. Other forms, such as a Unix timestamp, are now refused.
+  - `bay_op_cancel` works in `read-only` mode for operations that change nothing. Others need `deploy` mode.
+  - A live `bay_deploy` needs a check run less than 60 minutes old, with the same infrastructure-role choice.
+- **`open` / `public_routes` match on a segment boundary.** `/api` no longer opens `/api-v2` or `/api-admin`; list each path that must stay open.
+- **`limits` (`rate`, `burst`, `concurrent`) now count per client IP.**
+- **Saved plans and approvals become stale once** (`wanted.services_sha256`). Plan and approve again. A v3 approval is valid for 24 hours.
+- **Boxes without `group`** now compile to `regions: [<box env>]`, so the first plan shows `changed: regions`. Boxes that share an env each need a `group`.
+- **`bay v3 up` refuses** a fleet that uses settings v3 cannot apply, or a plan that would change volumes, drop Traefik labels or leave out containers. Use `bay up` there.
+- **Fleets with `authorized_signers`:** `bay v3 up` refuses a bare `sha256:` digest as `--approval-token`. It needs an Ed25519-signed approval record, and no `bay` command creates one yet. Plans that `PolicySpec` auto-approves apply as before.
+- **`bay preview up --apply`** needs a dedicated `env = "preview"` box with no other managed containers. `preview down --apply` refuses and prints what to remove by hand.
+- **`bay logs --since`** accepts only a duration (`30m`, `1h30m`) or an RFC 3339 date or time.
+
+**`bay provision <env>`** (one full run covers all of these)
+- `sshd_hardening` writes `00-bay-hardening.conf`. Password logins that worked by accident stop: check key access first and keep one session open.
+- `users`: `keys: []` now removes all keys. Name past removals in `users_removed`.
+- `crowdsec_trusted_ips` protected nothing until now (`--tags crowdsec`). Keep a second way in (tailnet or console).
+- `nftables` checks with `nft -c` and records `/run/bay/nftables.loaded`; the first run reloads once. If a box already has a bad blocklist file, run `--tags crowdsec` first.
+- `crowdsec_allowlist` no longer skips later roles. On boxes with `crowdsec_enabled: false`, also run `bay deploy --rig <env>` once to get the skipped roles.
+- `outbound_monitor` (`--tags outbound_monitor`): alerts are sent again after a failed send.
+- WordPress boxes that want `cache-buster-probe` must set `crowdsec_scenario_cache_buster_probe: true`.
+
+**`bay deploy --rig <env>`, before the next live restore**
+- Ships the `file` and Redis restore fixes and the safety-backup pruning. An earlier `file` restore probably changed nothing: look for a nested `<path>/<name>` folder.
+- Backup schedules with steps, lists or ranges now run as written, so S3 cost can rise. A schedule with both day of month and day of week stops the deploy.
+- Also ships the `headscale` ACL flush, the fail-closed identity check (the deploy stops for an identity route with `tailnet_identity_enabled` off) and `bayd` `TimeoutStopSec=960`.
+
+**`bay deploy <env>`**
+- **`rebuild.sh`:** quoted labels, `$` un-doubled, rollback with `--skip-release`, restart-loop detection. The build unit limit is now build plus lock timeout (`4800` s by default). Remove any `$` workaround for jobs.
+- **Recreated once:** services with `open` or `limits`, `bay-webhook`, databases that set a health `timeout` or `start_period`, and services with `/` in a database password.
+- On a build server, a pull-only service starts to follow new images.
+- **`log_archive`:** do not run `bay logs --scrub` before this deploy. On Debian 12 and Ubuntu 22.04, check `logs/services/*/.malformed/` for large duplicates. With `compress: false`, expired logs are deleted at the next rotation.
+- **`bayd`:** run `bay deploy <env> --tags bayd` for each box env that runs it (the tag runs the role even where `bayd_enabled` is false). Do this before you set an empty `PolicySpec` list, or rely on the box name check or `owner/name` webhook matching. An older `bayd` reads `[]` as the default, so the signature no longer matches. The role now needs Python 3.11 or newer. This rollout also turns on container logs and crash-bundle log tails.
+
+**Contributors to Bay**
+- The pre-push hook refuses a new author or committer identity. If it may be public, run `git config --add bay.publicIdentity 'Name <email>'`.
 
 ## [3.4.1] - 2026-12-12
 

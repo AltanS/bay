@@ -85,9 +85,12 @@
   ansible.builtin.fail:
     msg: >-
       Service '{{ item.key }}' specifies both 'build:' and 'image:' —
-      these are mutually exclusive unless using strategy 'remote' (or 'push').
+      these are mutually exclusive unless the build strategy is 'remote'
+      (or 'push') or 'registry', set by 'build.strategy' or by
+      git_deploy_build_strategy.
       Use 'build:' for GitHub-sourced services, 'image:' for registry images,
-      or both with 'strategy: remote' for build-server-built images.
+      or both with 'strategy: remote' (built on the build server) or
+      'strategy: registry' (built elsewhere and pushed to a registry).
   loop: "{{ active_services | dict2items }}"
   loop_control:
     label: "{{ item.key }}"
@@ -95,7 +98,9 @@
   when:
     - item.value.build is defined
     - item.value.image is defined
-    - (item.value.build.strategy | default('local')) not in ['remote', 'push']
+    - >-
+      (item.value.build.strategy | default(git_deploy_build_strategy | default('local')))
+      not in ['remote', 'push', 'registry']
 
 - name: Validate service has build or image
   ansible.builtin.fail:

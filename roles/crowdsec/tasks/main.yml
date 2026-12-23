@@ -2,6 +2,42 @@
 # CrowdSec IDS/IPS — detection engine, nftables firewall bouncer, custom scenarios
 
 # =============================================================================
+# Input checks (before any change)
+# =============================================================================
+# A bad ip_blocklist entry used to reach /etc/nftables.d/. The main config
+# includes that folder and loads as one transaction, so the box had no Bay
+# firewall after the next boot.
+- name: Check the entries of ip_blocklist and crowdsec_trusted_ips
+  ansible.builtin.assert:
+    that:
+      - (item.value | crowdsec_ip_entries).invalid | length == 0
+    fail_msg: >-
+      {{ item.name }} holds an entry that is not an IP address or a CIDR range:
+      {{ (item.value | crowdsec_ip_entries).invalid | join(', ') }}.
+      Nothing was changed.
+    quiet: true
+  loop:
+    - { name: ip_blocklist, value: "{{ ip_blocklist | default([], true) }}" }
+    - { name: crowdsec_trusted_ips, value: "{{ crowdsec_trusted_ips | default([], true) }}" }
+  loop_control:
+    label: "{{ item.name }}"
+  when: crowdsec_enabled | bool
+
+# CrowdSec refuses to ban a trusted address, so the import below would fail
+# half way. The nftables blocklist would still drop it.
+- name: Check that no address is blocked and trusted at the same time
+  ansible.builtin.assert:
+    that:
+      - _ip_conflicts | length == 0
+    fail_msg: >-
+      ip_blocklist and crowdsec_trusted_ips overlap: {{ _ip_conflicts | join('; ') }}.
+      Remove one of the two. Nothing was changed.
+    quiet: true
+  vars:
+    _ip_conflicts: "{{ ip_blocklist | default([], true) | crowdsec_ip_conflicts(crowdsec_trusted_ips | default([], true)) }}"
+  when: crowdsec_enabled | bool
+
+# =============================================================================
 # Legacy Cleanup: Disable fail2ban and ferm when migrating to CrowdSec
 # =============================================================================
 - name: Check if fail2ban is installed
@@ -659,36 +695,11 @@
     - bouncer_key.stdout | length > 0
   notify: Restart crowdsec-firewall-bouncer
 
-# Configure bouncer to exclude trusted admin IPs from CAPI enforcement.
-# Without this, CAPI community blocklist decisions can ban the admin IP
-# and lock out SSH. The nftables bypass chain approach does NOT work —
-# in nftables, accept in one chain doesn't prevent drop in the next chain.
-- name: Configure bouncer exclude_ips for trusted admin IPs
-  ansible.builtin.blockinfile:
-    path: /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml
-    marker: "# {mark} ANSIBLE MANAGED - trusted IPs excluded from bouncer enforcement"
-    block: |
-      exclude_ips:
-      {% for ip in crowdsec_trusted_ips %}
-        - {{ ip }}
-      {% endfor %}
-    create: false
-  notify: Restart crowdsec-firewall-bouncer
-  when:
-    - crowdsec_enabled | bool
-    - crowdsec_firewall_bouncer_enabled | bool
-    - crowdsec_trusted_ips | default([]) | length > 0
-
-- name: Remove bouncer exclude_ips when no trusted IPs configured
-  ansible.builtin.blockinfile:
-    path: /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml
-    marker: "# {mark} ANSIBLE MANAGED - trusted IPs excluded from bouncer enforcement"
-    state: absent
-  notify: Restart crowdsec-firewall-bouncer
-  when:
-    - crowdsec_enabled | bool
-    - crowdsec_firewall_bouncer_enabled | bool
-    - crowdsec_trusted_ips | default([]) | length == 0
+# =============================================================================
+# Trusted IPs (before the bouncer starts, so its first pull is already clean)
+# =============================================================================
+- name: Sync crowdsec_trusted_ips into a CrowdSec allowlist
+  ansible.builtin.import_tasks: trusted_ips.yml
 
 # =============================================================================
 # Bouncer Auto-Restart on Agent Restart
@@ -721,12 +732,12 @@
     - crowdsec_enabled | bool
     - crowdsec_firewall_bouncer_enabled | bool
 
-# Flush handlers so exclude_ips and PartOf= changes take effect before start
+# Flush handlers so the bouncer config and PartOf= changes take effect before start
 - name: Flush handlers before bouncer start
   ansible.builtin.meta: flush_handlers
 
 # =============================================================================
-# Start bouncer (AFTER all config including exclude_ips is in place)
+# Start bouncer (AFTER all config and the trusted IP allowlist are in place)
 # =============================================================================
 - name: Ensure firewall bouncer service is enabled and started
   ansible.builtin.service:
@@ -829,7 +840,7 @@
       --duration {{ crowdsec_ip_blocklist_duration }}
       --reason "Imported from ip_blocklist"
       --type ban
-  loop: "{{ ip_blocklist | default([]) | select('match', '^[0-9.]+$') | list }}"
+  loop: "{{ (ip_blocklist | default([], true) | crowdsec_ip_entries).addresses }}"
   register: decision_add_ip
   changed_when: "'already exists' not in decision_add_ip.stderr | default('')"
   failed_when:
@@ -847,7 +858,7 @@
       --duration {{ crowdsec_ip_blocklist_duration }}
       --reason "Imported from ip_blocklist"
       --type ban
-  loop: "{{ ip_blocklist | default([]) | select('match', '.*/[0-9]+$') | list }}"
+  loop: "{{ (ip_blocklist | default([], true) | crowdsec_ip_entries).ranges }}"
   register: decision_add_range
   changed_when: "'already exists' not in decision_add_range.stderr | default('')"
   failed_when:
@@ -879,6 +890,7 @@
     owner: root
     group: root
     mode: '0644'
+    validate: nft -c -f %s
   notify: Apply nftables blocklist
   when:
     - crowdsec_enabled | bool
@@ -993,16 +1005,28 @@
     - crowdsec_data_refresh_enabled | bool
     - _data_refresh_script is changed or _data_refresh_service_unit is changed
 
-# Disable path — stop, disable and mask the timer when the feature is turned
-# off. Masking is safe even if the units were never installed on this host.
-- name: Stop, disable and mask CrowdSec data refresh timer
+# Disable path: stop and disable the timer when the feature is turned off.
+# No mask: systemctl refuses to mask a unit that has a real file in
+# /etc/systemd/system, so the run failed and the timer went on. The systemd
+# module also fails on a unit that does not exist, so look for the file first.
+- name: Look for the CrowdSec data refresh timer
+  ansible.builtin.stat:
+    path: /etc/systemd/system/crowdsec-data-refresh.timer
+  register: _data_refresh_timer_file
+  when:
+    - crowdsec_enabled | bool
+    - not (crowdsec_data_refresh_enabled | bool)
+
+- name: Stop and disable CrowdSec data refresh timer
   ansible.builtin.systemd:
     name: crowdsec-data-refresh.timer
     enabled: false
     state: stopped
-    masked: true
     daemon_reload: true
   when:
     - crowdsec_enabled | bool
     - not (crowdsec_data_refresh_enabled | bool)
+    # A box from before this change can hold a mask here (a symlink to
+    # /dev/null). Such a timer cannot run, so there is nothing to stop.
+    - _data_refresh_timer_file.stat.isreg | default(false)
 

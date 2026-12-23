@@ -120,6 +120,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--canary-timeout", type=float, default=None)
     parser.add_argument("--stop-timeout", type=float, default=None)
     parser.add_argument("--release-timeout", type=float, default=None)
+    parser.add_argument(
+        "--skip-release",
+        action="store_true",
+        help="do not run the release command (a rollback to the previous image)",
+    )
     parser.add_argument("--log-flush-unit", default=None)
     parser.add_argument("--log-flush-timeout", type=float, default=None)
     parser.add_argument("--log-flush-systemctl", default=None)
@@ -168,6 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             healthcheck_timeout=healthcheck_timeout,
             stop_timeout=stop_timeout,
             release_timeout=release_timeout,
+            run_release=not args.skip_release,
             log_flush=log_flush,
             log_flush_unit=log_flush_unit,
             log_flush_timeout=log_flush_timeout,

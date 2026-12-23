@@ -60,6 +60,19 @@ mkdir -p "$RESTIC_CACHE_DIR"
 
 # ── Backup ──────────────────────────────────────────────────────────────
 
+{# One env value of the accessory, read the way env.j2 writes it: a name in
+   env.secret comes from the vault (a list entry under <ACCESSORY>_<NAME>, a
+   mapping value as is) and wins over env.clear. restore.yml has the same rule.
+   `.get`: without that key, `env['clear']` is the dict method in Jinja. #}
+{% set _env = accessory_config.env | default({}, true) %}
+{% set _env_clear = _env.get('clear') | default({}, true) %}
+{% set _env_secret = _env.get('secret') | default([], true) %}
+{% macro env_value(name) %}
+{% if name in _env_secret and _env_secret is mapping %}{{ secrets[_env_secret[name]] }}
+{%- elif name in _env_secret %}{{ secrets[(accessory_name | upper | replace('-', '_')) ~ '_' ~ name] }}
+{%- else %}{{ _env_clear[name] | default('', true) }}
+{%- endif %}
+{% endmacro %}
 {% if method == 'pg_dump' %}
 {% set pg_user = accessory_config.env['clear'].POSTGRES_USER | default('app') %}
 {% set _explicit_dbs = accessory_config.backup.databases | default([accessory_config.env['clear'].POSTGRES_DB | default('app')]) if accessory_config.backup is mapping else [accessory_config.env['clear'].POSTGRES_DB | default('app')] %}
@@ -88,36 +101,77 @@ backup_from "${ACCESSORY}{% if databases | length > 1 %}-${PG_DB}{% endif %}.sql
 {% endfor %}
 SNAP_DB=""
 {% elif method == 'mysql' %}
-MYSQL_PWD_VALUE={{ accessory_config.env['clear'].MYSQL_ROOT_PASSWORD | default(accessory_config.env['clear'].MYSQL_PASSWORD | default('')) | quote }}
-MYSQL_USER_VALUE={{ accessory_config.env['clear'].MYSQL_USER | default('root') | quote }}
-MYSQL_DB_VALUE={{ accessory_config.env['clear'].MYSQL_DATABASE | default('app') | quote }}
+{# The user and the password are one pair: root with the root password, else
+   MYSQL_USER with MYSQL_PASSWORD. #}
+{% set _root_password = env_value('MYSQL_ROOT_PASSWORD') %}
+# Exported and named without a value below, so that the password is in no
+# command line (`ps` on the box shows those of restic and docker).
+export MYSQL_PWD={{ (_root_password or env_value('MYSQL_PASSWORD')) | quote }}
+MYSQL_USER_VALUE={{ ('root' if _root_password else (env_value('MYSQL_USER') or 'root')) | quote }}
+MYSQL_DB_VALUE={{ (env_value('MYSQL_DATABASE') or 'app') | quote }}
 echo "[$(date -Iseconds)] Starting mysqldump backup for ${ACCESSORY}..."
 backup_from "${ACCESSORY}.sql" \
   docker exec \
-  -e MYSQL_PWD="${MYSQL_PWD_VALUE}" \
+  -e MYSQL_PWD \
   "${ACCESSORY}" \
   mysqldump --single-transaction --quick --routines --triggers -u "${MYSQL_USER_VALUE}" "${MYSQL_DB_VALUE}"
 {% elif method == 'redis' %}
+{# The password: a literal --requirepass in the command, else REDIS_PASSWORD or
+   VALKEY_PASSWORD of the env. A `$NAME` in the command is a shell reference,
+   not the password. REDISCLI_AUTH in the container works by itself. #}
+{% set _command = accessory_config.command | default([], true) %}
+{% set _words = _command.split() | map('trim', '"\'') | list if _command is string else _command | map('string') | list %}
+{% set _requirepass = (_words[_words.index('--requirepass') + 1:] | first | default('')) if '--requirepass' in _words else '' %}
+{% set _redis_password = _requirepass if _requirepass and not _requirepass.startswith('$')
+     else (env_value('REDIS_PASSWORD') or env_value('VALKEY_PASSWORD')) %}
 echo "[$(date -Iseconds)] Starting redis backup for ${ACCESSORY}..."
 
-# Trigger BGSAVE and poll for completion
-BEFORE=$(docker exec "${ACCESSORY}" redis-cli LASTSAVE)
-docker exec "${ACCESSORY}" redis-cli BGSAVE > /dev/null
+REDIS_PASSWORD_VALUE={{ _redis_password | quote }}
+REDIS_AUTH=()
 
+redis_cli() {
+  docker exec ${REDIS_AUTH[@]+"${REDIS_AUTH[@]}"} "${ACCESSORY}" redis-cli "$@"
+}
+
+redis_failed() {
+  ERROR_MSG=$1
+  echo "ERROR: $ERROR_MSG"
+  bay_notify backup.failed "<b>Backup failed</b>
+Accessory: <code>${ACCESSORY}</code>
+Host: <code>${BAY_HOST}</code>
+Error: <code>$(bay_html_escape "${ERROR_MSG}")</code>"
+  exit 1
+}
+
+# The password goes only to a server that asks for one: a server without
+# requirepass answers AUTH with an error. It is exported and named without a
+# value, so it is in no command line. redis-cli exits 0 on NOAUTH.
+if [ -n "$REDIS_PASSWORD_VALUE" ]; then
+  case "$(redis_cli PING 2>&1 || true)" in
+    *NOAUTH*)
+      export REDISCLI_AUTH="$REDIS_PASSWORD_VALUE"
+      REDIS_AUTH=(-e REDISCLI_AUTH)
+      ;;
+  esac
+fi
+
+# Trigger BGSAVE and poll for completion
+BEFORE=$(redis_cli LASTSAVE) || redis_failed "redis-cli failed (is the container running?)"
+case "$BEFORE" in
+  *NOAUTH*) redis_failed "Redis asks for a password that Bay does not know or that is wrong (REDIS_PASSWORD in env, or --requirepass in command)" ;;
+  ''|*[!0-9]*) redis_failed "Redis did not answer LASTSAVE with a time: ${BEFORE}" ;;
+esac
+redis_cli BGSAVE > /dev/null || redis_failed "BGSAVE could not be started"
+
+AFTER=$BEFORE
 for i in $(seq 1 60); do
-  AFTER=$(docker exec "${ACCESSORY}" redis-cli LASTSAVE)
+  AFTER=$(redis_cli LASTSAVE 2>/dev/null) || AFTER=$BEFORE
   if [ "$AFTER" != "$BEFORE" ]; then break; fi
   sleep 2
 done
 
 if [ "$AFTER" = "$BEFORE" ]; then
-  ERROR_MSG="BGSAVE did not complete within 120 seconds"
-  echo "ERROR: $ERROR_MSG"
-  bay_notify backup.failed "<b>Backup failed</b>
-Accessory: <code>${ACCESSORY}</code>
-Host: <code>${BAY_HOST}</code>
-Error: <code>${ERROR_MSG}</code>"
-  exit 1
+  redis_failed "BGSAVE did not complete within 120 seconds"
 fi
 
 # Copy the RDB out; restic runs the copy. `docker cp ... -` writes a tar
@@ -223,6 +277,15 @@ if mkdir -p "$STATUS_DIR" 2>/dev/null; then
 fi
 
 # ── Retention ─────────────────────────────────────────────────────────
+
+# RESTIC_TAG_EXTRA marks the safety backup that restore.yml takes right before
+# it reads a snapshot it chose already. No forget and no prune then: this new
+# snapshot can push the chosen one out of the policy, and the restore would
+# find it deleted. The next scheduled run applies the policy.
+if [ -n "${RESTIC_TAG_EXTRA:-}" ]; then
+  echo "[$(date -Iseconds)] Retention skipped for this ${RESTIC_TAG_EXTRA} backup of ${ACCESSORY}"
+  exit 0
+fi
 
 echo "[$(date -Iseconds)] Running retention policy..."
 {% if retain is mapping %}

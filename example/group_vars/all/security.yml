@@ -29,9 +29,10 @@ security_fail2ban_enabled: false
 # Disable geerlingguy.security auto-updates (handled by common role)
 security_autoupdate_enabled: false
 
-# IPs excluded from CrowdSec bouncer enforcement (`crowdsec-firewall-bouncer`
-# `exclude_ips`), so community blocklist (CAPI) decisions cannot lock out admin
-# access. Use your company VPN exit IP, CI runner IP, or other trusted sources.
+# IPs and CIDRs that CrowdSec must never ban. The role syncs them into the
+# CrowdSec allowlist `bay-trusted`, so neither a local scenario nor the community
+# blocklist (CAPI) can lock out admin access. Use your company VPN exit IP, CI
+# runner IP, or other trusted sources. Not the same address as in ip_blocklist.
 crowdsec_trusted_ips: []
 # - 203.0.113.50/32    # Company VPN
 # - 198.51.100.0/24    # Office subnet
@@ -72,7 +73,8 @@ crowdsec_crawl_exclude_paths: []
 # `crowdsec_console_token` to group_vars/<env>/secrets.yml to enrol.
 # crowdsec_console_token: "{{ secrets.crowdsec_console_token }}"
 
-# IP blocklist (manual bans, imported as CrowdSec decisions)
+# IP blocklist (manual bans, imported as CrowdSec decisions). IPv4 or IPv6,
+# single addresses or CIDRs. A wrong entry stops the role before any change.
 ip_blocklist: []
 
 # =============================================================================

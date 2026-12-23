@@ -1,4 +1,12 @@
 ---
+# Both handlers run on the same notify, in this order. A bad file anywhere in
+# the sshd configuration fails the first one, so the running daemon stays up.
+- name: Check the sshd configuration before the restart
+  ansible.builtin.command:
+    cmd: sshd -t
+  changed_when: false
+  listen: Restart sshd
+
 - name: Restart sshd
   ansible.builtin.service:
     name: ssh

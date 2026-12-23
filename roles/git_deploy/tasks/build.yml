@@ -44,13 +44,6 @@
     - _image_exists.rc != 0
     - not _build_dedup_map[_svc_name].primary
 
-- name: "{{ _svc_name }} — Tag deduped image as :latest"
-  ansible.builtin.command:
-    cmd: "docker tag {{ _image_name }}:{{ _git_sha.stdout }} {{ _image_name }}:latest"
-  when:
-    - _retag_from_primary is changed
-    - not (_fi_no_moving | default(false) | bool)
-
 - name: "{{ _svc_name }} — Build image"
   when:
     - _image_exists.rc != 0
@@ -66,17 +59,16 @@
         label: "{{ item.key }}"
       no_log: true
 
-    - name: "{{ _svc_name }} — Re-tag current :latest as :previous"
-      ansible.builtin.command:
-        cmd: "docker tag {{ _image_name }}:latest {{ _image_name }}:previous"
-      register: _retag
-      failed_when: false
-      changed_when: _retag.rc == 0
-      when: not (_fi_no_moving | default(false) | bool)
-
     - name: "{{ _svc_name }} — Build Docker image"
+      # The repo lock of rebuild.sh keeps the work tree still during the build.
+      # A webhook build can move the checkout while this task waits for the
+      # lock. Then stop: the image would carry the wrong commit tag.
       ansible.builtin.command:
         cmd: >-
+          flock -x -w {{ git_deploy_build_lock_timeout | default(3600) }} {{ _repo_dir }}/.git/rebuild.lock
+          sh -c 'test "$(git rev-parse --short=12 HEAD)" = "$0" ||
+          { echo "the checkout moved while this build waited for the repo lock; run the deploy again" >&2; exit 1; };
+          exec "$@"' {{ _git_sha.stdout }}
           docker buildx build
           --builder {{ bay_buildx_builder }}
           --load
@@ -104,11 +96,6 @@
       # the command line at all.
       environment: "{{ _build.args | default({}) }}"
 
-    - name: "{{ _svc_name }} — Tag as :latest"
-      ansible.builtin.command:
-        cmd: "docker tag {{ _image_name }}:{{ _git_sha.stdout }} {{ _image_name }}:latest"
-      when: not (_fi_no_moving | default(false) | bool)
-
   always:
     - name: "{{ _svc_name }} — Clean up build secret temp files"
       ansible.builtin.file:
@@ -118,3 +105,43 @@
       loop_control:
         label: "{{ item.key }}"
       no_log: true
+
+# :previous and :latest move only after a good build or re-tag, so a failed
+# build keeps the rollback target. As in rebuild.sh `_promote_latest`,
+# :previous stays when :latest already is the new image.
+- name: "{{ _svc_name }} — Read the image IDs of :latest and the new tag"
+  ansible.builtin.command:
+    cmd: "docker image inspect --format {% raw %}{{.Id}}{% endraw %} {{ _image_name }}:{{ item }}"
+  loop:
+    - latest
+    - "{{ _git_sha.stdout }}"
+  register: _image_ids
+  failed_when: false
+  changed_when: false
+  when:
+    - _image_exists.rc != 0
+    - not (_fi_no_moving | default(false) | bool)
+
+- name: "{{ _svc_name }} — Re-tag current :latest as :previous"
+  ansible.builtin.command:
+    cmd: "docker tag {{ _image_name }}:latest {{ _image_name }}:previous"
+  when:
+    - _image_exists.rc != 0
+    - not (_fi_no_moving | default(false) | bool)
+    - _image_ids.results[0].rc == 0
+    - _image_ids.results[0].stdout != _image_ids.results[1].stdout
+
+- name: "{{ _svc_name }} — Tag as :latest"
+  ansible.builtin.command:
+    cmd: "docker tag {{ _image_name }}:{{ _git_sha.stdout }} {{ _image_name }}:latest"
+  when:
+    - _image_exists.rc != 0
+    - _retag_from_primary is not changed
+    - not (_fi_no_moving | default(false) | bool)
+
+- name: "{{ _svc_name }} — Tag deduped image as :latest"
+  ansible.builtin.command:
+    cmd: "docker tag {{ _image_name }}:{{ _git_sha.stdout }} {{ _image_name }}:latest"
+  when:
+    - _retag_from_primary is changed
+    - not (_fi_no_moving | default(false) | bool)

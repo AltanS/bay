@@ -26,5 +26,11 @@
       test: {{ acc.healthcheck.test | to_json }}
       interval: {{ acc.healthcheck.interval | default('10s') }}
       retries: {{ acc.healthcheck.retries | default(3) }}
+{% if acc.healthcheck.timeout is defined %}
+      timeout: {{ acc.healthcheck.timeout }}
+{% endif %}
+{% if acc.healthcheck.start_period is defined %}
+      start_period: {{ acc.healthcheck.start_period }}
+{% endif %}
 {% endif %}
 

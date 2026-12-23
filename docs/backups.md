@@ -40,8 +40,8 @@ Bay uses [restic](https://restic.net/) for deduplicated, encrypted backups to S3
 
 1. **Per-target scripts and isolated credentials** — the `backup` role generates `backup-<name>.sh` per target. S3 and restic credentials live in `<backup_scripts_dir>/restic.env` (`mode 0600`, owned by `app_user`) and are sourced at run time rather than embedded in scripts.
 2. **Streaming** — restic runs each dump command directly (`restic backup --stdin-from-command -- <dump command>`), with no intermediate files on disk. When a dump fails mid-stream, restic stores no snapshot (`backup.failed`). A dump that exits 0 with no output is removed (`restic forget <id>`) and also sends `backup.failed`. Each snapshot's size is checked via `restic stats <id> --json`; snapshots under 100 bytes send `backup.warning` and exit 1. Multi-database targets produce one snapshot per database. Requires restic `>= 0.17.0` and `< 0.20.0` (tested up to `0.19.x`; the role installs `0.17.3` when missing and never upgrades an existing binary).
-3. **Systemd timers** — `Persistent=true` catches up after downtime, with staggered schedules.
-4. **Retention** — `restic forget --prune` runs after each good backup.
+3. **Systemd timers** — `Persistent=true` catches up after downtime, with staggered schedules. A `schedule` is a five-field cron line and runs as written, also with steps, lists and ranges (`0 */6 * * *`, `30 2,14 * * *`, `0 3 * * 1-5`). A line that sets both the day of the month and the day of the week stops the deploy, because a timer cannot express it.
+4. **Retention** — `restic forget --prune` runs after each good backup, except after the safety backup of a restore (tag `pre-restore`).
 5. **Weekly maintenance** — `restic check` verifies repository integrity and `restic cache --cleanup` removes stale cache.
 6. **Deploy coordination** — backup scripts hold `<backup_lock_dir>/<target>.lock` (including `<stack_name>_<volume>.lock` for volumes); deploys wait up to 300 seconds per lock before recreating containers.
 
@@ -117,7 +117,7 @@ accessories:
     image: pgvector/pgvector:pg18
     backup:
       method: pg_dump         # required when image name does not match
-      schedule: "0 4 * * *"   # override: 4 AM daily (default: 3 AM)
+      schedule: "0 4 * * *"   # override: 4 AM daily, box time (default: 3 AM)
       retain: 60              # override: keep 60 days (default: 30)
 ```
 
@@ -136,8 +136,13 @@ When a hand-written `services.yml` sets `backup: true`, the role detects the met
 | Image contains | Method | Dump command |
 |---------------|--------|-------------|
 | `postgres` | `pg_dump` | `docker exec <name> pg_dump -Fc -Z 0 -U <user> <db>` (`custom`, `bay.toml` default) or `pg_dump -U <user> <db>` (`plain`) |
-| `mysql` or `mariadb` | `mysql` | `docker exec -e MYSQL_PWD=<password> <name> mysqldump --single-transaction --quick --routines --triggers -u <user> <db>` |
+| `mysql` or `mariadb` | `mysql` | `docker exec -e MYSQL_PWD <name> mysqldump --single-transaction --quick --routines --triggers -u <user> <db>` |
 | `redis` | `redis` | `docker exec <name> redis-cli BGSAVE`, then `docker cp <name>:/data/dump.rdb -` |
+
+Credentials come from the `env` of the accessory, `clear` or `secret` (a `secret` name is read from the vault, by the same rule as the container env). No password is on a command line:
+
+- **MySQL:** `root` with `MYSQL_ROOT_PASSWORD` when that is set, else `MYSQL_USER` with `MYSQL_PASSWORD`. The database is `MYSQL_DATABASE` (default `app`).
+- **Redis:** only when the server asks for a password: the value of `--requirepass` in `command`, else `REDIS_PASSWORD` or `VALKEY_PASSWORD`.
 
 `<name>` is the accessory key in `services.yml` (the container name created via `docker run`; backup scripts do not use `docker compose`). If the image matches no pattern and no `method:` is set, the deploy **fails** rather than falling back silently.
 
@@ -146,7 +151,7 @@ For `file` method (raw container directory backup), set `method: file` and `sour
 ```yaml
 backup:
   method: file
-  source_path: /data
+  source_path: /data          # a folder or one file, default /data
 ```
 
 ## Volume backups
@@ -158,7 +163,9 @@ Any `bay.toml` volume mount with `backup = true` (the default) compiles to `volu
 - **Schedule & retention:** Project `[backup]`, then `[defaults.backup]` in `bay.fleet.toml`, else `backup_schedule` and `backup_retain`.
 - **Lifecycle:** Removing a volume, setting `backup = false` on the mount, or running `bay remove` drops its script and timer (tracked via `targets.json`, so manual scripts are untouched). Restoring or deleting the restic repo is manual.
 
-Restore a volume with `bay backup restore <env> <stack_name>_<volume>`. It takes a pre-restore backup, stops all running containers mounting the volume (`docker ps --filter volume=`), extracts the snapshot as root over the volume mountpoint, and restarts only the containers it stopped.
+Restore a volume with `bay backup restore <env> <stack_name>_<volume>`. It takes a pre-restore backup, stops all running containers mounting the volume (`docker ps --filter volume=`), extracts the snapshot as root over the volume mountpoint, and restarts only the containers it stopped. Files that are not in the snapshot stay in the volume.
+
+SQLite side files (`*-wal`, `*-shm`, `*-journal`) that are newer than a restored database can corrupt it. The restore moves them to `<stack_dir>/backup/restore-tmp/pre-restore-<time>/` and prints their names. A side file whose database the restore did not write stays in place, also after a failed restore. Remove the folder when you no longer need it.
 
 ## Project databases (pg_dump)
 
@@ -313,10 +320,15 @@ Run `bay backup --help` for the full command reference (`list`, `run`, `restore`
 Restores stream directly from restic into containers (except Redis RDB, where `<name>.rdb` is a tar containing `dump.rdb`; [`restore.yml`](../restore.yml) stops Redis, unpacks via `docker cp - <name>:/data`, and restarts it).
 
 Safety features:
-- **Pre-restore backup** (`pre-restore` tag) before live restores (skipped only via `-e skip_pre_backup=true` with Ansible directly).
+- **Pre-restore backup** (`pre-restore` tag) before live restores (skipped only via `-e skip_pre_backup=true` with Ansible directly). It runs no `restic forget`, so it can never delete the snapshot that the restore is about to read.
+- **Restore lock** during every live restore: `<backup_lock_dir>/restore-<target>.lock` blocks the nightly `docker system prune -af`, deploys and webhook rebuilds (see [PostgreSQL](#postgresql-scratch-or-live)).
 - **Confirmation prompt** via CLI (or `-e confirm=yes` with `ansible-playbook`).
-- **Post-restore validation** (table count > 0 for Postgres, `PONG` for Redis).
+- **Post-restore validation** (table count > 0 for Postgres, `PONG` for Redis, the key count for Redis with `appendonly yes`, size and time of the newest file for `file`).
 - **Host selection** via `--host <host>` when multiple hosts back up the same target.
+
+**File method (accessory):** the restore stops the container, extracts the archive over `source_path`, reads the newest file back to check that it is there, and starts the container again. It stops only this container, so stop other containers that write to the same volume first. Files that are not in the snapshot stay, also SQLite side files: Bay cannot move files out of a stopped container. Check a restored SQLite database before you use it. A read-only container (`read_only: true`) or a read-only mount (`:ro`) refuses the restore with an error from Docker.
+
+**Redis with `appendonly yes`:** at start such a server reads only its append-only file (AOF) and ignores `dump.rdb`. So the restore moves the old AOF aside in the volume (`/data/appendonlydir.pre-restore-<time>`), loads `dump.rdb` in a one-shot server without a network (`bay-restore-aof-<name>`, same image and volumes), and writes a new AOF from it. Then the real container starts, and the restore fails when it has less than half of the keys. When the new AOF cannot be written, the old one goes back and the live data stays. The volume needs free space for a second AOF. Remove the old one when you no longer need it. When Bay cannot read `appendonly` from the server, it restores nothing. For a container that cannot start, set `-e restore_redis_appendonly=yes` (or `no`) and `-e skip_pre_backup=true` with Ansible directly.
 
 ### PostgreSQL: scratch or live
 

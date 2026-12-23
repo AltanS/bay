@@ -1,0 +1,7 @@
+# Managed by Bay (sshd_hardening role). Do not edit by hand.
+# sshd uses the FIRST value it reads, and Debian and Ubuntu include this folder
+# at the top of sshd_config. The name starts with 00 so that this file wins
+# over 50-cloud-init.conf, which often holds "PasswordAuthentication yes".
+PasswordAuthentication {{ sshd_hardening_password_authentication }}
+KbdInteractiveAuthentication {{ sshd_hardening_kbd_interactive_authentication }}
+PermitRootLogin {{ sshd_hardening_permit_root_login }}

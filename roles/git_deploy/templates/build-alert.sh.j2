@@ -9,6 +9,10 @@ SERVICE="$1"
 STACK_DIR={{ stack_dir | quote }}
 BAY_ALERT_HEADER={{ docker_monitor_alert_header | to_json }}
 BUILD_TIMEOUT={{ git_deploy_build_timeout | int }}
+LOCK_TIMEOUT={{ git_deploy_build_lock_timeout | default(3600) | int }}
+# TimeoutStartSec of bay-build@.service: the build plus the build lock wait. A
+# build that is too long by itself is ended and reported by rebuild.sh.
+UNIT_TIMEOUT=$(( BUILD_TIMEOUT + LOCK_TIMEOUT ))
 
 # Read the result of the failed unit
 RESULT=$(systemctl show "bay-build@${SERVICE}.service" --property=Result --value 2>/dev/null || echo "unknown")
@@ -30,8 +34,8 @@ HOSTNAME="${BAY_HOST}"
 # Build alert message based on failure type
 case "${RESULT}" in
   timeout)
-    MSG="$(printf '\u23f0 <b>Build timed out</b>\n\n\u25b8 Host:       <code>%s</code>\n\u25b8 Service:    <code>%s</code>\n\u25b8 Timeout:    %ds\n\u25b8 Time:       %s\n\nBuild exceeded the timeout limit.\nInvestigate: <code>journalctl -u bay-build@%s --since '\''20 min ago'\''</code>' \
-      "${HOSTNAME}" "${SERVICE}" "${BUILD_TIMEOUT}" "$(format_timestamp)" "${SERVICE}")"
+    MSG="$(printf '\u23f0 <b>Build timed out</b>\n\n\u25b8 Host:       <code>%s</code>\n\u25b8 Service:    <code>%s</code>\n\u25b8 Timeout:    %ds (build %ds + lock wait %ds)\n\u25b8 Time:       %s\n\nThe run exceeded the limit of its unit.\nInvestigate: <code>journalctl -u bay-build@%s --since '\''2 hours ago'\''</code>' \
+      "${HOSTNAME}" "${SERVICE}" "${UNIT_TIMEOUT}" "${BUILD_TIMEOUT}" "${LOCK_TIMEOUT}" "$(format_timestamp)" "${SERVICE}")"
     ;;
   oom-kill)
     MSG="$(printf '\U0001f4a5 <b>Build OOM killed</b>\n\n\u25b8 Host:       <code>%s</code>\n\u25b8 Service:    <code>%s</code>\n\u25b8 MemoryMax:  {{ git_deploy_build_mem_limit | default("unset") }}\n\u25b8 Time:       %s\n\nProcess exceeded memory limit.\nInvestigate: <code>journalctl -u bay-build@%s --since '\''20 min ago'\''</code>' \

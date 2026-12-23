@@ -232,7 +232,8 @@ class TestTraefikLabelsDualRouterMultiDomain:
         host_expr = "Host(`api.example.com`) || Host(`api2.example.com`)"
         assert labels["traefik.http.routers.api-vpn.rule"] == host_expr
         assert labels["traefik.http.routers.api-public.rule"] == (
-            f"({host_expr}) && (PathPrefix(`/webhook`) || PathPrefix(`/health`))"
+            f"({host_expr}) && ((Path(`/webhook`) || PathPrefix(`/webhook/`)) || "
+            "(Path(`/health`) || PathPrefix(`/health/`)))"
         )
 
     def test_multi_domain_or_group_is_parenthesised(self) -> None:

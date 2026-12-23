@@ -22,6 +22,22 @@
 #
 # First install: no live file, so the "before" hash is the hash of empty input
 # and differs from "after" — treated as changed, as it must be.
+#
+# WHY THERE IS A MARKER OF THE LOADED RULESET
+# -------------------------------------------
+# "The file changed in this run" is not the same as "the kernel runs this file".
+# When a later task failed, the notified reload was lost: the new rules were on
+# disk but not loaded, and the next run saw no change and was green. A port that
+# was closed in group_vars stayed open until a reboot. So after a good load the
+# role writes the fingerprint to nftables_loaded_marker, and compares with that.
+# The reload also runs at the end of this role, not at the end of the play.
+#
+# The before/after comparison stays as a second reason to load: when the live
+# file is not the file Bay wrote, someone edited it by hand and may have loaded
+# it by hand too, and the marker cannot know that.
+#
+# Check mode: with no marker (after a boot) the flag task reports the load that
+# a real run would do.
 
 - name: Install nftables
   ansible.builtin.apt:
@@ -226,7 +242,11 @@
   become_user: root
 
 # NOTE: no `notify:` here. See the header — a comment-only diff must not
-# restart Docker. The reload is notified by the flag task below.
+# reload. The reload is notified by the flag task below.
+#
+# The check covers the whole ruleset, because the file includes
+# /etc/nftables.d/*.conf. A bad file in that folder stops the role here, with
+# the old rules still live, and not at the next boot with no rules at all.
 - name: Deploy nftables configuration
   ansible.builtin.template:
     src: nftables.conf.j2
@@ -234,6 +254,7 @@
     owner: root
     group: root
     mode: "0644"
+    validate: nft -c -f %s
   become: true
   become_user: root
 
@@ -253,14 +274,27 @@
   become: true
   become_user: root
 
+- name: Read the fingerprint of the loaded ruleset
+  ansible.builtin.command:
+    argv: [cat, "{{ nftables_loaded_marker }}"]
+  register: _nftables_loaded
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  become: true
+  become_user: root
+
 - name: Reload nftables only when the ruleset changed semantically
   ansible.builtin.debug:
     msg: >-
-      nftables ruleset changed (comments ignored) — atomically reloading
-      nftables via nft -f (Docker chains untouched).
+      nftables ruleset is not the loaded one (comments ignored): atomically
+      reloading nftables via nft -f (Docker chains untouched).
+  register: _nftables_reload
   changed_when: true
   notify: Reload nftables
-  when: _nftables_semantic_before.stdout != _nftables_semantic_after.stdout
+  when: >-
+    _nftables_loaded.stdout | default('') | trim != _nftables_semantic_after.stdout
+    or _nftables_semantic_before.stdout != _nftables_semantic_after.stdout
 
 - name: Enable and start nftables
   ansible.builtin.systemd:
@@ -269,3 +303,33 @@
     state: started
   become: true
   become_user: root
+
+# A failed load stops the host here, so the marker below keeps the old value
+# and the next run tries the load again.
+- name: Load the ruleset now, not at the end of the play
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure the folder of the marker exists
+  ansible.builtin.file:
+    path: "{{ nftables_loaded_marker | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  become_user: root
+  when: _nftables_reload is changed
+
+- name: Record the fingerprint of the loaded ruleset
+  ansible.builtin.copy:
+    content: "{{ _nftables_semantic_after.stdout }}\n"
+    dest: "{{ nftables_loaded_marker }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  become_user: root
+  when:
+    - _nftables_reload is changed
+    # A check run loads nothing and does not create the folder.
+    - not ansible_check_mode

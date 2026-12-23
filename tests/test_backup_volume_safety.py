@@ -189,7 +189,8 @@ METHODS: dict[str, dict[str, Any]] = {
         "config": {"env": {"clear": {"MYSQL_ROOT_PASSWORD": "pw-placeholder",
                                      "MYSQL_DATABASE": "shop"}}},
         "file": "mysql.sql",
-        "producer": ["exec", "-e", "MYSQL_PWD=pw-placeholder", "mysql",
+        # The value goes through the environment, never on a command line.
+        "producer": ["exec", "-e", "MYSQL_PWD", "mysql",
                      "mysqldump", "--single-transaction", "--quick", "--routines", "--triggers",
                      "-u", "root", "shop"],
         "fail_on": "mysqldump",

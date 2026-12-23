@@ -9,6 +9,8 @@ Type=simple
 # Alert credentials. `-` means "tolerate a missing file": the monitor then
 # renders with empty credentials and skips alerting, exactly as before.
 EnvironmentFile=-{{ alert_env_path | default('/etc/bay/alert.env') }}
+# Checksum of that file: a change here restarts the monitor.
+# alert.env sha256: {{ ((_docker_monitor_alert_env | default({})).stat | default({})).checksum | default('none') }}
 ExecStart=/usr/bin/python3 {{ docker_monitor_script_path }}
 Restart=always
 RestartSec=10

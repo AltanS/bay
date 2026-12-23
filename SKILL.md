@@ -18,9 +18,9 @@ holds a `bay.toml` that names its fleet. The framework owns roles, playbooks and
 the CLI. Standard fleet verbs pick the fleet in one order (`docs/install.md`, "Pick a fleet"; respects `XDG_CONFIG_HOME`):
 `bay --fleet <path>`, `BAY_FLEET=<path>`, the `fleet = "<name>"` line of the `bay.toml` you
 are in, `BAY_FLEET_NAME=<name>`, the fleet folder you stand in, and last the only fleet nearby
-(exactly one fleet lives in the folder you stand in, or in a folder above it). Note: `bay v3`,
-`bay preview`, and `bay migrate` use a narrower resolver (pass `--fleet <path>` or
-`BAY_FLEET=<path>` explicitly outside the fleet dir). `bay mcp` locks to a fleet only with `--fleet` or
+(exactly one fleet lives in the folder you stand in, or in a folder above it). `bay migrate`
+uses this same order. Note: `bay v3` and `bay preview` use a narrower resolver (pass
+`--fleet <path>` or `BAY_FLEET=<path>` explicitly outside the fleet dir). `bay mcp` locks to a fleet only with `--fleet` or
 `BAY_FLEET`, else it serves registered fleets by name. Link a checkout you have with `bay fleet link <path>`.
 
 ```
@@ -85,11 +85,11 @@ bay status --json --env <env>                         # read the receipt right a
 - **Ask the operator first** before running any mutating or destructive command
   on a production env: `bay up`, `bay v3 up`, `bay v3 rollback`, `bay deploy`,
   `bay provision`, `bay rollback`, `bay restore`, `bay backup restore`,
-  `bay host upgrade`, `bay preview up|down --apply`, `bay migrate cutover|rollback`,
+  `bay host upgrade`, `bay preview up --apply`, `bay migrate cutover|rollback`,
   `bay remove`, `bay prune`, `bay restart`, `bay logs --scrub --yes`,
   `bay gateway delete-node|delete-user`, `bay v3 keys rotate|revoke-signer`,
-  the MCP deploy tools (`bay_up`, `bay_rollback`, `bay_deploy`, `bay_restart`,
-  `bay_op_cancel`), or any vault write. Read-only inspection verbs (`show`,
+  the MCP deploy tools (`bay_up`, `bay_rollback`, `bay_deploy`, `bay_restart`, and
+  `bay_op_cancel` on an operation that changes a box or the fleet), or any vault write. Read-only inspection verbs (`show`,
   `plan`, `status`, `doctor`, `validate`, `secret missing`, `fleet status`,
   `alerts list|doctor`, `v3 plan|status|top|forensics|acl audit`) are safe to
   run without asking. `plan` writes an untracked record under `plans/`; leave
@@ -105,7 +105,7 @@ bay --fleet <path> v3 up <env> --stream               # sign (Ed25519), seal sec
 bay --fleet <path> v3 status <env>                    # live status across boxes (also v3 top, v3 forensics)
 bay --fleet <path> v3 keys add-signer <name> --generate  # add workstation Ed25519 signer (revoke-signer to remove)
 bay dev [--write-compose]                             # local Docker Compose twin from ./bay.toml
-bay preview up <pr> --project <p> --image <img> --domain <d> [--apply]  # PR preview (dry-run without --apply)
+bay preview up <pr> --project <p> --image <img> --domain <d> [--apply]  # PR preview (dry-run without --apply; --apply needs an env = "preview" box)
 bay mcp [--mode knowledge|read-only|deploy]           # stdio MCP server (default read-only)
 bay mcp --print-config claude                         # client settings (also codex, cursor, gemini, ...)
 ```
@@ -114,8 +114,9 @@ bay mcp --print-config claude                         # client settings (also co
 
 `bay mcp` serves 15 tools plus this skill and the docs (MCP resources, `skills/list` / `skills/get`,
 three prompts). `knowledge` mode reads docs and checks TOML offline, the default `read-only` adds
-plans, status, logs and crash bundles, and `deploy` adds pinned deploys from a saved plan (`bay_up`),
-rollback, check-first Ansible runs, restart and cancel. No MCP tool applies a v3 manifest. Modes are
+plans, status, logs, crash bundles and cancel of operations that change nothing, and `deploy` adds pinned
+deploys from a saved plan (`bay_up`), rollback, check-first Ansible runs, restart and cancel of the
+operations that change a box or the fleet. No MCP tool applies a v3 manifest. Modes are
 guardrails of the MCP tools, not a sandbox for an agent that also has a shell. See `docs/install.md`.
 
 ## Rules — operating a fleet
@@ -213,7 +214,9 @@ to reproduce it. The flags that change what a command *means*:
 - `dev --write-compose` — writes `compose.bay-dev.yml` + `.env.bay-dev` instead
   of printing YAML to stdout.
 - `preview up|down <pr_number> --apply` — dry-run manifest generation unless
-  `--apply` is passed.
+  `--apply` is passed. `up --apply` needs a dedicated `env = "preview"` box with no
+  other managed containers. `down --apply` refuses to wipe the box and prints what to
+  remove by hand.
 - `fleet init --scaffold` — generates `hosts/`, `group_vars/`, encrypted `secrets.yml`,
   and `0600` `.vault_pass`.
 - `logs --scrub` — destructive: GDPR erasure that rewrites live and archived

@@ -44,7 +44,10 @@ derp:
 {%   set host_region = h.get('region', '') %}
 {%   for svc_name, svc in (h['services'] | default({})).items() %}
 {%     set svc_regions = svc.regions | default([]) %}
-{%     if svc_regions | length == 0 or host_region in svc_regions %}
+{#     A box with no `group` has regions [<box env>]: match its Ansible
+       groups too, not only `region`. #}
+{%     if svc_regions | length == 0 or host_region in svc_regions
+          or svc_regions | select('in', h.get('group_names', [])) | list | length > 0 %}
 {#       bay_split_dns_domains is the one predicate: the same names make the
          service's routers bind websecure_tailnet (bay_traefik_labels). #}
 {%       for domain in svc | bay_split_dns_domains %}

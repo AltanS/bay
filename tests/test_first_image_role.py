@@ -549,7 +549,8 @@ def _render_build_cmd(text: str, **extra: Any) -> list[str]:
 
 
 def test_remote_build_command_unchanged_without_the_new_vars() -> None:
-    """The full bay deploy path: the same argv as before 2.27.0."""
+    """The full bay deploy path: the same argv as before 2.27.0, except that a
+    build arg is a name only and its value comes from the task environment."""
     before = subprocess.run(
         ["git", "show", "3bd200e:roles/git_deploy/tasks/remote_build.yml"],
         cwd=ROOT, capture_output=True, text=True,
@@ -559,9 +560,13 @@ def test_remote_build_command_unchanged_without_the_new_vars() -> None:
     now = (TASKS / "remote_build.yml").read_text()
     for cache in (False, True):
         old = _render_build_cmd(before.stdout, git_deploy_registry_cache=cache)
+        assert old[old.index("--build-arg") + 1] == "A=1"
+        old[old.index("--build-arg") + 1] = "A"
         assert _render_build_cmd(now, git_deploy_registry_cache=cache) == old
         assert _render_build_cmd(now, git_deploy_registry_cache=cache, _fi_no_moving=False) == old
         assert "reg.example/app:latest" in old
+    (task,) = [t for t in _walk(yaml.safe_load(now)) if "buildx build" in _cmd(t)]
+    assert task["environment"] == "{{ _build.args | default({}) }}"
     kept = _render_build_cmd(now, _fi_no_moving=True)
     assert "reg.example/app:latest" not in kept and f"reg.example/app:{'a' * 12}" in kept
 

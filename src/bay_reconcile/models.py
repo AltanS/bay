@@ -442,6 +442,11 @@ class ReconcilerConfig:
     stop_timeout: int = 30
     #: Seconds a ``release`` one-shot may run (``bay_release_timeout``).
     release_timeout: float = 600.0
+    #: False: never run ``release``. Only the rollback of a webhook build sets it
+    #: (``bay_reconcile.swap --skip-release``): it starts the previous image, and
+    #: the release of that image must not run against a database that the newer
+    #: release already changed. Not a bundle or manifest key.
+    run_release: bool = True
     #: Containers whose log archive is flushed before the executor removes them
     #: (bay.toml ``logs``). Empty means no flush.
     log_flush: frozenset[str] = frozenset()

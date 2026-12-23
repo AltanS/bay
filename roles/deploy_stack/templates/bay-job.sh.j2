@@ -11,6 +11,14 @@ set -euo pipefail
 # The image the main container runs now, so a job always runs the deployed code.
 IMAGE=$(docker inspect --format '{% raw %}{{.Config.Image}}{% endraw %}' {{ job.of | quote }})
 
+{% if job_main.env is defined or job_main.database is defined %}
+# The env file is written for docker compose syntax, where $$ is a literal $.
+# `docker run --env-file` does no such unescaping, so undo it here. docker
+# cannot see that sed failed, so a missing file must stop the job first.
+ENV_FILE={{ (stack_dir ~ '/env/' ~ job.of ~ '.env') | quote }}
+[[ -r "${ENV_FILE}" ]] || { echo "bay-job: cannot read ${ENV_FILE}" >&2; exit 1; }
+
+{% endif %}
 exec docker run --rm \
   --name {{ job_name | quote }} \
   --label {{ ('com.bay.job-of=' ~ job.of) | quote }} \
@@ -20,7 +28,7 @@ exec docker run --rm \
   --network {{ traefik_docker_network | default('services') | quote }} \
 {% endif %}
 {% if job_main.env is defined or job_main.database is defined %}
-  --env-file {{ (stack_dir ~ '/env/' ~ job.of ~ '.env') | quote }} \
+  --env-file <(sed 's/\$\$/$/g' "${ENV_FILE}") \
 {% endif %}
 {% for vol in job_main.volumes | default([]) | bay_prefix_volumes(stack_name | default('bay')) %}
   -v {{ vol | quote }} \

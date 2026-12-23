@@ -40,6 +40,10 @@ Migrate one box at a time, soaking each box for at least 24 hours before advanci
 
 `bay migrate preflight` computes this rollout ordering automatically and prints `recommended_order`.
 
+`bay migrate` picks the fleet in the same order as the other commands (`--fleet`, `BAY_FLEET`, `fleet =` in `bay.toml`, `BAY_FLEET_NAME`, then the fleet folder; see [install.md](install.md)).
+
+PR previews are not part of the migration. `bay preview up --apply` needs a dedicated box with `env = "preview"` that runs no other managed container. `bay preview down --apply` refuses, because `bayd` would remove every container on the box, and prints what to remove by hand.
+
 ## 5-Phase Zero-Downtime Migration Sequence
 
 ### Phase 1: Preflight and Fleet Readiness

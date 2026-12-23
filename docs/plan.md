@@ -385,6 +385,7 @@ Full field definitions live directly in the JSON Schemas: [`src/bay_cli/schemas/
 - Top-level `commit` is the project pin compiled into `services.yml`; `envs.<env>.commit` records what that env last deployed (`bay up staging` updates `commit`, causing `production` to show `drift` until deployed — keep `[deploy.<env>]` tables merged across deploy branches).
 - `previous` stores one rollback level (confirmed pins only; failed/pending `bay up` preserves the prior confirmed `previous`) plus `previous.containers` (`{commit, image}`).
 - `frozen` / `frozen_commit`, `half_boxes`, `claimed_*`, and `adopted.*` track rollback freezes, partial box coverage, active claims, and adopted resource names.
+- `claimed_boxes` is in a `pending` record only. It lists every box in the scope of the run, and the old box of a move, also when that box is in another box env. Bay removes it with the other `claimed_*` keys when the record settles.
 
 ### Several machines, one fleet
 

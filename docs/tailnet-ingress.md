@@ -145,7 +145,7 @@ aliases = []
 3. **Fleet keys:** First `bay route add` requires `--ingress-box <box> --cert-domain <domain>`.
 4. **ACL (`headscale_acl_policy`):** No `bay` verb edits the ACL. Make the two manual edits in [Adding a proxy under default-deny](#adding-a-proxy-under-default-deny) and deploy `--tags headscale` first.
 
-`bay validate` and `bay compile` check `ingress_box`, `cert_domain`, and `upstream` — they do **not** verify items 1–2 in `group_vars`. Missing prerequisites surface as runtime errors in [Diagnosing a broken route](#diagnosing-a-broken-route).
+`bay validate` and `bay compile` check `ingress_box`, `cert_domain`, and `upstream` — they do **not** verify items 1–2 in `group_vars`. The deploy stops when a route sets `identity = true` and `tailnet_identity_enabled` is off on the ingress box. Other missing prerequisites surface as runtime errors in [Diagnosing a broken route](#diagnosing-a-broken-route).
 
 ### The route keys
 
@@ -391,6 +391,8 @@ identity = true
 ```
 
 **Scoping invariant:** `tailnet-identity@file` attaches **only** to opted-in `tailnet_proxies` routes with `identity_inject: true` (compiled from `identity = true`) — there is **no** global header-stripping middleware on unrelated routes ([`../roles/traefik/templates/dynamic/tailnet-proxies.yml.j2`](../roles/traefik/templates/dynamic/tailnet-proxies.yml.j2)). Trusting `X-Tailnet-Device` is safe **only** when paired with the per-port ACL lock above.
+
+**Fail-closed:** The `traefik` role stops the deploy when a route sets `identity_inject: true` and `tailnet_identity_enabled` is off on the ingress box. Without the sidecar the route would have no identity middleware, and the upstream would trust an `X-Tailnet-Device` value that any tailnet client can send.
 
 - **Source (`api` vs `sqlite`):** Use `tailnet_identity_source: api` (default). It queries `http://headscale:8080/api/v1/node` over the Docker network with `tailnet_identity_api_key` and mounts **nothing** from Headscale's state — so a sidecar compromise cannot read `noise_private.key` or `derp_server_private.key`. The `headscale` role refuses `sqlite` (its data dir is `0700` and `db.sqlite` is `0600` root-only, unreadable by the sidecar's non-root user).
 - **Anti-spoof:** The sidecar always emits both headers (`unknown` when unmapped), and Traefik `authResponseHeaders` replaces any client-supplied value.

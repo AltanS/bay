@@ -1117,7 +1117,10 @@ def _add_middleware_labels(labels, name, mw, config):
         labels[f"{pfx}.period"] = str(
             rl.get("period", config.get("traefik_rate_limit_period", "1s"))
         )
-        labels[f"{pfx}.sourceCriterion.ipStrategy.depth"] = "1"
+        # No sourceCriterion: Traefik's rateLimit default is the client's
+        # remote address. ipStrategy.depth=1 read X-Forwarded-For, which
+        # Traefik drops from untrusted clients, so all clients shared one
+        # bucket.
 
     if "in_flight_req" in mw:
         ifr = mw["in_flight_req"]
@@ -1125,7 +1128,10 @@ def _add_middleware_labels(labels, name, mw, config):
         labels[f"{pfx}.amount"] = str(
             ifr.get("amount", config.get("traefik_in_flight_req_amount", 100))
         )
-        labels[f"{pfx}.sourceCriterion.ipStrategy.depth"] = "1"
+        # inFlightReq is not like rateLimit: without a sourceCriterion it
+        # groups by request HOST, one count for all clients. An ipStrategy
+        # with depth 0 is the remote address (checked on Traefik v3.6).
+        labels[f"{pfx}.sourceCriterion.ipStrategy.depth"] = "0"
 
     if "basic_auth" in mw:
         ba = mw["basic_auth"]
@@ -1230,6 +1236,7 @@ def _add_router_labels(labels, name, svc, public_mw, vpn_mw, config=None):
                 secondary_priority="20",
                 primary_entrypoints=vpn_ep,
                 secondary_entrypoints=public_ep,
+                secondary_path_matcher=_public_route_matcher,
                 path=path,
             )
         else:
@@ -1454,8 +1461,9 @@ def _vpn_route_matcher(route):
     Over-matching a VPN route fails closed; narrowing it now would open paths
     that consumers have relied on being covered.
 
-    `public_routes` keeps PathPrefix: there a case variant falls through to
-    the VPN catch-all, which fails closed.
+    `public_routes` is the opposite case (`_public_route_matcher`): it stops
+    at a `/` boundary and compares case-sensitively, because there a path that
+    does not match falls through to the VPN catch-all, which fails closed.
     """
     text = _rule_literal(route)
     out = []
@@ -1626,6 +1634,19 @@ def _path_matcher(path):
     return f"(Path(`{prefix}`) || PathPrefix(`{prefix}/`))"
 
 
+def _public_route_matcher(route: str) -> str:
+    """Render one `public_routes` entry: the exact path, or a prefix on a `/` boundary.
+
+    A plain PathPrefix(`/api`) also matches /api-admin and /apikeys, and served
+    them without the VPN. An entry that ends in `/` stays a plain prefix, which
+    already has the boundary: `/api/` never opened `/api` itself.
+    """
+    text = _rule_literal(route)
+    if text.endswith("/"):
+        return f"PathPrefix(`{text}`)"
+    return _path_matcher(text)
+
+
 def _path_priorities(rule):
     """Explicit priorities for the routers of a path-routed service.
 
@@ -1665,7 +1686,7 @@ def _add_dual_router_labels(
     primary_suffix, secondary_suffix,
     primary_priority, secondary_priority,
     primary_entrypoints="websecure", secondary_entrypoints="websecure",
-    secondary_path_matcher=None, path=None,
+    *, secondary_path_matcher, path=None,
 ):
     """Add labels for a dual-router service (public + vpn split).
 
@@ -1691,9 +1712,6 @@ def _add_dual_router_labels(
 
     # Secondary router (higher priority, path-matched)
     sec = f"{name}{secondary_suffix}"
-    if secondary_path_matcher is None:
-        def secondary_path_matcher(r):
-            return f"PathPrefix(`{_rule_literal(r)}`)"
     path_rules = " || ".join(secondary_path_matcher(r) for r in secondary_routes)
     labels[f"traefik.http.routers.{sec}.rule"] = (
         f"{sec_host} && ({path_rules})"
@@ -1917,12 +1935,17 @@ def _repo_slug(repo, branch="main"):
 
     Uses a human-readable prefix from the repo name plus a short hash suffix
     to prevent collisions from different hosts with the same repo path.
+
+    Only a `/` in the branch is replaced (`release/v1`): it would make the
+    slug a nested path whose parent does not exist. Any other character stays,
+    so the slug of every other branch, and its clone on the box, is unchanged.
+    The hash is over the raw branch, so `a/b` and `a-b` still differ.
     """
     key = f"{repo}|{branch}"
     h = hashlib.sha1(key.encode()).hexdigest()[:8]
     name = repo.rstrip("/").rsplit("/", 1)[-1].replace(".git", "")
     name = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    return f"{name}-{branch}-{h}"
+    return f"{name}-{str(branch).replace('/', '-')}-{h}"
 
 
 def _compute_clone_url(repo, token=None):
@@ -2352,7 +2375,7 @@ def bay_image_consumers(services, service_names):
     return image_map
 
 
-def bay_image_region_map(services, build_service_names):
+def bay_image_region_map(services, build_service_names, default_strategy: str = "local"):
     """Map built image refs to the set of regions that need pull signals.
 
     For each service in build_service_names that has both a build block
@@ -2366,6 +2389,8 @@ def bay_image_region_map(services, build_service_names):
     Args:
         services: Full services dict from services.yml (piped value)
         build_service_names: List of build service names (remote strategy)
+        default_strategy: `git_deploy_build_strategy`, for a build without
+            its own `strategy`
 
     Returns:
         Dict mapping image ref to sorted list of region names, e.g.:
@@ -2378,8 +2403,7 @@ def bay_image_region_map(services, build_service_names):
         build = svc.get("build")
         if not build:
             continue
-        strategy = build.get("strategy", "local")
-        if strategy in ("remote", "push"):
+        if _build_strategy(build, default_strategy) == "remote":
             image = svc.get("image")
             if image:
                 built_images.add(image)

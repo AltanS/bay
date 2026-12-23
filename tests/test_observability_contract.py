@@ -71,6 +71,9 @@ def _preceding_marker_present(line_num: int, window: int = 30) -> bool:
     `_record_failure` (which themselves log and notify). This is a cheap
     structural check — not a semantic one.
 
+    `_log` prints the `[rebuild] ...` marker. It is called for progress lines
+    too, so it counts only close to the exit (the last 12 lines).
+
     `notify_build` is rebuild.sh's wrapper around the shared `bay_notify`
     fan-out (roles/alert_channel); it replaced the old `send_telegram`
     when alerts stopped being Telegram-only.
@@ -83,6 +86,7 @@ def _preceding_marker_present(line_num: int, window: int = 30) -> bool:
         or "notify_build" in block
         or "bay_notify" in block
         or "_record_failure" in block
+        or any(re.match(r'\s*_log "', ln) for ln in content[max(0, line_num - 13) : line_num - 1])
     )
 
 
@@ -404,8 +408,9 @@ def test_exit_path_map_rows_all_carry_an_alert_id_cell():
     # plus the config-only tag failure exit (row 22), plus M121/01's
     # no-input-change exits (rows 23 and 24), plus 2.17.1's repo exit (row 25),
     # plus 2.24.0's restore lock exit (row 28), plus 2.27.0's pull-skip exit (row 29),
-    # plus M114's bay_reconcile.swap failure exit (row 30).
-    assert len(rows) == 30, f"Expected 30 exit-path rows, found {len(rows)}"
+    # plus M114's bay_reconcile.swap failure exit (row 30), plus the alias tag
+    # failure exit (row 31) and the missing env file exit (row 32).
+    assert len(rows) == 32, f"Expected 32 exit-path rows, found {len(rows)}"
 
     malformed: list[str] = []
     for row in rows:
@@ -457,7 +462,7 @@ def test_rebuild_runs_release_before_swap(tmp_path):
     assert "--entrypoint /bin/sh \"$1\" -c 'bin/migrate --yes'" in local_def
     assert '--name "svc-local-release"' in local_def
     assert '--label "com.bay.release-of=svc-local"' in local_def
-    assert '--env-file "${STACK_DIR}/env/svc-local.env"' in local_def
+    assert r"""--env-file <(sed 's/\$\$/$/g' "${STACK_DIR}/env/svc-local.env")""" in local_def
     assert '-v "test_data:/app/data"' in local_def
     assert "timeout --kill-after=10 600 docker run --rm" in local_def
     assert "-p " not in local_def and "traefik." not in local_def

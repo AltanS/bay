@@ -19,6 +19,7 @@ import pathspec
 
 from bay_alert import (
     bay_alert_muted,
+    bay_html_escape,
     bay_route_to_recipients,
     bay_send_telegram,
     bay_send_webhook,
@@ -147,6 +148,72 @@ def _delivery_is_duplicate(delivery_id: str, service: str = "") -> bool:
         while len(_delivery_seen) > DELIVERY_CACHE_SIZE:
             _delivery_seen.popitem(last=False)
         return False
+
+
+def _delivery_forget(delivery_id: str, service: str = "") -> None:
+    """Drop a replay key, so "Redeliver" on GitHub runs the delivery again.
+
+    The key goes in before any work, so two equal deliveries in parallel give
+    one trigger. It comes out again when that work failed.
+    """
+    with _delivery_lock:
+        _delivery_seen.pop(f"{delivery_id}:{service}", None)
+
+
+# Trigger writers run on the server's threads. The lock makes "is a push
+# waiting?" and the write that follows one step.
+_trigger_lock = threading.Lock()
+
+
+def _write_trigger(service: str, text: str, *, replace: bool = True) -> bool:
+    """Put a trigger file in place in one step: a reader never sees it half written.
+
+    The text goes to a temp file first (its name does not end in `.trigger`, so
+    no path unit or watchdog takes it). `replace=True` moves it over a waiting
+    trigger. `replace=False` links it and returns False when one already waits.
+    """
+    TRIGGER_DIR.mkdir(parents=True, exist_ok=True)
+    trigger_path = TRIGGER_DIR / f"{service}.trigger"
+    tmp_path = TRIGGER_DIR / f".{service}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(text)
+        if replace:
+            os.replace(tmp_path, trigger_path)
+        else:
+            try:
+                os.link(tmp_path, trigger_path)
+            except FileExistsError:
+                return False
+        return True
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _push_waits(service: str) -> bool:
+    """True when the waiting trigger of `service` is a normal push (it builds)."""
+    try:
+        lines = (TRIGGER_DIR / f"{service}.trigger").read_text().split("\n")
+    except FileNotFoundError:
+        return False
+    mode = lines[1].strip() if len(lines) > 1 else ""
+    # A pre-1.0 pull trigger is the single line "pull".
+    return mode == "" and lines[0].strip() != "pull"
+
+
+def _write_pull_trigger(service: str, text: str) -> bool:
+    """Write a pull trigger, unless a normal push waits (then return False).
+
+    Replacing that push would lose its commit: it is never built. Its build
+    ends in a new pull signal, so the box still gets the image. A waiting pull
+    is replaced by the newer one. A waiting `no_input_change` trigger is
+    replaced too: it starts no build, so keeping it would drop this pull.
+    """
+    with _trigger_lock:
+        if _write_trigger(service, text, replace=False):
+            return True
+        if _push_waits(service):
+            return False
+        return _write_trigger(service, text)
 
 
 # Service config: {service_name: {"branch": "main", "paths": {"exclude": [...]}}}
@@ -616,6 +683,18 @@ class WebhookHandler(BaseHTTPRequestHandler):
             return
         body, signature_header = verified
 
+        try:
+            self._handle_service_post(service, body, signature_header, corr_id)
+        except BaseException:
+            _delivery_forget(self.headers.get("X-GitHub-Delivery", ""), service)
+            raise
+
+    def _handle_service_post(
+        self, service: str, body: bytes, signature_header: str, corr_id: str
+    ) -> None:
+        """Handle one verified delivery on /webhook/<service> and respond."""
+        delivery_id = self.headers.get("X-GitHub-Delivery", "")
+
         # ── Per-service pull signal (legacy): build server notifying for one service ──
         # Skips branch matching, path filtering, and fan-out routing.
         # Writes "pull" to the trigger file so rebuild.sh runs the pull-only path.
@@ -623,9 +702,18 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self.headers.get(PULL_SIGNAL_HEADER) == "1"
             or self.headers.get(LEGACY_PULL_SIGNAL_HEADER) == "1"  # kept-argo: dual-read, remove in a future major release
         ):
-            TRIGGER_DIR.mkdir(parents=True, exist_ok=True)
-            trigger_path = TRIGGER_DIR / f"{service}.trigger"
-            trigger_path.write_text(f"{corr_id}\npull")
+            if not _write_pull_trigger(service, f"{corr_id}\npull"):
+                print(
+                    f"[webhook] [{corr_id}] Pull signal for {service}: a push "
+                    f"trigger is waiting; kept it",
+                    flush=True,
+                )
+                self._respond_json(200, {
+                    "status": "push_waiting",
+                    "service": service,
+                    "corr_id": corr_id,
+                })
+                return
 
             print(
                 f"[webhook] [{corr_id}] Pull signal received for {service} — "
@@ -667,9 +755,12 @@ class WebhookHandler(BaseHTTPRequestHandler):
         # would build them twice or bounce between regions.
         siblings = [] if is_forwarded else _push_siblings(service)
         if not siblings:
-            self._respond_json(200, self._push_target(
+            response = self._push_target(
                 service, payload, body, signature_header, is_forwarded, corr_id
-            ))
+            )
+            if response["status"] == "forward_failed":
+                _delivery_forget(delivery_id, service)
+            self._respond_json(200, response)
             return
 
         # Each target runs on its own config entry with its own correlation
@@ -683,7 +774,6 @@ class WebhookHandler(BaseHTTPRequestHandler):
             url_failed = True
             response = _target_error(service, corr_id, exc)
 
-        delivery_id = self.headers.get("X-GitHub-Delivery", "")
         results: dict[str, dict] = {}
         for sibling in siblings:
             # Same replay key as the front door (delivery and service). A
@@ -700,6 +790,17 @@ class WebhookHandler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001 - the other siblings must still run
                 results[sibling] = _target_error(sibling, sibling_corr_id, exc)
         response["siblings"] = results
+
+        # "Redeliver" must reach every target that failed. It enters through the
+        # URL service's key, so that one is dropped when a sibling failed too.
+        failed = [
+            name for name, result in results.items()
+            if result.get("status") in ("error", "forward_failed")
+        ]
+        for name in failed:
+            _delivery_forget(delivery_id, name)
+        if url_failed or failed or response["status"] == "forward_failed":
+            _delivery_forget(delivery_id, service)
 
         accepted = any(
             r.get("status") in ("triggered", "forwarded") for r in results.values()
@@ -815,41 +916,46 @@ class WebhookHandler(BaseHTTPRequestHandler):
         pusher = payload.get("pusher", {}).get("name", "unknown")
         repo = payload.get("repository", {}).get("full_name", "unknown")
 
+        # Text from the payload goes into Telegram HTML: escape it, or Telegram
+        # answers 400 and the alert is lost. Escape after the cut above, so an
+        # entity is never split.
+        commit_html = bay_html_escape(commit_msg)
+        pusher_html = bay_html_escape(pusher)
+        repo_html = bay_html_escape(repo)
+        branch_html = bay_html_escape(expected_branch)
+
         if write_local and mode:
             # Tag only: no build and no recreate follow, so no alert either.
             # A trigger that is already waiting is never replaced: it is a
             # normal push (or a manual rebuild) whose build covers this one,
             # or a tag-only one that rebuild.sh checks over the same range.
-            TRIGGER_DIR.mkdir(parents=True, exist_ok=True)
-            trigger_path = TRIGGER_DIR / f"{service}.trigger"
-            try:
-                with trigger_path.open("x") as fh:
-                    fh.write(f"{corr_id}\n{mode}")
+            with _trigger_lock:
+                written = _write_trigger(service, f"{corr_id}\n{mode}", replace=False)
+            if written:
                 print(
                     f"[webhook] [{corr_id}] Triggered {mode} for {service} "
                     f"(branch: {expected_branch}, files: {len(changed_files)})",
                     flush=True,
                 )
-            except FileExistsError:
+            else:
                 print(
                     f"[webhook] [{corr_id}] {service}: a trigger is already waiting; "
                     f"kept it, {mode} not written",
                     flush=True,
                 )
         elif write_local:
-            TRIGGER_DIR.mkdir(parents=True, exist_ok=True)
-            trigger_path = TRIGGER_DIR / f"{service}.trigger"
-            trigger_path.write_text(f"{corr_id}\n")
+            with _trigger_lock:
+                _write_trigger(service, f"{corr_id}\n")
 
             send_alert(
                 "webhook.received",
                 "\U0001f514 <b>Webhook received</b>\n\n"
                 f"\u25b8 Host:       <code>{HOSTNAME}</code>\n"
                 f"\u25b8 Service:    <code>{service}</code>\n"
-                f"\u25b8 Repo:       <code>{repo}</code>\n"
-                f"\u25b8 Branch:     <code>{expected_branch}</code>\n"
-                f"\u25b8 Commit:     <code>{commit_sha}</code> {commit_msg}\n"
-                f"\u25b8 Pusher:     <code>{pusher}</code>\n"
+                f"\u25b8 Repo:       <code>{repo_html}</code>\n"
+                f"\u25b8 Branch:     <code>{branch_html}</code>\n"
+                f"\u25b8 Commit:     <code>{commit_sha}</code> {commit_html}\n"
+                f"\u25b8 Pusher:     <code>{pusher_html}</code>\n"
                 f"\u25b8 Time:       {format_timestamp()}"
             )
             print(
@@ -901,8 +1007,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
                     f"\u25b8 Host:       <code>{HOSTNAME}</code>\n"
                     f"\u25b8 Service:    <code>{service}</code>\n"
                     f"\u25b8 Peer:       <code>{peer_region}</code>\n"
-                    f"\u25b8 URL:        <code>{peer_url}</code>\n"
-                    f"\u25b8 Error:      <code>{exc}</code>"
+                    f"\u25b8 URL:        <code>{bay_html_escape(peer_url)}</code>\n"
+                    f"\u25b8 Error:      <code>{bay_html_escape(exc)}</code>"
                 )
 
         if write_local:
@@ -943,6 +1049,15 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if verified is None:
             return
         body, _signature_header = verified
+
+        try:
+            self._trigger_image_pull(body, corr_id)
+        except BaseException:
+            _delivery_forget(self.headers.get("X-GitHub-Delivery", ""), "pull-image")
+            raise
+
+    def _trigger_image_pull(self, body: bytes, corr_id: str) -> None:
+        """Write the pull triggers for one verified image signal and respond."""
 
         # Parse JSON body for image ref
         try:
@@ -990,36 +1105,47 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 trigger_text += f"\n{built_at}"
 
         # Write "pull" trigger for each local service
-        TRIGGER_DIR.mkdir(parents=True, exist_ok=True)
         triggered = []
+        kept = []
         for svc_name in local_services:
-            trigger_path = TRIGGER_DIR / f"{svc_name}.trigger"
-            trigger_path.write_text(trigger_text)
-            triggered.append(svc_name)
+            if _write_pull_trigger(svc_name, trigger_text):
+                triggered.append(svc_name)
+            else:
+                kept.append(svc_name)
 
         print(
             f"[webhook] [{corr_id}] Image-level pull signal for {image_ref} — "
             f"triggered {len(triggered)} services: {', '.join(triggered)}",
             flush=True,
         )
+        if kept:
+            print(
+                f"[webhook] [{corr_id}] A push trigger is waiting, kept it: "
+                f"{', '.join(kept)}",
+                flush=True,
+            )
 
-        svc_list = ", ".join(f"<code>{s}</code>" for s in triggered)
-        send_alert(
-            "webhook.image_pull_signal_received",
-            "\U0001f4e6 <b>Image pull signal received</b>\n\n"
-            f"\u25b8 Host:       <code>{HOSTNAME}</code>\n"
-            f"\u25b8 Image:      <code>{image_ref}</code>\n"
-            f"\u25b8 Services:   {svc_list}\n"
-            f"\u25b8 Time:       {format_timestamp()}\n\n"
-            f"Pulling image and restarting {len(triggered)} container(s)."
-        )
+        if triggered:
+            svc_list = ", ".join(f"<code>{s}</code>" for s in triggered)
+            send_alert(
+                "webhook.image_pull_signal_received",
+                "\U0001f4e6 <b>Image pull signal received</b>\n\n"
+                f"\u25b8 Host:       <code>{HOSTNAME}</code>\n"
+                f"\u25b8 Image:      <code>{image_ref}</code>\n"
+                f"\u25b8 Services:   {svc_list}\n"
+                f"\u25b8 Time:       {format_timestamp()}\n\n"
+                f"Pulling image and restarting {len(triggered)} container(s)."
+            )
 
-        self._respond_json(200, {
+        response = {
             "status": "pull_triggered",
             "image": image_ref,
             "services": triggered,
             "corr_id": corr_id,
-        })
+        }
+        if kept:
+            response["push_waiting"] = kept
+        self._respond_json(200, response)
 
     def _read_verified_body(self, service: str):
         """Bounded read + HMAC check + replay check. The single front door.

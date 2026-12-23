@@ -76,11 +76,19 @@
   no_log: true
   changed_when: false
 
+# Fetch and reset, as rebuild.sh does: the checkout is build-only, and a pull
+# stops for good after a forced push. Both run under rebuild.sh's repo lock
+# (fd 9: /bin/sh takes one digit), so a webhook build does not move the tree
+# at the same time. Only this one lock is taken, so it cannot deadlock with
+# rebuild.sh, which takes the box build lock first and this one second.
 - name: "{{ _repo_group.slug }} — Pull latest changes (token)"
-  ansible.builtin.command:
-    cmd: >-
-      git -c url.{{ _repo_group.clone_url }}.insteadOf={{ _repo_group.repo }}
-      pull origin {{ _repo_group.branch }}
+  ansible.builtin.shell:
+    cmd: |
+      set -e
+      exec 9>{{ (git_deploy_build_dir ~ '/shared/' ~ _repo_group.slug ~ '/repo/.git/rebuild.lock') | quote }}
+      flock -x -w {{ git_deploy_build_lock_timeout | default(3600) }} 9
+      git -c url.{{ _repo_group.clone_url | quote }}.insteadOf={{ _repo_group.repo | quote }} fetch origin {{ _repo_group.branch | quote }}
+      git reset --hard FETCH_HEAD
     chdir: "{{ git_deploy_build_dir }}/shared/{{ _repo_group.slug }}/repo"
   environment:
     GIT_ASKPASS: "{{ _repo_group_askpass }}"
@@ -91,8 +99,13 @@
   no_log: true
 
 - name: "{{ _repo_group.slug }} — Pull latest changes (deploy key)"
-  ansible.builtin.command:
-    cmd: git pull origin {{ _repo_group.branch }}
+  ansible.builtin.shell:
+    cmd: |
+      set -e
+      exec 9>{{ (git_deploy_build_dir ~ '/shared/' ~ _repo_group.slug ~ '/repo/.git/rebuild.lock') | quote }}
+      flock -x -w {{ git_deploy_build_lock_timeout | default(3600) }} 9
+      git fetch origin {{ _repo_group.branch | quote }}
+      git reset --hard FETCH_HEAD
     chdir: "{{ git_deploy_build_dir }}/shared/{{ _repo_group.slug }}/repo"
   environment:
     GIT_SSH_COMMAND: >-

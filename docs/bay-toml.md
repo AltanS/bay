@@ -177,7 +177,7 @@ Converts legacy YAML fleets into `bay.fleet.toml` (`format = 2`), `projects/<nam
 6. `needs` uses one form per file: either `needs = [...]` lists or `[needs.<name>]` tables everywhere.
 7. `name` matches `[a-z0-9]`, `-`, starting with a letter/digit, never ending in `-<env>` for any `[deploy.<env>]`, and never changes.
 8. Main container: `<name>` in `primary_env` (default `production`), `<name>-<env>` otherwise. Service `<s>`: `<name>-<s>` or `<name>-<env>-<s>`. Service names cannot be `web`, start with `<env>-`, or start with `job-`; volume names cannot start with `<env>-`.
-9. `open`, `locked` and `path` values start with `/`. Only `[services.<name>].path` matches on a segment boundary (`/api` matches `/api/x`, not `/apiary`), and a longer `path` wins. `open` and `locked` are plain prefixes: `/admin` also matches `/administrator`. `locked` ignores case (`PathRegexp((?i)^/admin)`); `open` does not.
+9. `open`, `locked` and `path` values start with `/`. `[services.<name>].path` and `open` match on a segment boundary: `/api` matches `/api` and `/api/x`, not `/apiary` or `/api-admin`. A longer `path` wins. An `open` value that ends in `/` matches only what is below it (`/api/` does not open `/api`). `locked` is a plain prefix: `/admin` also matches `/administrator`. `locked` ignores case (`PathRegexp((?i)^/admin)`); `open` does not.
 10. `health` is required (path or `"none"`) whenever `[access.password]` is set. Routed health paths bypass password by exact match.
 11. `port` is required when `access.mode` is `public` or `tailnet`, when a service sets `path`/`domain`/`expose`, or when `health` is probed.
 12. At least one `[deploy.<env>]` table is required (`[a-z0-9]` names only).
@@ -324,7 +324,7 @@ mode = "public"                # public | tailnet | internal
                                # public   = internet, HTTPS via Let's Encrypt
                                # tailnet  = only devices on the fleet VPN (compiles to `access: vpn`)
                                # internal = no route; reachable only by containers that need it
-open   = ["/webhooks"]         # paths opened to public; bypass mode AND password; a plain prefix
+open   = ["/webhooks"]         # paths opened to public; bypass mode AND password; also /webhooks/x, not /webhooks-admin
 locked = ["/admin"]            # paths locked to the tailnet; a plain prefix, so it also covers /administrator
 # A locked path also needs the password when [access.password] is set. An open path stays open in every environment.
 [access.limits]                # per source IP; default = fleet setting

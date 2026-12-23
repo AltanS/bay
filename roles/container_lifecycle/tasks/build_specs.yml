@@ -196,7 +196,11 @@
                    else {})
          | combine({'healthcheck': {'test': _acc.healthcheck.test,
                                     'interval': _acc.healthcheck.interval | default('10s'),
-                                    'retries': _acc.healthcheck.retries | default(3)}}
+                                    'retries': _acc.healthcheck.retries | default(3)}
+                                   | combine({'timeout': _acc.healthcheck.timeout}
+                                             if _acc.healthcheck.timeout is defined else {})
+                                   | combine({'start_period': _acc.healthcheck.start_period}
+                                             if _acc.healthcheck.start_period is defined else {})}
                    if _acc.healthcheck is defined
                    else {})
          | combine({'mem_limit': _acc.mem_limit}
@@ -547,12 +551,12 @@
         traefik.http.routers.bay-webhook.tls.certresolver: letsencrypt
         # Public, unauthenticated front door: the HMAC check happens after the
         # request is accepted, so an attacker without the secret can still
-        # spend the receiver's threads. Bound it at the edge. Same label shape
-        # as the per-service opt-in rate limit in _service.j2.
+        # spend the receiver's threads. Bound it at the edge, per client
+        # address (the rateLimit default). Same label shape as the per-service
+        # opt-in rate limit in bay_traefik_labels.
         traefik.http.middlewares.bay-webhook-ratelimit.ratelimit.average: "{{ webhook_rate_limit_average | default(10) | string }}"
         traefik.http.middlewares.bay-webhook-ratelimit.ratelimit.burst: "{{ webhook_rate_limit_burst | default(30) | string }}"
         traefik.http.middlewares.bay-webhook-ratelimit.ratelimit.period: "{{ webhook_rate_limit_period | default('1s') }}"
-        traefik.http.middlewares.bay-webhook-ratelimit.ratelimit.sourceCriterion.ipStrategy.depth: "1"
         traefik.http.routers.bay-webhook.middlewares: public-chain,bay-webhook-ratelimit
         traefik.http.services.bay-webhook.loadbalancer.server.port: "9000"
         com.centurylinklabs.watchtower.enable: "false"

@@ -5,8 +5,9 @@
 #   -10  crowdsec/crowdsec6 (bouncer-managed — CAPI + local bans)
 #     0  filter (base firewall — port allowlist + default drop)
 #
-# Trusted admin IPs are excluded via the bouncer's exclude_ips config
-# (not nftables chains — accept in one chain doesn't prevent drop in the next).
+# Trusted admin IPs (crowdsec_trusted_ips) are on a CrowdSec allowlist, so no
+# ban reaches the bouncer. An nftables chain cannot do that: accept in one chain
+# doesn't prevent drop in the next.
 #
 # Traefik uses network_mode: host, so traffic hits nftables directly.
 # Static CIDR blocklist loaded from /etc/nftables.d/ (managed by crowdsec role).

@@ -14,8 +14,11 @@ OOMScoreAdjust=1000
 {% if git_deploy_build_mem_limit | default('') | length > 0 %}
 MemoryMax={{ git_deploy_build_mem_limit }}
 {% endif %}
-# Kill hung builds after this timeout (override: git_deploy_build_timeout)
-TimeoutStartSec={{ git_deploy_build_timeout }}
+# The build time (git_deploy_build_timeout) plus the wait for the build lock
+# (git_deploy_build_lock_timeout): a push that queues behind other builds must
+# not be killed for it, because its trigger is gone then. rebuild.sh ends a hung
+# build itself after git_deploy_build_timeout; this limit is the last resort.
+TimeoutStartSec={{ (git_deploy_build_timeout | int) + (git_deploy_build_lock_timeout | default(3600) | int) }}
 # Alert credentials (roles/alert_channel). systemd reads this as PID 1, before
 # it drops to User=, so a 0600 root:root file still reaches an unprivileged
 # unit. `-` tolerates a host that has not been re-provisioned yet.

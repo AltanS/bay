@@ -391,3 +391,10 @@
          else false }}
   when: (_headscale_container_exists.stdout | default('') | trim) | length > 0
   tags: [headscale]
+
+# Restart now, not at the end of the play. A later task that fails would drop
+# the pending restart, and the next run sees no change: a revoked ACL grant
+# would stay active. The handler skips a host that has no container yet.
+- name: Run the pending headscale restart
+  ansible.builtin.meta: flush_handlers
+  tags: [headscale]

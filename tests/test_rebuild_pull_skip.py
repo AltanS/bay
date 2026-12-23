@@ -48,6 +48,7 @@ case "$1" in
     case "${fmt}" in
       "{{.Image}}") cat "${FAKE}/container" ;;
       "{{.State.Running}} {{.State.Restarting}}") cat "${FAKE}/state" ;;
+      "{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}") echo "$(cat "${FAKE}/state") 0" ;;
       "{{.State.Running}}") cut -d' ' -f1 "${FAKE}/state" ;;
       *"State.Health"*) echo none ;;
       *) echo "" ;;

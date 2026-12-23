@@ -56,7 +56,6 @@
       - "traefik.http.middlewares.bay-webhook-ratelimit.ratelimit.average={{ webhook_rate_limit_average | default(10) }}"
       - "traefik.http.middlewares.bay-webhook-ratelimit.ratelimit.burst={{ webhook_rate_limit_burst | default(30) }}"
       - "traefik.http.middlewares.bay-webhook-ratelimit.ratelimit.period={{ webhook_rate_limit_period | default('1s') }}"
-      - "traefik.http.middlewares.bay-webhook-ratelimit.ratelimit.sourceCriterion.ipStrategy.depth=1"
       - "traefik.http.routers.bay-webhook.middlewares=public-chain,bay-webhook-ratelimit"
       - "traefik.http.services.bay-webhook.loadbalancer.server.port=9000"
 {% if watchtower_enabled | default(false) %}

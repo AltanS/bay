@@ -727,9 +727,9 @@ def test_rebuild_labels_bind_the_tailnet_listener_on_a_split_host() -> None:
         traefik_split_entrypoints=True, nftables_tailnet_ip_guard=True,
     )
     block = rendered[rendered.index("_run_container()"):]
-    assert "-l 'traefik.http.routers.app.entrypoints=websecure,websecure_tailnet'" in block
-    assert "-l 'traefik.http.routers.app-vpn.entrypoints=websecure,websecure_tailnet'" in block
-    assert "-l 'traefik.http.routers.app-tailnet.entrypoints=websecure_tailnet'" in block
+    assert "-l traefik.http.routers.app.entrypoints=websecure,websecure_tailnet " in block
+    assert "-l traefik.http.routers.app-vpn.entrypoints=websecure,websecure_tailnet " in block
+    assert "-l traefik.http.routers.app-tailnet.entrypoints=websecure_tailnet " in block
     assert "-l 'traefik.http.routers.app-tailnet.rule=Host(`admin.example.com`)'" in block
 
 
@@ -747,7 +747,7 @@ def test_rebuild_labels_unchanged_on_a_host_that_is_not_split() -> None:
         }
     }
     rendered = _render_rebuild_sh(services, ["app"], gateway_bind_ip="100.64.0.6")
-    assert "-l 'traefik.http.routers.app-vpn.entrypoints=websecure' " in rendered
+    assert "-l traefik.http.routers.app-vpn.entrypoints=websecure " in rendered
     assert "websecure_tailnet" not in rendered
 
 

@@ -134,8 +134,12 @@ def _job_argv(tmp_path: Path, command: Any) -> list[str]:
         f'printf "%s\\0" "$@" >{out}\n'
     )
     docker.chmod(0o755)
+    # The job refuses to start without its env file.
+    env_dir = tmp_path / "env"
+    env_dir.mkdir(exist_ok=True)
+    (env_dir / "shop.env").write_text("A=1\n")
     path = tmp_path / "job.sh"
-    path.write_text(script)
+    path.write_text(script.replace("/opt/bay/env/", f"{env_dir}/"))
     done = subprocess.run(
         ["bash", str(path)], capture_output=True, text=True,
         env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"},

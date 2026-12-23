@@ -117,5 +117,10 @@ Packages: <code>$(bay_html_escape "${pkg_lines}")</code>${pkg_note}
 ${kernel_line}"
 
 bay_notify host.reboot_pending "${message}"
-last_alert="${now}"
-write_state
+# A failed or muted send is not an alert: the next run sends it again.
+case "${BAY_NOTIFY_RESULT:-nosink}" in
+  sent | nosink)
+    last_alert="${now}"
+    write_state
+    ;;
+esac

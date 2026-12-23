@@ -1,0 +1,118 @@
+---
+# Trusted IPs: full-sync crowdsec_trusted_ips into the CrowdSec allowlist
+# `bay-trusted`. main.yml imports this file before the bouncer starts.
+#
+# Checked against CrowdSec 1.7.6 and 1.8.2. An entry in an allowlist:
+#   - removes the bans that already exist for it (local and community list),
+#   - stops new local bans and alerts,
+#   - filters the community list at each pull.
+# One gap stays: a community-list ban of a whole RANGE is kept when only a
+# single address inside it is trusted. Trust the range to close it.
+#
+# The role used to write `exclude_ips` into the firewall bouncer config. No
+# bouncer version has that key, so the trusted IPs had no effect at all.
+
+- name: Remove the exclude_ips block that the bouncer never read
+  ansible.builtin.blockinfile:
+    path: /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml
+    marker: "# {mark} ANSIBLE MANAGED - trusted IPs excluded from bouncer enforcement"
+    state: absent
+  notify: Restart crowdsec-firewall-bouncer
+  when:
+    - crowdsec_enabled | bool
+    - crowdsec_firewall_bouncer_enabled | bool
+
+# rc 1 is a normal answer here: "not found" (no list yet) or "unknown command"
+# (a CrowdSec without allowlists). Anything else means the local API is not up
+# yet, so wait for it. A check run on a new box has no cscli at all.
+- name: Read the trusted IP allowlist
+  ansible.builtin.command:
+    argv: [cscli, allowlists, inspect, "{{ crowdsec_trusted_allowlist }}", -o, json]
+  register: _trusted_list
+  until: >-
+    _trusted_list.rc | default(1) == 0
+    or 'not found' in _trusted_list.stderr | default('')
+    or 'unknown command' in _trusted_list.stderr | default('')
+    or ansible_check_mode
+  failed_when: >-
+    not ansible_check_mode
+    and _trusted_list.rc | default(1) != 0
+    and 'not found' not in _trusted_list.stderr | default('')
+    and 'unknown command' not in _trusted_list.stderr | default('')
+  retries: 5
+  delay: 2
+  changed_when: false
+  check_mode: false
+  when: crowdsec_enabled | bool
+
+- name: Stop when this CrowdSec cannot hold trusted IPs
+  ansible.builtin.fail:
+    msg: >-
+      crowdsec_trusted_ips is set, but the CrowdSec on this box has no
+      `cscli allowlists` command, so nothing protects these addresses from a
+      ban. Upgrade the package (sudo apt-get install --only-upgrade crowdsec)
+      and run this again, or empty crowdsec_trusted_ips.
+  when:
+    - crowdsec_enabled | bool
+    - crowdsec_trusted_ips | default([], true) | length > 0
+    - "'unknown command' in _trusted_list.stderr | default('')"
+
+- name: Compare the trusted IP allowlist with crowdsec_trusted_ips
+  ansible.builtin.set_fact:
+    _trusted_changes: >-
+      {{ (_trusted_list.stdout | default('') if _trusted_list.rc | default(1) == 0 else '')
+         | crowdsec_allowlist_changes(crowdsec_trusted_ips | default([], true)) }}
+  when: crowdsec_enabled | bool
+
+- name: Create the trusted IP allowlist
+  ansible.builtin.command:
+    argv: [cscli, allowlists, create, "{{ crowdsec_trusted_allowlist }}", -d, "Bay crowdsec_trusted_ips"]
+  changed_when: true
+  when:
+    - crowdsec_enabled | bool
+    - _trusted_list.rc | default(1) != 0
+    - _trusted_changes.add | length > 0
+
+- name: Add the missing trusted IPs
+  ansible.builtin.command:
+    argv: [cscli, allowlists, add, "{{ crowdsec_trusted_allowlist }}", "{{ item }}", -d, "Bay crowdsec_trusted_ips"]
+  loop: "{{ _trusted_changes.add | default([]) }}"
+  changed_when: true
+  when: crowdsec_enabled | bool
+
+- name: Remove the IPs that are no longer trusted
+  ansible.builtin.command:
+    argv: [cscli, allowlists, remove, "{{ crowdsec_trusted_allowlist }}", "{{ item }}"]
+  loop: "{{ _trusted_changes.remove | default([]) }}"
+  changed_when: true
+  when: crowdsec_enabled | bool
+
+# `cscli allowlists add` answers exit code 0 also when it refuses a value. Only
+# a second read proves that the addresses are protected.
+- name: Read the trusted IP allowlist again
+  ansible.builtin.command:
+    argv: [cscli, allowlists, inspect, "{{ crowdsec_trusted_allowlist }}", -o, json]
+  register: _trusted_list_after
+  changed_when: false
+  when:
+    - crowdsec_enabled | bool
+    - not ansible_check_mode
+    - (_trusted_changes.add + _trusted_changes.remove) | length > 0
+
+- name: Check that every trusted IP is on the allowlist
+  ansible.builtin.assert:
+    that:
+      - _trusted_left.add | length == 0
+      - _trusted_left.remove | length == 0
+    fail_msg: >-
+      CrowdSec did not take the change of the allowlist
+      {{ crowdsec_trusted_allowlist }}. Missing: {{ _trusted_left.add | join(', ') or 'none' }}.
+      Not removed: {{ _trusted_left.remove | join(', ') or 'none' }}.
+    quiet: true
+  vars:
+    _trusted_left: >-
+      {{ _trusted_list_after.stdout | default('')
+         | crowdsec_allowlist_changes(crowdsec_trusted_ips | default([], true)) }}
+  when:
+    - crowdsec_enabled | bool
+    - _trusted_list_after is not skipped

@@ -186,8 +186,9 @@ def _release(client: DockerClient, spec: ContainerSpec, cfg: ReconcilerConfig) -
     Called after the pull and before anything stops the old container. A
     non-zero exit or a timeout raises :class:`ReleaseFailed`, which fails the
     action: the old container keeps serving and the receipt says ``failed``.
+    ``cfg.run_release`` False skips it (a rollback to the previous image).
     """
-    if not spec.release:
+    if not spec.release or not cfg.run_release:
         return
     code, tail = client.run_release(spec, timeout=cfg.release_timeout)
     if code == 0:

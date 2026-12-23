@@ -699,6 +699,7 @@ case "$1" in
     case "${fmt}" in
       "{{.Image}}") cat "${FAKE}/container" ;;
       "{{.State.Running}} {{.State.Restarting}}") cat "${FAKE}/state" ;;
+      "{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}") echo "$(cat "${FAKE}/state") 0" ;;
       "{{.State.Running}}") cut -d' ' -f1 "${FAKE}/state" ;;
       "{{.Id}}") cat "${FAKE}/container_id" ;;
       *"State.Health"*) echo none ;;

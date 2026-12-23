@@ -7,17 +7,21 @@ Covers:
 - Zero-match dry-run + `--yes` short-circuits (no _scrub_execute call).
 - Unknown service exits non-zero.
 - `--help` advertises `--scrub`, `--pattern`, `--yes`.
+- The count command reads the same files as scrub-logs.sh, NUL bytes included.
 - `_operator_identity()` falls back to 'unknown' when git isn't available.
 """
 
 from __future__ import annotations
 
+import gzip
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
 import typer
 from typer.testing import CliRunner
 
+from bay_cli.commands import ops
 from bay_cli.commands.ops import (
     _operator_identity,
     logs,
@@ -231,3 +235,32 @@ def test_operator_identity_fallback_on_empty():
     with patch("bay_cli.commands.ops.subprocess.run") as mock_run:
         mock_run.return_value.stdout = "\n"
         assert _operator_identity() == "unknown"
+
+
+# ── the count command itself, run for real ───────────────────────────
+
+
+def test_count_covers_plain_rotated_files_and_binary_bytes(tmp_path: Path, monkeypatch):
+    """The preview counts the files scrub-logs.sh edits: live.log, <date>.log
+    and *.log.gz. A NUL byte does not hide a match; other .log files stay out."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    body = b"\x00binary\nuser@example.com one\nother\nuser@example.com two\n"
+    (log_dir / "live.log").write_bytes(body)
+    (log_dir / "2026-04-20.log").write_bytes(body)
+    (log_dir / "2026-04-19.log.gz").write_bytes(gzip.compress(body))
+    (log_dir / "notes.log").write_bytes(body)
+    monkeypatch.setattr(ops, "_archive_path_for", lambda *_: f"{log_dir}/")
+
+    def on_host(_env, snippet, **_):
+        proc = subprocess.run(["sh", "-c", snippet], capture_output=True, text=True)
+        proc.stdout = f"box1 | CHANGED | rc=0 >>\n{proc.stdout}"
+        return proc
+
+    monkeypatch.setattr(ops, "_run_on_host", on_host)
+    problems: list[str] = []
+    counts = ops._scrub_count_matches(
+        "production", tmp_path, "testapp", "whoami", "user@example", None, problems=problems
+    )
+    assert problems == []
+    assert counts == {"box1: live.log": 2, "box1: 2026-04-20.log": 2, "box1: 2026-04-19.log.gz": 2}

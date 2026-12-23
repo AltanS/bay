@@ -51,7 +51,7 @@ mode = "public"                # public | tailnet | internal
                                # public   = internet, HTTPS via Let's Encrypt
                                # tailnet  = only devices on the fleet VPN (compiles to `access: vpn`)
                                # internal = no route; reachable only by containers that need it
-open   = ["/webhooks"]         # paths opened to public; bypass mode AND password; a plain prefix
+open   = ["/webhooks"]         # paths opened to public; bypass mode AND password; also /webhooks/x, not /webhooks-admin
 locked = ["/admin"]            # paths locked to the tailnet; a plain prefix, so it also covers /administrator
 # A locked path also needs the password when [access.password] is set. An open path stays open in every environment.
 [access.limits]                # per source IP; default = fleet setting

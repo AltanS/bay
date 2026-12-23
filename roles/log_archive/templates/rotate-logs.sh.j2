@@ -126,6 +126,15 @@ audit_line() {
   maybe_chattr_a "$PRUNE_LOG"
 }
 
+# Rotation names the checksum <date>.log.gz.sha256 also when `compress: false`
+# leaves a plain <date>.log. scrub-logs.sh uses the same rule.
+sidecar_of() {
+  case "$1" in
+    *.gz) printf '%s.sha256\n' "$1" ;;
+    *)    printf '%s.gz.sha256\n' "$1" ;;
+  esac
+}
+
 safe_rm() {
   # chattr-unlock the file, then delete. Caller MUST have written a
   # manifest entry (via audit_line) first — that ordering is the
@@ -141,12 +150,27 @@ safe_rm() {
 # if the archiver is in the middle of a tick we wait up to 30s and
 # then take the lock ourselves.
 
+# The trap starts the timer again on every way out (a full disk, a failed
+# gzip, a unit timeout). Without it one failed rotation ends log archival.
+ARCHIVER_STOPPED=0
+resume_archiver() {
+  (( ARCHIVER_STOPPED )) || return 0
+  systemctl start "$ARCHIVER_TIMER" 2>/dev/null || true
+  ARCHIVER_STOPPED=0
+}
+on_exit() {
+  local rc=$?
+  resume_archiver
+  exit "$rc"
+}
+trap on_exit EXIT
+
+ARCHIVER_STOPPED=1
 systemctl stop "$ARCHIVER_TIMER" 2>/dev/null || true
 
 exec 8>"$LOCK"
 if ! flock -w 30 8; then
   echo "rotate-logs[$SVC]: archiver still running after 30s — aborting rotation" >&2
-  systemctl start "$ARCHIVER_TIMER" 2>/dev/null || true
   exit 1
 fi
 
@@ -198,7 +222,7 @@ fi
 
 flock -u 8
 exec 8>&-
-systemctl start "$ARCHIVER_TIMER" 2>/dev/null || true
+resume_archiver
 
 # ── PRUNE: age ────────────────────────────────────────────────────────
 # Files older than `days` days by mtime. `find -mtime +N` means strictly
@@ -209,7 +233,7 @@ age_candidates=()
 if [[ -n "$days" && "$days" =~ ^[0-9]+$ && "$days" -gt 0 ]]; then
   while IFS= read -r -d '' f; do
     age_candidates+=("$f")
-  done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.log.gz' -mtime +"$((days - 1))" -print0 2>/dev/null || true)
+  done < <(find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log.gz' -o -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].log' \) -mtime +"$((days - 1))" -print0 2>/dev/null || true)
 fi
 
 age_count=${{ '{' }}#age_candidates[@]}
@@ -225,15 +249,16 @@ if (( age_count > 0 )); then
   for f in "${age_candidates[@]}"; do
     audit_line "$f" "age"
     safe_rm "$f"
-    if [[ -e "${f}.sha256" ]]; then
-      audit_line "${f}.sha256" "age"
-      safe_rm "${f}.sha256"
+    sidecar="$(sidecar_of "$f")"
+    if [[ -e "$sidecar" ]]; then
+      audit_line "$sidecar" "age"
+      safe_rm "$sidecar"
     fi
   done
 fi
 
 # ── PRUNE: size ──────────────────────────────────────────────────────
-# If total .gz bytes exceed max_total_size, delete oldest-first until
+# If the total bytes of the rotated files exceed max_total_size, delete oldest-first until
 # we fit. Alert + manifest every deletion, same ordering as age prune.
 
 if [[ -n "$max_total_size" ]]; then
@@ -243,7 +268,7 @@ if [[ -n "$max_total_size" ]]; then
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
     current+=("$f")
-  done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.log.gz' -printf '%T@\t%p\n' 2>/dev/null | sort -n | cut -f2-)
+  done < <(find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log.gz' -o -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].log' \) -printf '%T@\t%p\n' 2>/dev/null | sort -n | cut -f2-)
 
   total=0
   for f in "${current[@]}"; do
@@ -275,9 +300,10 @@ if [[ -n "$max_total_size" ]]; then
     for f in "${size_candidates[@]}"; do
       audit_line "$f" "size"
       safe_rm "$f"
-      if [[ -e "${f}.sha256" ]]; then
-        audit_line "${f}.sha256" "size"
-        safe_rm "${f}.sha256"
+      sidecar="$(sidecar_of "$f")"
+      if [[ -e "$sidecar" ]]; then
+        audit_line "$sidecar" "size"
+        safe_rm "$sidecar"
       fi
     done
   fi

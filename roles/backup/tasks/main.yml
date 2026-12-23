@@ -54,6 +54,18 @@
     - backup_enabled
     - item.method == ''
 
+# Before the role writes anything: a line that a timer cannot express (for
+# example day of month and day of week together) stops the deploy here, with
+# the target in the message, not halfway through the timer units.
+- name: Check that a systemd timer can run each backup schedule
+  ansible.builtin.assert:
+    that: (item.schedule | bay_on_calendar(item.utc | default(false), item.name)) | length > 0
+    quiet: true
+  loop: "{{ _backup_accessories | default([]) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: backup_enabled
+
 - name: Display resolved backup accessories
   ansible.builtin.debug:
     msg: "{{ item.name }}: method={{ item.method }}, schedule={{ item.schedule }}, retain={{ item.retain }}"

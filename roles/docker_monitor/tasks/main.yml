@@ -15,6 +15,18 @@
   when: docker_monitor_enabled
   become: true
 
+# The monitor reads alert.env only when it starts. Its checksum goes into the
+# unit, so a new token changes the unit and restarts the monitor, also after a
+# run that failed.
+- name: Read the checksum of the alert credential file
+  ansible.builtin.stat:
+    path: "{{ alert_env_path | default('/etc/bay/alert.env') }}"
+    checksum_algorithm: sha256
+  register: _docker_monitor_alert_env
+  when: docker_monitor_enabled
+  become: true
+  become_user: root
+
 - name: Deploy docker-monitor systemd service
   ansible.builtin.template:
     src: docker-monitor.service.j2

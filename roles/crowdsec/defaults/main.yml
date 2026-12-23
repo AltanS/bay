@@ -238,8 +238,12 @@ crowdsec_scenario_xss_extended_ban: "4h"         # Ban for 4 hours
 # This pattern is used by rotating bot networks on Hetzner/Contabo/DigitalOcean.
 # The regex anchors (^...$) ensure the entire query string is one parameter,
 # excluding multi-param requests. static_ressource filter excludes ?ver= on assets.
-crowdsec_scenario_cache_buster_probe: true
-crowdsec_scenario_cache_buster_probe_capacity: 8       # Trigger after 8 requests
+#
+# DISABLED BY DEFAULT. An ordinary app URL such as /orders?id=12345 matches
+# too, and a client that opened a few of them was banned for 7 days. Enable it
+# on a WordPress box, where such a URL is unusual. Each query string counts once.
+crowdsec_scenario_cache_buster_probe: false
+crowdsec_scenario_cache_buster_probe_capacity: 8       # Trigger after 8 different query strings
 crowdsec_scenario_cache_buster_probe_leakspeed: "2m"   # Drain 1 request per 2 minutes
 crowdsec_scenario_cache_buster_probe_blackhole: "5m"   # 5 min cooldown between alerts
 crowdsec_scenario_cache_buster_probe_ban: "168h"       # Ban for 7 days
@@ -370,10 +374,30 @@ crowdsec_acquisition:
 crowdsec_firewall_bouncer_enabled: true
 
 # =============================================================================
+# Trusted IPs (admin access)
+# =============================================================================
+
+# IPs and CIDRs that CrowdSec must never ban, IPv4 or IPv6: your VPN exit IP,
+# your office range. The role keeps the CrowdSec allowlist `bay-trusted` equal
+# to this list, so do not add entries to it by hand. An entry removes the bans
+# that exist for it, stops new local bans, and filters the community list.
+#
+# Limit: a community-list ban of a whole range stays when only one address
+# inside it is trusted. Keep a second way in (tailnet, provider console).
+# An address must not be in ip_blocklist too: the role refuses that.
+# Needs a CrowdSec with `cscli allowlists`; the role stops on an older one.
+crowdsec_trusted_ips: []
+
+# Name of that allowlist. The inventory peers have their own list
+# (crowdsec_allowlist role).
+crowdsec_trusted_allowlist: bay-trusted
+
+# =============================================================================
 # IP Whitelists
 # =============================================================================
 
-# IPs that should never be blocked by CrowdSec
+# IPs that should never be blocked by CrowdSec's local scenarios (a parser
+# whitelist; it does not touch the community list, see crowdsec_trusted_ips).
 # Override in group_vars to add monitoring services, office IPs, etc.
 ip_whitelist:
   - 127.0.0.0/8
@@ -386,8 +410,7 @@ ip_whitelist:
 # from an app's own 403. crowdsecurity/http-admin-interface-probing banned an
 # operator for 24h after three off-VPN requests to /admin, /Admin and /ADMIN/x,
 # and the nftables bouncer drops before the SSH rule, so SSH went too.
-# `crowdsec_trusted_ips` does not help here: it only exempts IPs from the
-# bouncer, the alert still fires.
+# `crowdsec_trusted_ips` helps only an operator with a fixed, listed IP.
 #
 # When true, the role renders a whitelist parser (s02-enrich) that drops an
 # event before any scenario sees it when ALL of these hold: status 403, no
@@ -403,8 +426,9 @@ crowdsec_ignore_vpn_refusals: true
 # Blocked IPs Import
 # =============================================================================
 
-# IPs/CIDRs to permanently block - imported as CrowdSec decisions
-# Override in group_vars to block known bad actors
+# IPs/CIDRs to permanently block, IPv4 or IPv6 - imported as CrowdSec decisions
+# Override in group_vars to block known bad actors. The role refuses an entry
+# that is not an IP or a CIDR before it changes anything.
 ip_blocklist: []
 
 # Duration for imported blocked IPs (default: 10 years)

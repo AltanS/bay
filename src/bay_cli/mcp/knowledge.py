@@ -227,7 +227,8 @@ when the server's mode reaches it (`knowledge` < `read-only` < `deploy`).
 | `bay rollback` | `bay_rollback` | deploy |
 | `bay deploy`, `bay provision` | `bay_deploy` | deploy |
 | `bay restart` | `bay_restart` | deploy |
-| (cancel a running operation) | `bay_op_cancel` | deploy |
+| (cancel a running operation that changes nothing) | `bay_op_cancel` | read-only |
+| (cancel a running operation that changes a box or the fleet) | `bay_op_cancel` | deploy |
 
 No MCP tool approves a plan, writes a vault, pushes with `bay v3 up` or `v3 rollback`,
 restores a backup or upgrades a host. Give the operator the `bay` command for those.
