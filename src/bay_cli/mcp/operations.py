@@ -78,6 +78,9 @@ _LOG_LINE_CHARS: Final = 2_000
 
 _MILESTONE_RE: Final = re.compile(r"(?:PLAY|TASK|RUNNING HANDLER) \[|PLAY RECAP\b")
 
+#: ``bay plan`` as an operation: the tool's name for it, and the plain verb.
+PLAN_KINDS: Final = frozenset({"bay_plan", "plan"})
+
 _State = Literal["running", "finished", "crashed"]
 
 
@@ -358,6 +361,20 @@ def _signal_runner(files: OpFiles, signum: signal.Signals) -> bool:
     return True
 
 
+def _is_plan_verdict(document: Any, exit_code: object) -> bool:
+    """True when ``bay plan`` made a plan and its exit code only repeats the verdict.
+
+    So 10 (approve), 20 (blocked) and 30 (stale) are answers. A crash with one of these
+    codes prints no plan, or one with another verdict, and stays a failure.
+    """
+    from bay_cli.plan import VERDICT_EXIT
+
+    if not isinstance(document, dict) or not isinstance(document.get("plan_id"), str):
+        return False
+    verdict = document.get("verdict")
+    return isinstance(verdict, str) and VERDICT_EXIT.get(verdict) == exit_code
+
+
 def _seconds_between(start: str, end: str) -> float:
     try:
         delta = datetime.fromisoformat(end) - datetime.fromisoformat(start)
@@ -389,10 +406,17 @@ def _snapshot(
         error = "the runner stopped without a result, so nobody knows how far bay got"
         done = {"box_touched": None if mutating else False}
 
+    kind = str(spec.get("kind", "unknown"))
+    is_plan = kind in PLAN_KINDS and not mutating
     result: Any = None
-    if details and state == "finished" and spec.get("expect_json"):
+    # The list needs the verdict of a plan too, or it would call it a failure.
+    if state == "finished" and spec.get("expect_json") and (details or is_plan):
         with contextlib.suppress(OSError, ValueError):
             result = json.loads(files.stdout.read_text(encoding="utf-8"))
+    if is_plan and status == "failed" and _is_plan_verdict(result, done.get("exit_code")):
+        status, error = "succeeded", None
+    if not details:
+        result = None
     log = None
     if details:
         max_chars = _LOG_CHARS if result is None else _LOG_CHARS_WITH_RESULT
@@ -401,7 +425,7 @@ def _snapshot(
     fleet_dir = spec.get("fleet_dir")
     return OperationSnapshot(
         operation_id=files.operation_id,
-        kind=str(spec.get("kind", "unknown")),
+        kind=kind,
         status=status,
         mutating=mutating,
         started_at=started_at,

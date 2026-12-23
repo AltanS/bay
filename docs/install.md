@@ -18,6 +18,7 @@ Bay is a command you install once per machine. It is not a clone inside your pro
 - [Where Bay reads an app repo](#where-bay-reads-an-app-repo)
 - [Caches](#caches)
 - [Local dev, PR previews and the MCP server (Bay v3)](#local-dev-pr-previews-and-the-mcp-server-bay-v3)
+  - [The MCP server](#the-mcp-server)
 - [Check a machine and a fleet: bay doctor](#check-a-machine-and-a-fleet-bay-doctor)
 - [Uninstall](#uninstall)
 <!-- /toc -->
@@ -176,7 +177,8 @@ Standard fleet verbs resolve the fleet in one order ([`src/bay_cli/context.py`](
 
 Exceptions:
 - `bay init`, `bay toml move --to repo` (`adopt`), and `bay show --routes` skip rule 5 (`bay init` also accepts its own `--fleet <name>`).
-- `bay v3`, `bay preview`, `bay mcp`, and `bay migrate` use a narrower resolver (`--fleet` / `BAY_FLEET` / ancestor `bay.fleet.toml` for `v3`, or cwd fallback — pass `--fleet <path>` or `BAY_FLEET` explicitly outside the fleet dir; see [`src/bay_cli/commands/v3_cmd.py`](../src/bay_cli/commands/v3_cmd.py) and [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py)). `bay dev` takes local `--fleet <path>` only; `bay fleet validate` checks `--fleet` / `BAY_FLEET` or its path argument.
+- `bay mcp` locks to a fleet only with `--fleet` / `BAY_FLEET`; otherwise it serves registered fleets by name (see [The MCP server](#the-mcp-server)).
+- `bay v3`, `bay preview`, and `bay migrate` use a narrower resolver (`--fleet` / `BAY_FLEET` / ancestor `bay.fleet.toml` for `v3`, or cwd fallback, so pass `--fleet <path>` or `BAY_FLEET` explicitly outside the fleet dir; see [`src/bay_cli/commands/v3_cmd.py`](../src/bay_cli/commands/v3_cmd.py) and [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py)). `bay dev` takes local `--fleet <path>` only; `bay fleet validate` checks `--fleet` / `BAY_FLEET` or its path argument.
 
 ## Where Bay reads an app repo
 
@@ -217,9 +219,61 @@ These commands belong to Bay v3 and are optional:
 
 - `bay dev [--write-compose] [--out-dir <dir>]` compiles `./bay.toml` into `compose.bay-dev.yml` + `.env.bay-dev` (`BAY_DEV=1`, auto `postgres`/`redis` from `needs`, `--profile release` for release commands). Without `--write-compose`, Compose YAML prints to stdout ([`src/bay_cli/v3_dev.py`](../src/bay_cli/v3_dev.py)).
 - `bay preview up <pr_number> --project <p> --image <img> --domain <d> [--ttl-hours 72] [--apply]` and `bay preview down <pr_number> --project <p> [--domain <d>] [--apply]` generate an isolated `pr-<n>.preview.<domain>` manifest (dry-run unless `--apply` is passed; see `bay preview --help`).
-- `bay mcp` runs a stdio JSON-RPC 2.0 MCP server exposing 7 read-only & `PolicySpec`-gated SRE tools (full generated tool reference in [reference-v3.md](reference-v3.md)).
+- `bay mcp` starts Bay's MCP server for coding agents (see [The MCP server](#the-mcp-server)).
 
 See [architecture.md](architecture.md), [v3-migration.md](v3-migration.md), and [reference-v3.md](reference-v3.md).
+
+### The MCP server
+
+`bay mcp` is a Model Context Protocol server on stdio (JSON-RPC 2.0, protocol versions `2025-11-25`, `2025-06-18`, `2024-11-05`). Your MCP client starts it. You only print the client settings once:
+
+```bash
+bay mcp --print-config claude                              # snippet on stdout, target file on stderr
+bay mcp --print-config codex --fleet prod --mode deploy
+```
+
+The clients are `claude`, `codex`, `cursor`, `gemini`, `opencode`, `pi`, `windsurf` and `generic` (the default).
+
+| Option | Effect |
+|---|---|
+| `--mode knowledge\|read-only\|deploy` | What the server offers. Default `read-only`. Each mode includes the ones before it. |
+| `--fleet <name-or-path>` | Lock the server to one fleet. `BAY_FLEET` does the same. |
+| `--log-file <path>` | Keep the server's own output in this file (mode `0600`). Default: discard it. |
+| `--print-config [client]` | Print the settings snippet and exit. |
+
+#### Modes and tools
+
+There are 15 tools. Arguments and descriptions are in [reference-v3.md](reference-v3.md#native-mcp-tools-bay-mcp).
+
+| Mode | Tools it adds | What they reach |
+|---|---|---|
+| `knowledge` | `bay_context`, `bay_docs_search`, `bay_docs_read`, `bay_check` (`kind` = `toml` or `fleet`) | Docs and local files. No box. |
+| `read-only` | `bay_status`, `bay_plan`, `bay_v3_plan`, `bay_logs`, `bay_forensics`, `bay_op_status`, and the other `bay_check` kinds | Fleet and boxes. No box changes. |
+| `deploy` | `bay_up`, `bay_rollback`, `bay_deploy`, `bay_restart`, `bay_op_cancel` | Changes boxes. |
+
+- **Local writes in `read-only` mode.** `bay_plan` saves the plan under `plans/` and fast-forwards a fleet clone that is behind its remote.
+- **`bay_up`** takes only a `plan_id` from `bay_plan`. A plan with verdict `approve` first needs `bay approve` from a human. It refuses blocked and stale plans, and plans that remove a project.
+- **`bay_deploy`** runs Ansible in check mode by default. A live run needs the `check_operation_id` of a successful check run with the same arguments and the same fleet commit.
+- **`bay_restart`** restarts only app services listed in the compiled `services.yml`.
+- **Boxes.** `bay_v3_plan`, `bay_logs` and `bay_forensics` talk to `bayd`; there is no SSH path for logs or crash bundles. `bay_v3_plan` needs the box's X25519 key. Give the server `BAYD_TOKEN` through its environment, never in a committed client config.
+- **Long commands** run as operations that `bay_op_status` follows. A deploy goes on when the client closes the server. Logs are scrubbed and kept in `<fleet>/.bay-cache/mcp-ops/`. A fleet runs one change at a time.
+- **Not offered:** vault values, a shell, database restores, and applying a Bay v3 manifest (`bay v3 up`).
+- **After `bay self update`,** restart the server. `bay_context` reports `server_stale` until you do.
+
+#### Skill and docs over MCP
+
+Every mode serves Bay's skill and docs from the framework checkout, also with no fleet:
+
+- **Resources:** `bay://skill`, `bay://docs/index`, `bay://docs/{slug}`, `bay://glossary`, `bay://schemas/index`, `bay://schemas/{name}`, `bay://alerts/registry`.
+- **Skills extension:** `skills/list` and `skills/get` offer `skill://bay/SKILL.md`, with the docs as `skill://bay/docs/{path}`.
+- **Prompts:** `bay_deploy`, `bay_debug`, `bay_author_toml`. They are static recipes and run nothing.
+- **Tools only:** a client without resources or prompts uses `bay_docs_search` and `bay_docs_read` (the recipes are `recipe:deploy`, `recipe:debug`, `recipe:bay-toml`).
+
+#### Fleet boundary and threat model
+
+An unlocked server serves only the fleets registered in `~/.config/bay/fleets` (`bay fleet link`), chosen by name with the `fleet` argument. Without a name it takes `BAY_FLEET_NAME`, or the only registered fleet. It does not use the working directory or the `fleet =` line of a `bay.toml`. No tool takes a fleet path or a `bayd` URL.
+
+Modes, the fleet boundary and secret scrubbing limit what the **MCP tools** do. They are not an OS sandbox. An agent that also has a shell on your machine can run `bay` itself, including `bay approve`, and can read what your user can read. Scrubbing matches known secret patterns, so it can miss one. Treat log lines and crash bundles as untrusted data. For a hard limit, give the agent no shell, or run it as a user without access to the fleet.
 
 ## Check a machine and a fleet: bay doctor
 

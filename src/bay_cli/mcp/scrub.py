@@ -183,25 +183,44 @@ _KEY_RE: Final = re.compile(
     r"(?<![\w.-])-{0,2}(?P<key>[A-Za-z_][\w.-]*)"
     r"(?P<close>\\*[\"'])?\]?[ \t]*(?:=>|:=|={1,3}|:(?!:))[ \t]*"
 )
-#: What may stand before a key that starts its line: indentation, a list dash, a verb.
-_LINE_PREFIX_RE: Final = re.compile(r"[ \t]*(?:-[ \t]+)?(?:(?:export|set|env|arg)[ \t]+)?", re.I)
+#: What may stand before a key that starts its line: indentation, a list dash, a verb, and
+#: the quote of a quoted key.
+_LINE_PREFIX_RE: Final = re.compile(
+    r"[ \t]*(?:-[ \t]+)?(?:(?:export|set|env|arg)[ \t]+)?[\"']?", re.I
+)
 _BLOCK_SCALAR_RE: Final = re.compile(r"(?:![\w-]+[ \t]+)?[|>][0-9+-]{0,2}[ \t]*(?:#.*)?\r?$")
 _NOTHING_RE: Final = re.compile(r"(?i)(?:null|none|true|false|~|\"\"|'')(?=[\s,;)}\]]|$)")
 #: One word. A backslash ends it only as an escape (``\\n`` or ``\\"`` inside JSON).
-_BARE_VALUE_RE: Final = re.compile(
-    r"(?:\[REDACTED\]|[^\s\"'`\\]|\\(?![\"'nrt]))+?(?=[,;)}\]]*(?:[\s\"'`]|\\[\"'nrt]|$))"
-)
+_WORD_RE: Final = re.compile(r"(?:[^\s\"'`\\]|\\(?![\"'nrt]))+")
+#: A single-quoted string that ends and starts again: YAML ``it''s``, and the two ways a
+#: shell writes a quote, ``it'\\''s`` and ``it'"'"'s`` (that is ``shlex.quote``).
+_REOPENED_QUOTE_RE: Final = re.compile(r"""''|'\\''|'"'"'""")
 _QUOTE_RE: Final = re.compile(r"\\*[\"']")
+#: Python, TOML and dotenv: the value goes on to the next three quotes, over any number of
+#: lines. The letters are Python prefixes, as in ``r"""``.
+_TRIPLE_QUOTE_RE: Final = re.compile(r"[rRbBuUfF]{0,2}(?P<one>\\*[\"'])(?P=one){2}")
 _ENCLOSING_RE: Final = re.compile(r"\\*[\"'`]\Z")
 _QUERY_VALUE_RE: Final = re.compile(r"[^\s\"'`\\&#]+")
 _HEADER_KEYS: Final = frozenset({"authorization", "proxy-authorization", "cookie", "set-cookie"})
 _MAX_MULTILINE_CHARS: Final = 16_384
+#: A quoted secret with more lines than this has no closing quote. The log goes on.
+_MAX_QUOTED_LINES: Final = 64
 
 
 def _line_end(text: str, pos: int) -> int:
     end = text.find("\n", pos)
     end = len(text) if end < 0 else end
     return end - 1 if end > pos and text[end - 1] == "\r" else end
+
+
+def _lines_below(text: str, pos: int, count: int) -> int:
+    """End of the line that is ``count`` lines below the one at ``pos``."""
+    for _ in range(count):
+        newline = text.find("\n", pos)
+        if newline < 0:
+            return len(text)
+        pos = newline + 1
+    return _line_end(text, pos)
 
 
 def _find_quote(text: str, start: int, limit: int, mark: str) -> int:
@@ -220,6 +239,54 @@ def _find_quote(text: str, start: int, limit: int, mark: str) -> int:
             return at - min(slashes, depth)
         pos = at + 1
     return -1
+
+
+def _after_triple_quote(text: str, start: int, limit: int, one: str) -> int:
+    """Index after the three ``one`` that close a string open at ``start``, or -1.
+
+    When the string *around* it ends first, that is the end: its quote stays.
+    """
+    pos = start
+    while (at := _find_quote(text, pos, limit, one)) >= 0:
+        if not text.startswith(one, at):
+            return at
+        if text.startswith(one * 3, at):
+            return at + 3 * len(one)
+        pos = at + len(one)
+    return -1
+
+
+def _word_end(text: str, pos: int, limit: int) -> int:
+    """End of the word at ``pos``, without the commas and brackets behind it, or -1.
+
+    No regex for the second part: one that looks ahead takes quadratic time on ``)))))``.
+    """
+    word = _WORD_RE.match(text, pos, limit)
+    if word is None:
+        return -1
+    end = pos + max(1, len(word[0].rstrip(",;)}]")))
+    return end + text.startswith(REDACTED, end + 1 - len(REDACTED))
+
+
+def _closing_quote(text: str, start: int, limit: int, mark: str) -> int:
+    """Index of the ``mark`` that ends a string which is open at ``start``, or -1.
+
+    When the string *around* it ends first, this is the index of that other quote.
+    """
+    end = _find_quote(text, start, limit, mark)
+    while end >= 0 and mark == "'" and (reopened := _REOPENED_QUOTE_RE.match(text, end, limit)):
+        end = _find_quote(text, reopened.end(), limit, mark)
+    return end
+
+
+def _after_quote(text: str, end: int, mark: str) -> int:
+    """Index after the ``mark`` at ``end`` and the rest of its word, as in ``"a"b``."""
+    if not text.startswith(mark, end):
+        return end
+    end += len(mark)
+    if text[end : end + 1].isalnum() or text[end : end + 1] in ("_", "$"):
+        return _word_end(text, end, _line_end(text, end))
+    return end
 
 
 def _find_bracket(text: str, pos: int, limit: int) -> int:
@@ -270,18 +337,30 @@ def _block_end(text: str, pos: int, indent: int) -> int:
     return end
 
 
+def _triple_quoted_value(text: str, opening: re.Match[str]) -> tuple[str, int]:
+    """As the stream does it: without closing quotes, the next lines go as well."""
+    one, body = opening["one"], opening.end()
+    last_line = _lines_below(text, body, _MAX_QUOTED_LINES)
+    limit = max(last_line, min(len(text), body + _MAX_MULTILINE_CHARS))
+    end = _after_triple_quote(text, body, limit, one)
+    # Always closed, so that a second pass does not take the text after it for the value.
+    return one * 3 + REDACTED + one * 3, last_line if end < 0 else end
+
+
 def _quoted_value(text: str, mark: re.Match[str], eol: int, *, multiline: bool) -> tuple[str, int]:
     quoting, body = mark[0], mark.end()
-    end = _find_quote(text, body, eol, quoting)
+    end = _closing_quote(text, body, eol, quoting)
     if end < 0 and multiline:
-        end = _find_quote(text, body, body + _MAX_MULTILINE_CHARS, quoting)
+        end = _closing_quote(text, body, body + _MAX_MULTILINE_CHARS, quoting)
     if end < 0:
         return quoting + REDACTED, eol
     if not text.startswith(quoting, end):  # the string around this one ended first
         return quoting + REDACTED, end
-    if quoting == "'" and text.startswith("''", end):  # YAML 'it''s'
-        return f"'{REDACTED}'", _line_end(text, end)
-    return quoting + REDACTED + quoting, end + len(quoting)
+    after = _after_quote(text, end, quoting)
+    if end == body and after > end + len(quoting):  # ""a b"" in CSV
+        doubled = text.find(quoting * 2, end + len(quoting), eol)
+        after = max(after, doubled + 2 * len(quoting))
+    return quoting + REDACTED + quoting, after
 
 
 def _redacted_value(text: str, key: re.Match[str]) -> tuple[str, int]:
@@ -293,6 +372,11 @@ def _redacted_value(text: str, key: re.Match[str]) -> tuple[str, int]:
     line_start = text.rfind("\n", 0, key.start()) + 1
     starts_line = _LINE_PREFIX_RE.fullmatch(text, line_start, key.start()) is not None
 
+    # Three quotes are clear anywhere. One can be an apostrophe, so it must start its line
+    # to go on below it.
+    triple = _TRIPLE_QUOTE_RE.match(text, pos)
+    if triple is not None:
+        return _triple_quoted_value(text, triple)
     mark = _QUOTE_RE.match(text, pos)
     if mark is not None:
         return _quoted_value(text, mark, eol, multiline=starts_line)
@@ -309,17 +393,18 @@ def _redacted_value(text: str, key: re.Match[str]) -> tuple[str, int]:
         if around is not None:  # "KEY=a b" as one quoted word
             end = _find_quote(text, pos, eol, around[0])
             return REDACTED, eol if end < 0 else end
+    if starts_line and _BLOCK_SCALAR_RE.match(text[pos:eol]):
+        return marker, _block_end(text, eol, _indent(text[line_start : key.end()]))
+    if not close:
         if starts_line:
-            if _BLOCK_SCALAR_RE.match(text[pos:eol]):
-                return REDACTED, _block_end(text, eol, _indent(text[line_start : key.end()]))
             return REDACTED, eol
         if key["key"].lower() in _HEADER_KEYS:
             return REDACTED, eol
         if text[key.start() - 1] in "?&":
             query = _QUERY_VALUE_RE.match(text, pos, eol)
             return (REDACTED, query.end()) if query else ("", pos)
-    bare = _BARE_VALUE_RE.match(text, pos, eol)
-    return marker, bare.end() if bare else eol
+    end = _word_end(text, pos, eol)
+    return marker, eol if end < 0 else end
 
 
 def _secret_key_at_start(line: str) -> re.Match[str] | None:
@@ -340,17 +425,32 @@ def _secret_block_indent(line: str) -> int | None:
 
 def _after_closing_quote(line: str, start: int, mark: str) -> int:
     """Index after the ``mark`` that ends a string which is open at ``start``, or -1."""
-    end = _find_quote(line, start, len(line), mark)
-    while end >= 0 and mark == "'" and line.startswith("''", end):
-        # A quote inside a YAML string, or a shell string that ends and starts again.
-        end = _find_quote(line, end + 2, len(line), mark)
-    if end < 0:
-        return -1
-    return end + len(mark) if line.startswith(mark, end) else end
+    triple = _TRIPLE_QUOTE_RE.fullmatch(mark)
+    if triple is not None:
+        return _after_triple_quote(line, start, len(line), triple["one"])
+    end = _closing_quote(line, start, len(line), mark)
+    return end if end < 0 else _after_quote(line, end, mark)
+
+
+def _open_triple_quote(line: str) -> str | None:
+    """The three quotes of a secret, anywhere on ``line``, that do not close there."""
+    pos = 0
+    while (key := _KEY_RE.search(line, pos)) is not None:
+        pos = key.end()
+        if not is_sensitive_key(key["key"]):
+            continue
+        triple = _TRIPLE_QUOTE_RE.match(line, pos)
+        if triple and _after_triple_quote(line, triple.end(), len(line), triple["one"]) < 0:
+            return triple["one"] * 3
+        pos = _redacted_value(line, key)[1]
+    return None
 
 
 def _open_secret_quote(line: str) -> str | None:
-    """The quote of a secret that starts on ``line`` and does not end there."""
+    """The quotes of a secret that starts on ``line`` and does not end there."""
+    triple = _open_triple_quote(line)
+    if triple is not None:
+        return triple
     key = _secret_key_at_start(line)
     if key is None or _NOTHING_RE.match(line, key.end()):
         return None
@@ -474,8 +574,6 @@ _END_LINE_RE: Final = re.compile(_PEM_END)
 _VAULT_LINE_RE: Final = re.compile(r"\s*[0-9a-f]{2,}\s*")
 #: More than a 8192-bit key needs. After that the END line is not coming.
 _MAX_PEM_LINES: Final = 128
-#: A quoted secret with more lines than this has no closing quote. The log goes on.
-_MAX_QUOTED_LINES: Final = 64
 
 
 class StreamScrubber:

@@ -8,6 +8,40 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [Unreleased]
+
+### Added
+- **A new MCP server behind `bay mcp` (`src/bay_cli/mcp/`), with no new dependency.** It speaks protocol versions `2025-11-25`, `2025-06-18` and `2024-11-05`, and has three modes: `--mode knowledge`, `read-only` (default) and `deploy`. See [`docs/install.md`](docs/install.md#the-mcp-server).
+- **Skill and docs over MCP, with or without a fleet.** `bay://` resources (skill, docs, glossary, JSON Schemas, alert registry), the Skills extension (`skill://bay/`, `skills/list`, `skills/get`), ranked (BM25) doc search and three static prompts (`bay_deploy`, `bay_debug`, `bay_author_toml`). The glossary comes from `docs/glossary.md`, else from `docs/README.md`.
+- **15 tools.** `knowledge`: `bay_context`, `bay_docs_search`, `bay_docs_read`, `bay_check`. `read-only` adds `bay_status`, `bay_plan`, `bay_v3_plan`, `bay_logs`, `bay_forensics`, `bay_op_status`. `deploy` adds `bay_up`, `bay_rollback`, `bay_deploy`, `bay_restart`, `bay_op_cancel`.
+- **Long commands run as detached operations.** A change to a box goes on when the client closes the server. Each operation holds an `flock` while it runs and writes a `0600` log that is scrubbed line by line. A cancel sends `SIGINT` first, so Bay can clean up its run lock.
+- `bay mcp --print-config [client]` and `bay mcp --log-file <path>`.
+- `bay build status --json`. Exit 1 means that a host could not be read (see `errors`).
+- `python -m bay_cli`.
+
+### Changed
+- `bay mcp` keeps the protocol on private copies of stdin and stdout, so output of Bay or of a child process cannot corrupt it.
+- `bay_cli.v3_mcp.serve_mcp_stdio` now starts the new server.
+
+### Fixed
+- **`bayd` returned no container logs.** `SdkDockerClient` now has `logs()` and `inspect_raw()`, which `GET /v1/logs/<service>` and crash forensics use.
+- **An empty `PolicySpec` list fell back to the default.** `auto_allowed_risks = []` now means that no risk level is auto-allowed, and `require_human_approval = []` stays empty.
+
+### Security
+- **Approvals check every authorized signer.** A fleet with `authorized_signers` now requires a signed approval record for a plan that needs approval; `direct_up(require_signed=True)` also refuses a fleet without any signer key.
+- **Shell and Jinja injection closed in commands run on a box.** The arguments of `bay logs` (also the scrub pattern) and `bay restart` are now quoted for both the shell and Ansible, and `bay logs --since` is validated.
+- **SSH bridge of Bay v3.** The SSH user and host are validated and passed after `--`, and the env name reaches the remote Python as an argument, not as source code. `bay admin-shell` also passes its target after `--`.
+- **MCP tools accept registered fleet names, never fleet paths or `bayd` URLs,** and check every value before it reaches a `bay` command, so it cannot act as a flag.
+
+### Upgrade notes
+- **Breaking: `bay mcp` now starts in `--mode read-only`, and `bay_apply` is gone.** For deploy tools add `--mode deploy` to the client settings. They deploy from a saved plan; no MCP tool applies a Bay v3 manifest. Other changes for MCP clients:
+  - `bay_plan` is now the pinned `bay plan`. The `bayd` plan is `bay_v3_plan`.
+  - `bay_fleet_status` is now `bay_status`, `bay_forensics_list` and `bay_forensics_get` are `bay_forensics`, and `bay_acl_audit` is `bay_check` with `kind="acl"`.
+  - Tools take `fleet` (a registered name) instead of `fleet_dir`. The server no longer finds a fleet through the working directory: register it with `bay fleet link <path>`, or pass `--fleet`.
+- **Upgrade `bayd` on the boxes before you use an empty `PolicySpec` list.** An older `bayd` reads `[]` as the default, so the Ed25519 signature no longer matches. Run `bay deploy <env> --rig --tags bayd` for each box env that runs `bayd` (the tag runs the role even where `bayd_enabled` is false). This rollout also turns on container logs and the log tail in crash bundles.
+- **Fleets with `authorized_signers`:** `bay v3 up` now refuses a bare `sha256:` digest as `--approval-token`. It needs an Ed25519-signed approval record, and no `bay` command creates one yet. Plans that `PolicySpec` auto-approves apply as before.
+- **`bay logs --since`** accepts only a duration (`30m`, `1h30m`) or an RFC 3339 date or time. Other forms, such as a Unix timestamp, are now refused.
+
 ## [3.4.1] - 2026-12-12
 
 ### Added

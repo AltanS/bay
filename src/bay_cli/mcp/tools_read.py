@@ -675,8 +675,9 @@ def _plan(args: Mapping[str, Any], ctx: ToolContext) -> Mapping[str, Any]:
     )
     if snapshot.status == "running":
         note = (
-            "The plan still runs. When it ends, read result.verdict: bay_op_status shows the "
-            "exit codes 10 (approve), 20 (blocked) and 30 (stale) as failed, but they are plans."
+            "The plan still runs. Poll bay_op_status until it finishes and inspect "
+            "result.verdict: exit codes 10 (approve), 20 (blocked), and 30 (stale) "
+            "complete with status 'succeeded' and the parsed plan in result."
         )
         return {**snapshot.payload(), "note": note}
     if _is_plan(snapshot.result):

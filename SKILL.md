@@ -19,8 +19,9 @@ the CLI. Standard fleet verbs pick the fleet in one order (`docs/install.md`, "P
 `bay --fleet <path>`, `BAY_FLEET=<path>`, the `fleet = "<name>"` line of the `bay.toml` you
 are in, `BAY_FLEET_NAME=<name>`, the fleet folder you stand in, and last the only fleet nearby
 (exactly one fleet lives in the folder you stand in, or in a folder above it). Note: `bay v3`,
-`bay preview`, `bay mcp`, and `bay migrate` use a narrower resolver (pass `--fleet <path>` or
-`BAY_FLEET=<path>` explicitly outside the fleet dir). Link a checkout you have with `bay fleet link <path>`.
+`bay preview`, and `bay migrate` use a narrower resolver (pass `--fleet <path>` or
+`BAY_FLEET=<path>` explicitly outside the fleet dir). `bay mcp` locks to a fleet only with `--fleet` or
+`BAY_FLEET`, else it serves registered fleets by name. Link a checkout you have with `bay fleet link <path>`.
 
 ```
 ~/.local/share/bay/framework/   # the framework checkout (bay self update)
@@ -87,7 +88,8 @@ bay status --json --env <env>                         # read the receipt right a
   `bay host upgrade`, `bay preview up|down --apply`, `bay migrate cutover|rollback`,
   `bay remove`, `bay prune`, `bay restart`, `bay logs --scrub --yes`,
   `bay gateway delete-node|delete-user`, `bay v3 keys rotate|revoke-signer`,
-  MCP `bay_apply`, or any vault write. Read-only inspection verbs (`show`,
+  the MCP deploy tools (`bay_up`, `bay_rollback`, `bay_deploy`, `bay_restart`,
+  `bay_op_cancel`), or any vault write. Read-only inspection verbs (`show`,
   `plan`, `status`, `doctor`, `validate`, `secret missing`, `fleet status`,
   `alerts list|doctor`, `v3 plan|status|top|forensics|acl audit`) are safe to
   run without asking. `plan` writes an untracked record under `plans/`; leave
@@ -104,10 +106,17 @@ bay --fleet <path> v3 status <env>                    # live status across boxes
 bay --fleet <path> v3 keys add-signer <name> --generate  # add workstation Ed25519 signer (revoke-signer to remove)
 bay dev [--write-compose]                             # local Docker Compose twin from ./bay.toml
 bay preview up <pr> --project <p> --image <img> --domain <d> [--apply]  # PR preview (dry-run without --apply)
-bay mcp                                               # stdio JSON-RPC 2.0 MCP server (7 tools; bay_apply policy-gated)
+bay mcp [--mode knowledge|read-only|deploy]           # stdio MCP server (default read-only)
+bay mcp --print-config claude                         # client settings (also codex, cursor, gemini, ...)
 ```
 
 `bay v3 plan` exits `10` when PolicySpec requires human approval; `bay v3 up` exits `10` when policy refuses. Pass auth via `BAYD_TOKEN` / `BAYD_BEARER_TOKEN` env vars, never committed in `bay.fleet.toml`. Full API/metrics/MCP tool table: `docs/reference-v3.md`.
+
+`bay mcp` serves 15 tools plus this skill and the docs (MCP resources, `skills/list` / `skills/get`,
+three prompts). `knowledge` mode reads docs and checks TOML offline, the default `read-only` adds
+plans, status, logs and crash bundles, and `deploy` adds pinned deploys from a saved plan (`bay_up`),
+rollback, check-first Ansible runs, restart and cancel. No MCP tool applies a v3 manifest. Modes are
+guardrails of the MCP tools, not a sandbox for an agent that also has a shell. See `docs/install.md`.
 
 ## Rules — operating a fleet
 

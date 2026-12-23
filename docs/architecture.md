@@ -80,7 +80,9 @@ sequenceDiagram
 
 `bayd` binds to `gateway_bind_ip` (the box's tailnet IP) when set, or `127.0.0.1` on `bayd_port: 9443` otherwise (never `0.0.0.0`). Every endpoint except `GET /v1/health` (unauthenticated liveness) and `POST /v1/webhook/github` (HMAC-SHA256 verified) requires auth (`Bearer` token or allowed `X-Tailnet-Device`); manifest endpoints (`POST /v1/plan`, `POST /v1/apply`, `POST /v1/adopt`) enforce fail-closed Ed25519 verification when `require_signed_manifests = true` (default `false` in [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml)). Note: `verified_signer` is returned by `/v1/plan`, `/v1/apply`, `/v1/adopt`, and persisted in `state.json` (not `GET /v1/status`).
 
-The complete, machine-compiled lists of **`bayd` HTTP routes** (including `POST /v1/adopt`), **Prometheus `/metrics`**, **7 native MCP tools (`bay mcp`)**, and the **CLI `--json` matrix** live in [reference-v3.md](reference-v3.md) (source: [`src/bayd/server.py`](../src/bayd/server.py), [`src/bayd/telemetry.py`](../src/bayd/telemetry.py), [`src/bay_cli/v3_mcp.py`](../src/bay_cli/v3_mcp.py)).
+The complete, machine-compiled lists of **`bayd` HTTP routes** (including `POST /v1/adopt`), **Prometheus `/metrics`**, **15 MCP tools (`bay mcp`)**, and the **CLI `--json` matrix** live in [reference-v3.md](reference-v3.md) (source: [`src/bayd/server.py`](../src/bayd/server.py), [`src/bayd/telemetry.py`](../src/bayd/telemetry.py), [`src/bay_cli/mcp/`](../src/bay_cli/mcp/)).
+
+`bay mcp` runs on the workstation, not on the box. Besides the tools it serves Bay's skill, docs, glossary, JSON Schemas and alert registry as MCP resources and skills, plus three static prompts. Fleet commands run as child `bay` processes, so the CLI's own checks apply. Modes and limits: [install.md](install.md#the-mcp-server).
 
 ## Container Identity & Receipts
 
