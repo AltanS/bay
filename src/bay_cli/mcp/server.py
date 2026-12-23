@@ -5,16 +5,18 @@ runs tools and file reads. A slow tool therefore never delays ``ping`` or a canc
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import importlib.util
 import json
 import logging
 import queue
+import signal
 import sys
 import threading
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any, BinaryIO, Final, TextIO
@@ -146,6 +148,23 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
     except YAMLError:
         return {}
     return to_jsonable(data) if isinstance(data, dict) else {}
+
+
+@contextlib.contextmanager
+def _sigterm_as_ctrl_c() -> Iterator[None]:
+    """Make SIGTERM raise ``KeyboardInterrupt``, so that the cleanup runs for it too.
+
+    A client sends SIGTERM when closing stdin did not end the server soon enough. Python
+    sets signal handlers in the main thread only; elsewhere this does nothing.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
 
 
 @dataclass
@@ -488,7 +507,7 @@ class BayMcpServer:
         stdin: BinaryIO | TextIO | None = None,
         stdout: BinaryIO | TextIO | None = None,
     ) -> bool:
-        """Serve until stdin closes.
+        """Serve until stdin closes. Ctrl-C and SIGTERM raise ``KeyboardInterrupt``.
 
         False when a call was still running after the shutdown grace period. Its thread
         lives on, so the caller must end the process itself.
@@ -507,16 +526,20 @@ class BayMcpServer:
         threading.Thread(target=read, name="bay-mcp-reader", daemon=True).start()
         pool = ThreadPoolExecutor(self._max_workers, thread_name_prefix="bay-mcp-tool")
         grace = self._grace
-        try:
-            while not transport.closed and (item := inbox.get()) is not None:
-                self._accept(item, transport, pool)
-        except KeyboardInterrupt:
-            grace = 0.0
-            raise
-        finally:
-            idle = self._stop_calls(grace)
-            pool.shutdown(wait=idle, cancel_futures=True)
-            self._transport = None
+        with _sigterm_as_ctrl_c():
+            try:
+                while not transport.closed and (item := inbox.get()) is not None:
+                    self._accept(item, transport, pool)
+            except KeyboardInterrupt:
+                grace = 0.0
+                raise
+            finally:
+                try:
+                    idle = self._stop_calls(grace)
+                    pool.shutdown(wait=idle, cancel_futures=True)
+                finally:  # also when a second signal cuts the grace period short
+                    self._transport = None
+                    self._stop_operations()
         return idle
 
     def _accept(self, item: Incoming, transport: StdioTransport, pool: ThreadPoolExecutor) -> None:
@@ -561,6 +584,24 @@ class BayMcpServer:
         # The client dropped a cancelled request, and MCP asks for no reply to it.
         if not call.context.cancel_event.is_set():
             transport.send(reply)
+
+    def _stop_operations(self) -> None:
+        """Stop the read-only operations this process started. A change to a box goes on.
+
+        After Ctrl-C the caller ends the process with ``os._exit``, which skips the exit
+        hook of ``operations``. That hook must not run as well after a normal end: a
+        second SIGTERM makes a runner send SIGKILL. So the manager is taken away first.
+        """
+        from bay_cli.mcp import operations  # it imports the registry, as this module does
+
+        manager = operations._manager
+        if manager is None:
+            return
+        operations.set_operation_manager(None)
+        try:
+            manager.on_server_shutdown()
+        except Exception:  # noqa: BLE001 - the server ends in any case
+            self._log_failure()
 
     def _stop_calls(self, grace: float) -> bool:
         """Let running calls finish, then cancel them. True when none is left."""

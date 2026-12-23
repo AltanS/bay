@@ -7,7 +7,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 import typer
 import yaml
@@ -199,15 +199,23 @@ def _fetch_single_state(
         return None
 
 
+def _note_problem(problems: list[str] | None, where: str, detail: str) -> None:
+    if problems is not None:
+        problems.append(f"cannot read the build state of {where}: {detail[:500]}")
+
+
 def _fetch_build_states(
     env: str,
     stack_name: str,
     bay_dir: Path,
     limit: str | None,
+    problems: list[str] | None = None,
 ) -> list[dict]:
     """Fetch CB state JSON files from the target host(s).
 
-    Returns a list of dicts, one per service state file found.
+    Returns a list of dicts, one per service state file found. An empty list
+    also means that the host could not be read; ``problems``, when given, gets
+    one line that says so.
     A file that is not valid JSON gives {"service", "invalid": True, "region"}.
     Every other dict has keys:
         service, cb_state, consecutive_failures, opened_at,
@@ -239,22 +247,23 @@ def _fetch_build_states(
             limit=limit,
         )
         raw = result.stdout.strip() if result.stdout else ""
-    except Exception:
-        return []
-
-    if not raw:
+    except Exception as exc:
+        _note_problem(problems, limit or env, str(exc))
         return []
 
     payload = _parse_adhoc_output(raw)
     if not payload:
+        _note_problem(problems, limit or env, "no answer")
         return []
 
     try:
         data = json.loads(payload)
     except (json.JSONDecodeError, ValueError):
+        _note_problem(problems, limit or env, payload)
         return []
 
     if not isinstance(data, dict):
+        _note_problem(problems, limit or env, "unexpected answer")
         return []
 
     states: list[dict] = []
@@ -356,6 +365,7 @@ def status(
     region: Optional[str] = typer.Option(None, "--region", "-r", help="Filter to a specific region."),
     service: Optional[str] = typer.Option(None, "--service", "-s", help="Show full state for one service."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show last_blocked_alert_at column."),
+    as_json: Annotated[bool, typer.Option("--json", help="Print one JSON document.")] = False,
 ) -> None:
     """Show circuit breaker state for all services on the target host(s).
 
@@ -364,11 +374,14 @@ def status(
     the webhook still logs "triggered N services", so the webhook looks
     healthy while the service is stuck. This command is how you see it.
 
+    With --json, exit 1 means that a host could not be read (see "errors").
+
     Examples:
 
         bay build status
         bay build status --service myapp
         bay build status --region na --verbose
+        bay build status --json
     """
     from bay_cli.commands.ops import (
         _read_stack_name,
@@ -385,18 +398,37 @@ def status(
     multi = _is_multi_region(cx)
     regions = _get_regions(cx) if multi else {}
 
+    json_out = console.want_json(as_json)
+    problems: list[str] = []
+    # Only the JSON form reports them. The text form stays as it was.
+    extra = {"problems": problems} if json_out else {}
     all_states: list[dict] = []
 
     if multi and regions:
         target_regions = {region: regions[region]} if (region and region in regions) else regions
         for rname, rhost in sorted(target_regions.items()):
-            states = _fetch_build_states(env, stack_name, bay_dir, rhost)
+            states = _fetch_build_states(env, stack_name, bay_dir, rhost, **extra)
             for s in states:
                 s["region"] = rname
             all_states.extend(states)
     else:
         limit = _resolve_target_host(bay_dir, region)
-        all_states = _fetch_build_states(env, stack_name, bay_dir, limit)
+        all_states = _fetch_build_states(env, stack_name, bay_dir, limit, **extra)
+
+    if json_out:
+        shown = [s for s in all_states if not service or s["service"] == service]
+        # `raw` repeats the other fields, so it is only there for one service.
+        typer.echo(json.dumps({
+            "ok": not problems,
+            "env": env,
+            "states": [
+                s if service else {k: v for k, v in s.items() if k != "raw"} for s in shown
+            ],
+            "errors": problems,
+        }, indent=2))
+        if problems:
+            raise typer.Exit(code=1)
+        return
 
     invalid = [s for s in all_states if s.get("invalid")]
     all_states = [s for s in all_states if not s.get("invalid")]

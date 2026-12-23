@@ -322,14 +322,42 @@ def _redacted_value(text: str, key: re.Match[str]) -> tuple[str, int]:
     return marker, bare.end() if bare else eol
 
 
-def _secret_block_indent(line: str) -> int | None:
-    """Indentation of a line such as ``password: |``, whose value is the lines below it."""
+def _secret_key_at_start(line: str) -> re.Match[str] | None:
+    """The sensitive key that ``line`` starts with. Only its value can go on below."""
     key = _KEY_RE.search(line)
     if key is None or not is_sensitive_key(key["key"]):
         return None
-    if not _LINE_PREFIX_RE.fullmatch(line, 0, key.start()):
+    return key if _LINE_PREFIX_RE.fullmatch(line, 0, key.start()) else None
+
+
+def _secret_block_indent(line: str) -> int | None:
+    """Indentation of a line such as ``password: |``, whose value is the lines below it."""
+    key = _secret_key_at_start(line)
+    if key is None:
         return None
     return _indent(line) if _BLOCK_SCALAR_RE.match(line[key.end() :]) else None
+
+
+def _after_closing_quote(line: str, start: int, mark: str) -> int:
+    """Index after the ``mark`` that ends a string which is open at ``start``, or -1."""
+    end = _find_quote(line, start, len(line), mark)
+    while end >= 0 and mark == "'" and line.startswith("''", end):
+        # A quote inside a YAML string, or a shell string that ends and starts again.
+        end = _find_quote(line, end + 2, len(line), mark)
+    if end < 0:
+        return -1
+    return end + len(mark) if line.startswith(mark, end) else end
+
+
+def _open_secret_quote(line: str) -> str | None:
+    """The quote of a secret that starts on ``line`` and does not end there."""
+    key = _secret_key_at_start(line)
+    if key is None or _NOTHING_RE.match(line, key.end()):
+        return None
+    mark = _QUOTE_RE.match(line, key.end())
+    if mark is None or _after_closing_quote(line, mark.end(), mark[0]) >= 0:
+        return None
+    return mark[0]
 
 
 def _scrub_assignments(text: str) -> str:
@@ -446,13 +474,16 @@ _END_LINE_RE: Final = re.compile(_PEM_END)
 _VAULT_LINE_RE: Final = re.compile(r"\s*[0-9a-f]{2,}\s*")
 #: More than a 8192-bit key needs. After that the END line is not coming.
 _MAX_PEM_LINES: Final = 128
+#: A quoted secret with more lines than this has no closing quote. The log goes on.
+_MAX_QUOTED_LINES: Final = 64
 
 
 class StreamScrubber:
     """Scrubs a log one line at a time and keeps the line count.
 
-    One line of a private key, a vault block or a YAML block looks harmless by itself,
-    so the stream remembers that it is inside one. Use one instance per stream.
+    One line of a private key, a vault block, a YAML block or a quoted value looks
+    harmless by itself, so the stream remembers that it is inside one. Use one instance
+    per stream.
     """
 
     def __init__(self, scrub_text: Callable[[str], str]) -> None:
@@ -460,19 +491,41 @@ class StreamScrubber:
         self._pem_lines_left = 0
         self._in_vault = False
         self._block_indent: int | None = None
+        #: The quote that ends the secret this stream is inside of.
+        self._in_quoted_secret: str | None = None
+        self._quoted_lines_left = 0
 
     def feed(self, line: str) -> str:
         """The clean form of ``line``, with its line ending."""
         body = line.rstrip("\r\n")
         ending = line[len(body) :]
-        if self._continues_secret(body):
+        # Both look at every line: a private key can be the quoted value.
+        quote = self._in_quoted_secret
+        after_quote = self._leave_quoted_secret(body)
+        if self._continues_secret(body) or after_quote < 0:
             return REDACTED + ending
+        head = ""
+        if quote is not None and after_quote:
+            head, body = REDACTED + quote, body[after_quote:]
         begin = _BEGIN_LINE_RE.search(body)
         if begin and not _END_LINE_RE.search(body, begin.end()):
             self._pem_lines_left = _MAX_PEM_LINES
         self._in_vault = "$ANSIBLE_VAULT;" in body
         self._block_indent = _secret_block_indent(body)
-        return self._scrub_text(body) + ending
+        self._in_quoted_secret = _open_secret_quote(body)
+        self._quoted_lines_left = _MAX_QUOTED_LINES
+        return head + self._scrub_text(body) + ending
+
+    def _leave_quoted_secret(self, body: str) -> int:
+        """Where ``body`` stops being part of a quoted secret: 0 when it is not in one,
+        -1 when all of it is."""
+        if self._in_quoted_secret is None:
+            return 0
+        after = _after_closing_quote(body, 0, self._in_quoted_secret)
+        self._quoted_lines_left -= 1
+        if after >= 0 or not self._quoted_lines_left:
+            self._in_quoted_secret = None
+        return after
 
     def _continues_secret(self, body: str) -> bool:
         if self._pem_lines_left:
