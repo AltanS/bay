@@ -393,6 +393,7 @@ Paths are relative to the framework root (`~/.local/share/bay/framework`).
 - `docs/security.md` — Multi-signer Ed25519 manifests, per-box X25519 sealed secrets, host hardening, and CrowdSec guardrails.
 - `docs/install.md` — Install `bay` once per machine, supported host OS, fleets, `bay skill`, `bay doctor`, `bay dev`/`preview`, and `bay mcp`.
 - `docs/onboarding.md` — Stand up a fleet (`bay fleet init --scaffold`), provision your first server, and ship your first app.
+- `docs/glossary.md` — Every Bay term in plain words: fleet, box, rig, plan, verdict, receipt, canary swap, tailnet and more.
 
 **Configuration & Schemas**
 

@@ -1,0 +1,16 @@
+{% set says = [
+  ("The container", "Bay starts it on the server and checks that <code>/healthz</code> answers."),
+  ("The image", "Built from your Dockerfile, on the server or on a separate build server. You can also name a finished image."),
+  ("The database", "The app gets its own database and user on your Postgres. The address arrives as <code>DATABASE_URL</code>."),
+  ("Who can open it", "Everyone, over HTTPS. Set <code>tailnet</code>, and only devices on your private network can."),
+  ("Scheduled jobs", "Every night at 02:00 UTC, from the same image and with the same settings."),
+  ("The server and the domain", "Bay sends this domain to the container and gets the certificate."),
+] %}
+<div class="af">
+  <p class="af-name">{{ icon("file") }}<span>bay.toml</span></p>
+  <ol class="af-rows">
+    {% for title, text in says %}
+    <li><div class="af-code"><pre class="highlight"><code>{{ hl(app_file[loop.index0], "toml") }}</code></pre></div><div class="af-say"><h3>{{ title }}</h3><p>{{ text|safe }}</p></div></li>
+    {% endfor %}
+  </ol>
+</div>

@@ -191,6 +191,8 @@ def test_a_broken_alert_registry_is_served_as_it_is(checkout):
 
 # ── glossary ────────────────────────────────────────────────────────────────
 
+README_GLOSSARY = "# Docs\n\n## Glossary\n\n- **rig**: The parts of a box that Bay manages.\n"
+
 
 def test_the_glossary_file_wins(checkout):
     text = "# Glossary\n\n## Deploys\n\n### quokka\n\nA marsupial that deploys.\n"
@@ -207,7 +209,13 @@ def test_the_glossary_file_wins(checkout):
     assert [h["slug"] for h in found] == ["glossary"]
 
 
+def test_the_real_glossary_file_has_terms():
+    terms = {t.term: t for t in KnowledgeStore(package_root()).glossary_terms()}
+    assert terms["Rig"].group and terms["Rig"].definition
+
+
 def test_without_a_glossary_file_the_readme_section_is_used(checkout):
+    (checkout / "docs" / "README.md").write_text(README_GLOSSARY, encoding="utf-8")
     text = resource("bay://glossary")
     assert text.startswith("## Glossary")
     assert "**rig**" in text
@@ -216,6 +224,7 @@ def test_without_a_glossary_file_the_readme_section_is_used(checkout):
 
 
 def test_a_glossary_file_without_terms_falls_back(checkout):
+    (checkout / "docs" / "README.md").write_text(README_GLOSSARY, encoding="utf-8")
     (checkout / "docs" / "glossary.md").write_text("# Glossary\n\nSoon.\n", encoding="utf-8")
     assert "**rig**" in resource("bay://glossary")
 

@@ -1,0 +1,110 @@
+{% import "_parts.html" as p with context %}
+{# The fleet map. The wide and the small drawing use the same part and cable names. #}
+<svg class="g-wide" viewBox="0 0 1160 616" role="img" aria-label="{{ alt }}">
+  {{ p.duct("M850 188H894q11 0 11 11V529q0 11 11 11H1004") }}{{ p.stub(850, 905, 318) }}{{ p.stub(850, 905, 508) }}
+  <text class="duct-t" transform="translate(943 462) rotate(-90)" text-anchor="middle">private network</text>
+  <g>
+  {{ p.wire("git", "M110 236V166") }}
+  {{ p.wire("code", "M110 384V452") }}
+  {{ p.wire("ssh-us", "M208 296H279q11 0 11 11 0 11 11 11H352") }}
+  {{ p.wire("ssh", "M208 296H278q12 0 12-12V132q0-12 12-12H352", "joined") }}
+  {{ p.wire("hook", "M220 508H352") }}
+  {{ p.wire("visit", "M972 68H848") }}
+  {{ p.wire("alert", "M848 118H925q12 0 12 12V366q0 12 12 12H972") }}
+  {{ p.wire("backup", "M848 118H925q12 0 12 12V226q0 12 12 12H972", "joined") }}
+  {{ p.wire("private", "M1006 540H916q-11 0-11-11V199q0-11-11-11H848", "in-duct") }}
+  {{ p.wire("signal", "M848 508H894q11 0 11-11V329q0-11-11-11H848", "in-duct") }}
+  {{ p.wire("push", "M848 450H861q10 0 10-10V232q0-10-10-10H848") }}
+  {{ p.wire("pull", "M848 222H861q10 0 10 10V278q0 10-10 10H848", "joined") }}
+  </g>
+  <text class="wl" x="300" y="108">SSH</text><text class="wl" x="236" y="497">webhook</text><text class="wl" x="889" y="57">HTTPS</text>
+
+  {{ p.repo("fleet", 0, 20, 220, 146, "Fleet repository", ["bay.fleet.toml", "bay.lock", "secrets.yml (encrypted)"]) }}
+  {{ p.laptop("laptop", 0, 236, 220, "bay up") }}
+  {{ p.repo("code", 0, 452, 220, 122, "App repository", ["bay.toml", "Dockerfile", "src/"]) }}
+
+  {{ p.chassis("eu-1", 350, 20, 500, 222, "eu-1") }}
+  {{ p.bay(394, 35, 138, 74) }}{{ p.bay(538, 35, 138, 74, "free bay") }}{{ p.bay(682, 35, 138, 74) }}{{ p.bay(394, 115, 138, 74) }}{{ p.bay(538, 115, 138, 74) }}{{ p.bay(682, 115, 138, 74) }}
+  {{ p.caddy("shop", 394, 35, 138, 74, "shop", "shop.example.com") }}
+  {{ p.caddy("photos", 682, 35, 138, 74, "photos", "private") }}
+  {{ p.caddy("postgres", 394, 115, 138, 74, "postgres", "for shop, api") }}
+  {{ p.caddy("redis", 538, 115, 138, 74, "redis", "for shop") }}
+  {{ p.caddy("wiki", 682, 115, 138, 74, "wiki", "private") }}
+  {{ p.caddy("api", 538, 35, 138, 74, "api", "api.example.com", "out off") }}
+  {{ p.module("proxy", 394, 195, 104, 26, "Traefik") }}{{ p.module("headscale", 504, 195, 122, 26, "Headscale") }}{{ p.module("registry", 632, 195, 188, 26, "Image registry") }}
+  {{ p.port_l(350, 120) }}{{ p.port(850, 68) }}{{ p.port(850, 118) }}{{ p.port(850, 188) }}{{ p.port(850, 222) }}
+
+  {{ p.chassis("us-1", 350, 268, 500, 126, "us-1") }}
+  {{ p.bay(394, 283, 138, 64) }}{{ p.bay(538, 283, 138, 64) }}{{ p.bay(682, 283, 138, 64, "free bay") }}
+  {{ p.caddy("docs", 394, 283, 138, 64, "docs", "docs.example.com") }}
+  {{ p.caddy("blog", 538, 283, 138, 64, "blog", "blog.example.com") }}
+  {{ p.module("proxy-us", 394, 353, 104, 26, "Traefik") }}
+  {{ p.port_l(350, 318) }}{{ p.port(850, 288) }}{{ p.port(850, 318) }}
+
+  {{ p.chassis("build-1", 350, 420, 500, 176, "build-1") }}
+  <g class="press" data-n="builder" data-s="off">
+    {{ p.ring(396, 436, 418, 144, 7) }}
+    <rect class="mod" x="394" y="434" width="422" height="148" rx="3"/>
+    <text class="dt" x="412" y="462">Build server</text>
+    <text class="sb" x="412" y="484">Makes the image from</text><text class="sb" x="412" y="501">your Dockerfile, away</text><text class="sb" x="412" y="518">from the running apps</text>
+    <circle class="led" cx="416" cy="556" r="4.2"/><text class="md" x="428" y="560.5" data-t="builder">waiting</text>
+    <rect class="well" x="588" y="446" width="216" height="124" rx="3"/>
+    <rect class="layer l1" x="622" y="536" width="148" height="20" rx="3"/><rect class="layer l2" x="622" y="512" width="148" height="20" rx="3"/><rect class="layer l3" x="622" y="488" width="148" height="20" rx="3"/>
+    <g class="head"><rect class="rod" x="688" y="446" width="16" height="20"/><rect class="latch" x="622" y="464" width="148" height="14" rx="2.5"/></g>
+  </g>
+  {{ p.port_l(350, 508) }}{{ p.port(850, 450) }}{{ p.port(850, 508) }}
+
+  {{ p.browser("visitor", 970, 20, 190, 96, "shop.example.com") }}
+  <text class="cap" x="970" y="140">Visitors</text>
+  <g data-n="storage" data-s="on">{{ p.ring(970, 192, 190, 92, 11) }}{{ p.case(970, 192, 190, 92) }}{{ p.part("backup", 984, 212, 52) }}<text class="dt" x="1050" y="234">S3 storage</text><text class="sb" x="1050" y="254">encrypted</text></g>
+  <text class="cap" x="970" y="308">Your backups</text>
+  <g data-n="chat" data-s="on">{{ p.ring(970, 332, 190, 92, 11) }}{{ p.case(970, 332, 190, 92) }}{{ p.part("alert", 984, 351, 52) }}<text class="dt" x="1050" y="374">Alerts</text><text class="sb" x="1050" y="394">chat, webhook</text></g>
+  <text class="cap" x="970" y="448">Your team</text>
+  {{ p.phone("phone", 1004, 472, 92, 132, "photos") }}
+  <text class="cap" x="1106" y="534">Your</text><text class="cap" x="1106" y="551">phone</text>
+</svg>
+<svg class="g-small" viewBox="0 0 360 556" role="img" aria-label="{{ alt }}">
+  {{ p.duct("M242 152H250q8 0 8 8V459q0 8 8 8H300", 15) }}{{ p.stub(242, 258, 286, 15) }}{{ p.stub(242, 258, 420, 15) }}
+  <g>
+  {{ p.wire("git", "M34 200V96") }}
+  {{ p.wire("code", "M34 284V412") }}
+  {{ p.wire("ssh", "M66 222H73q9 0 9-9V69q0-9 9-9H104") }}
+  {{ p.wire("hook", "M66 444H104") }}
+  {{ p.wire("visit", "M294 40H240") }}
+  {{ p.wire("alert", "M240 82H267q9 0 9 9V301q0 9 9 9H294") }}
+  {{ p.wire("backup", "M240 82H267q9 0 9 9V157q0 9 9 9H294", "joined") }}
+  {{ p.wire("private", "M294 467H266q-8 0-8-8V160q0-8-8-8H240", "in-duct") }}
+  {{ p.wire("signal", "M240 420H250q8 0 8-8V294q0-8-8-8H240", "in-duct") }}
+  {{ p.wire("push", "M104 396q-10 0-10-10V180q0-10 10-10") }}
+  {{ p.wire("pull", "M104 170q-10 0-10 10V291q0 10 10 10", "joined") }}
+  </g>
+
+  {{ p.tile("fleet", 2, 8, 64, 64, "repo", "Fleet repo") }}
+  {{ p.tile("laptop", 2, 190, 64, 64, "laptop", "Laptop") }}
+  {{ p.tile("code", 2, 412, 64, 64, "file", "App repo") }}
+
+  {{ p.case(102, 8, 140, 186) }}<text class="tag" x="112" y="28">eu-1</text><circle class="led on" cx="228" cy="23" r="3.6"/>
+  <g data-n="eu-1" data-s="on">{{ p.ring(102, 8, 140, 186, 11) }}</g>
+  <rect class="well" x="108" y="37" width="128" height="150" rx="3"/>
+  {{ p.bay(111, 40, 122, 26) }}{{ p.bay(111, 69, 122, 26, "free bay") }}{{ p.bay(111, 98, 122, 26) }}{{ p.bay(111, 127, 122, 26) }}
+  {{ p.caddy("shop", 111, 40, 122, 26, "shop") }}{{ p.caddy("photos", 111, 98, 122, 26, "photos") }}{{ p.caddy("postgres", 111, 127, 122, 26, "postgres") }}{{ p.caddy("api", 111, 69, 122, 26, "api", "", "out off") }}
+  {{ p.module("registry", 111, 157, 122, 26, "registry") }}
+
+  {{ p.case(102, 226, 140, 100) }}<text class="tag" x="112" y="246">us-1</text><circle class="led on" cx="228" cy="241" r="3.6"/>
+  <g data-n="us-1" data-s="on">{{ p.ring(102, 226, 140, 100, 11) }}</g>
+  <rect class="well" x="108" y="255" width="128" height="64" rx="3"/>
+  {{ p.bay(111, 258, 122, 26) }}{{ p.bay(111, 288, 122, 26) }}
+  {{ p.caddy("docs", 111, 258, 122, 26, "docs") }}{{ p.caddy("blog", 111, 288, 122, 26, "blog") }}
+
+  {{ p.case(102, 358, 140, 146) }}<text class="tag" x="112" y="378">build-1</text>
+  <g class="press" data-n="builder" data-s="off">{{ p.ring(102, 358, 140, 146, 11) }}<circle class="led" cx="228" cy="373" r="3.6"/>
+    <rect class="well" x="108" y="387" width="128" height="110" rx="3"/>
+    <rect class="layer l1" x="126" y="468" width="92" height="17" rx="2.5"/><rect class="layer l2" x="126" y="447" width="92" height="17" rx="2.5"/><rect class="layer l3" x="126" y="426" width="92" height="17" rx="2.5"/>
+    <g class="head"><rect class="rod" x="166" y="387" width="12" height="17"/><rect class="latch" x="126" y="402" width="92" height="12" rx="2"/></g></g>
+
+  {{ p.tile("visitor", 294, 8, 64, 64, "visitor", "Visitors") }}
+  {{ p.tile("storage", 294, 134, 64, 64, "backup", "Backups") }}
+  {{ p.tile("chat", 294, 278, 64, 64, "alert", "Alerts") }}
+  {{ p.tile("phone", 294, 435, 64, 64, "phone", "Phone") }}
+  <text class="cap" x="238" y="535" text-anchor="end">private network</text><path class="lead-l" d="M244 530h8q6 0 6-6V478"/>
+</svg>

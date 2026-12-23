@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="{{ root }}assets/landing.css">{% endblock %}
+{% block body %}
+<main id="main-content" class="cmp wrap">
+  <h1>Bay and the alternatives</h1>
+  <p class="sub">All of these can run your containers. They differ in who sets up the server, what you see before a deploy, and what happens after something breaks. We read the official docs of each tool on {{ checked }}. Every cell links to its source.</p>
+
+  <form class="pick" id="pick" hidden>
+    <fieldset style="display:contents"><legend>Compare Bay with</legend>
+    <label><input type="radio" name="tool" value="all" checked><span>All of them</span></label>
+    {% for t in tools %}<label><input type="radio" name="tool" value="{{ t.key }}"><span>{{ t.name }}</span></label>
+    {% endfor %}</fieldset>
+  </form>
+  <div class="matrix-wrap" tabindex="0" role="region" aria-label="Comparison table">
+  <table class="matrix" id="matrix" data-focus="all">
+    <thead><tr><td></td><th scope="col" class="is-bay">Bay</th>{% for t in tools %}<th scope="col" data-tool="{{ t.key }}">{{ t.name }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for r in rows %}
+    <tr><th scope="row">{{ r.label }}</th>
+      <td class="is-bay" data-k="Bay">{{ cell(r.cells.bay) }}</td>
+      {% for t in tools %}<td data-tool="{{ t.key }}" data-k="{{ t.name }}">{{ cell(r.cells[t.key]) }}</td>{% endfor %}
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <p class="src-note">"None found" means that the official docs we read do not mention it. It is not proof that it does not exist. Tools change. If a cell is wrong, <a href="{{ repo_url }}/edit/main/website/content/compare.toml">correct it on GitHub</a>.</p>
+
+  {% for t in tools %}
+  <section class="tool-block" id="{{ t.key }}">
+    <h2>Bay or {{ t.name }}?</h2>
+    <p>{{ t.what }}</p>
+    <div class="tool-two">
+      <div><h3>{{ t.name }} is better at</h3><ul>{% for x in t.better %}<li>{{ x }}</li>{% endfor %}</ul></div>
+      <div><h3>Bay is better at</h3><ul>{% for x in t.bay_better %}<li>{{ x }}</li>{% endfor %}</ul></div>
+    </div>
+  </section>
+  {% endfor %}
+</main>
+{% endblock %}

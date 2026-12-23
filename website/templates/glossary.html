@@ -1,0 +1,17 @@
+{% extends "doc.html" %}
+{% block article %}
+{{ intro }}
+<div class="gloss-tools" hidden>
+  <input id="gloss-filter" type="search" placeholder="Filter {{ term_count }} terms" aria-label="Filter the glossary" autocomplete="off">
+  <p class="gloss-count" id="gloss-count" aria-live="polite" hidden></p>
+</div>
+<p class="gloss-empty" id="gloss-empty" hidden>No term matches. Try a shorter word, or press <kbd>/</kbd> to search all docs.</p>
+{% for g in groups %}
+<section class="gloss-group">
+  {{ g.heading }}
+  {% for t in g.terms %}
+  <div class="term">{{ t.heading }}<div class="term-body">{{ t.body }}</div></div>
+  {% endfor %}
+</section>
+{% endfor %}
+{% endblock %}

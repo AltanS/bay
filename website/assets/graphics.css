@@ -1,0 +1,83 @@
+/* Bay hardware graphics. Colors have one meaning each:
+   orange = a part or a change that moves, green = running or allowed, amber = starting, red = refused. */
+.g { --chassis: light-dark(#2a2c31, #34373e); --chassis-hi: light-dark(#4a4e57, #565a64); --chassis-lo: light-dark(#0b0c0d, #08090a);
+  --alu: light-dark(#c4c8cf, #7d828c); --alu-lo: light-dark(#9ba0a9, #5d616a); --tube: light-dark(#e4e6ea, #24262b); --tube-line: light-dark(#a6abb4, #5b5f69); --cable: light-dark(#8d929c, #6d717b);
+  --go: #ff7a3c; --ok: light-dark(#17a052, #5fe093); --bad: light-dark(#e0463a, #ff6b5e); }
+.g svg { display: block; width: 100%; height: auto; overflow: visible; }
+.g .g-small { display: none; }
+.g text { font-family: var(--sans); }
+.ch { fill: var(--chassis); } .ch-edge { fill: var(--chassis-lo); } .hl { stroke: var(--chassis-hi); stroke-width: 1.5; fill: none; }
+.well { fill: #111214; } .cad { fill: #3f424a; } .mod { fill: #202227; } .paper { fill: #f4f5f6; }
+.alu { fill: var(--alu); } .alu-d { fill: var(--alu-lo); }
+.vent { stroke: #25272c; fill: none; } .screw { fill: #14151a; } .slot-line { stroke: #6a6e78; stroke-width: 1.4; }
+.pins { stroke: #c9a24a; stroke-width: 1.6; fill: none; } .grip { stroke: #b84a16; stroke-width: 1.5; fill: none; } .grip-l { stroke: #14151a; stroke-width: 3; fill: none; }
+.latch { fill: #ff7a3c; } .rod { fill: #8d929c; } .layer { fill: #ff7a3c; }
+.bay { fill: #17181b; stroke: #44474f; stroke-width: 1.5; stroke-dasharray: 5 4; }
+.sh { fill: #000000; fill-opacity: 0; }
+.led { fill: #5a5e66; } .led.on { fill: #5fe093; }
+.nm { font-size: 15.5px; font-weight: 600; fill: #f2f3f5; } .nm-s { font-size: 13px; }
+.sb { font-size: 13px; fill: #c3c7ce; } .md { font-size: 13px; fill: #dfe2e7; } .dt { font-size: 16px; font-weight: 600; fill: #f2f3f5; }
+.tag { font-size: 16px; font-weight: 600; fill: #f2f3f5; } .g .nm, .g .tag, .g .fl, .g .tm, .g .ad { font-family: var(--mono); }
+.fl { font-size: 13px; fill: #17181b; } .tm { font-size: 15px; fill: #f2f3f5; } .pr { fill: #ff7a3c; } .cur { fill: #ff7a3c; }
+.ad { font-size: 11.5px; fill: #dfe2e7; } .ink-2 { fill: #44474e; } .ink-3 { fill: #b3b7be; } .no { font-size: 34px; font-weight: 700; fill: #b3261e; opacity: 0; }
+.cap { font-size: 14px; font-weight: 600; fill: var(--ink); } .g-small .cap { font-size: 13px; } .wl { font-size: 13px; fill: var(--ink-2); }
+.duct-o { stroke: var(--tube-line); fill: none; } .duct-i { stroke: var(--tube); fill: none; } .duct-t { font-size: 13px; font-weight: 600; fill: var(--ink-2); } .lead-l { stroke: var(--tube-line); stroke-width: 1.5; fill: none; }
+.w-case { stroke: var(--gbg, var(--bg)); stroke-width: 9; fill: none; } .w-sheath { stroke: var(--cable); stroke-width: 4.5; fill: none; } .w-live { stroke: none; stroke-width: 5.5; fill: none; }
+.in-duct .w-case, .in-duct .w-sheath { opacity: 0; }
+.ring { fill: none; stroke: var(--go); stroke-width: 2.5; opacity: 0; }
+[data-s~="on"] .led { fill: #5fe093; } [data-s~="wait"] .led { fill: #ffb224; } [data-s~="bad"] .led { fill: #ff6b5e; }
+.press .layer { opacity: 0.22; }
+
+.joined .w-case, .wire:is(.go, .ok, .bad) .w-case { opacity: 0; }
+.on-ch { color: #eef0f3; --ibg: #2a2c31; } .mod ~ .on-ch { --ibg: #202227; }
+.dk .w-case { opacity: 0; } .dk .w-sheath { stroke: #7c818b; }
+.brick { fill: #4b4f58; } .gap { fill: #111214; } .hit { fill: #ff6b5e; opacity: 0; } .foe-t { fill: #ff9c92; } .no-s { font-size: 24px; font-weight: 700; fill: #ff9c92; opacity: 0; }
+
+
+/* Motion: a cable lights up, a caddy lands in its bay, the latch closes, the light comes on. */
+.wire.go .w-live, .spark.go { stroke: var(--go); } .wire.ok .w-live, .spark.ok { stroke: var(--ok); } .wire.bad .w-live, .spark.bad { stroke: var(--bad); }
+.spark { fill: #ffffff; stroke-width: 3.5; }
+.lit > .ring, .rig.lit > .ring { opacity: 1; }
+.cd.lit .cad { stroke: var(--go); stroke-width: 2.5; }
+.cd .mv { transform-box: fill-box; transform-origin: 50% 50%; transition: transform 0.55s cubic-bezier(0.3, 0, 0.15, 1), opacity 0.14s; }
+.cd .latch, .cd .grip { transition: transform 0.13s 0.5s; } .cd .sh { transition: fill-opacity 0.55s; }
+.cd[data-s~="out"] { pointer-events: none; } .cd[data-s~="out"] .mv { opacity: 0; transform: translateY(-14px) scale(1.12); transition: transform 0.4s 0.14s cubic-bezier(0.6, 0, 0.9, 0.5), opacity 0.14s 0.36s; }
+.cd[data-s~="out"] :is(.latch, .grip) { transform: translateX(6px); transition-delay: 0s; } .cd[data-s~="out"] .sh { fill-opacity: 0.5; }
+[data-s~="wait"] .led { animation: blink 0.5s steps(1) infinite; }
+.press .layer { transition: opacity 0.1s; } .press[data-s~="on"] .layer { opacity: 1; }
+.press[data-s~="wait"] .head { animation: stamp 0.55s cubic-bezier(0.5, 0, 0.9, 0.6) infinite alternate; }
+.press[data-s~="wait"] .layer { animation: layer 0.1s steps(1) forwards; } .press[data-s~="wait"] .l1 { animation-delay: 0.5s; } .press[data-s~="wait"] .l2 { animation-delay: 1.6s; } .press[data-s~="wait"] .l3 { animation-delay: 2.7s; }
+.lever { transition: transform 0.35s cubic-bezier(0.5, 0, 0.2, 1); } .lever[data-s="b"] { transform: translateY(110px); } .lever-h[data-s="b"] { transform: translateX(42px); }
+.roll, .new-line { transition: transform 0.9s steps(6), opacity 0.1s; } .new-line { opacity: 0; } [data-s~="new"] .new-line { opacity: 1; transition-delay: 0.7s; } [data-s~="new"] .roll { animation: print 0.9s steps(7); }
+.hit { transition: opacity 0.1s; } [data-s~="hit"] .hit { opacity: 1; animation: knock 0.28s steps(1) 3; }
+.scr[data-s~="bad"] .pg { opacity: 0; } .scr[data-s~="bad"] .no, .no-s[data-s~="bad"] { opacity: 1; } [data-n="visitor"][data-s~="bad"] .i { opacity: 0; }
+[data-s~="bad"] .ans { fill: #ff9c92; } [data-s~="on"] .ans { fill: #5fe093; }
+@keyframes blink { 50% { fill: #5a5e66; } }
+@keyframes stamp { from { transform: translateY(-6px); } to { transform: translateY(8px); } }
+@keyframes layer { to { opacity: 1; } }
+@keyframes print { from { transform: translateY(-16px); } to { transform: none; } }
+@keyframes knock { 50% { opacity: 0.2; } }
+
+/* The controls and the words under a graphic */
+.g-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 36px; }
+.g-tabs button { display: inline-flex; align-items: center; gap: 10px; height: 46px; padding: 0 16px 0 12px; border: 1px solid var(--line-2); border-radius: var(--r-btn); background: var(--bg); font-weight: 600; font-size: 15.5px; cursor: pointer; }
+.g-tabs button:hover { border-color: var(--ink); } .g-tabs .i { width: 24px; height: 24px; }
+.g-tabs button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--bg); --ibg: var(--ink); }
+.g-play { margin-left: auto; } .g-play[hidden] { display: none; } .g-play .i { display: none; width: 18px; height: 18px; } .g-play { min-width: 132px; }
+.g-play[data-mode="pause"] .i-pause, .g-play[data-mode="play"] .i-play, .g-play[data-mode="again"] .i-replay { display: block; }
+.g-say ol { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 28px; margin: 36px 0 0; padding: 0; list-style: none; }
+.g-say ol[hidden] { display: none; } .g-cap { display: none; }
+.g-say button { position: relative; display: block; width: 100%; padding: 16px 0 0; border: 0; background: none; text-align: left; color: var(--muted); font-size: 16.5px; line-height: 1.5; cursor: pointer; }
+.g-say button::before, .g-say button::after { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px; background: var(--line); }
+.g-say button::after { background: var(--hot); transform: scaleX(var(--p, 0)); transform-origin: 0 50%; }
+.g-say b { display: inline-grid; place-items: center; width: 26px; height: 26px; margin: 0 9px 6px 0; border-radius: 4px; background: var(--line); color: var(--ink); font: 600 14px var(--mono); }
+.g-say .now button { color: var(--ink); } .g-say .now b { background: var(--hot); color: #17181b; } .g-say button:hover { color: var(--ink); }
+@media (max-width: 1000px) {
+  .g .g-wide { display: none; } .g .g-small { display: block; max-width: 460px; margin-inline: auto; }
+  .g-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 28px; } .g-tabs button { height: auto; min-height: 50px; padding: 8px 12px 8px 10px; text-align: left; line-height: 1.25; font-size: 15px; }
+  .g-play { margin: 0; } .g-tabs:has([data-flow]:nth-of-type(4)) .g-play { grid-column: 1 / -1; justify-content: center; min-height: 44px; }
+  .live .g-say ol { gap: 8px; margin-top: 24px; } .live .g-say button { height: 46px; padding-top: 14px; } .live .g-say button span { display: none; }
+  .live .g-cap { display: grid; margin-top: 12px; } .g-cap p { grid-area: 1 / 1; margin: 0; font-size: 16.5px; line-height: 1.5; visibility: hidden; } .g-cap .now { visibility: visible; }
+  .g:not(.live) .g-say ol { grid-auto-flow: row; }
+}
+@media (prefers-reduced-motion: reduce) { .press[data-s~="wait"] .layer { opacity: 1; } }

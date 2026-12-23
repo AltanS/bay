@@ -9,6 +9,7 @@ on:
       - "SKILL.md"
       - "src/bay_cli/schemas/**"
       - "roles/*/defaults/main.yml"
+      - "website/**"
       - "scripts/build_docs_site.py"
       - "scripts/docs-toc.py"
       - "scripts/leak-scan.sh"
@@ -47,8 +48,16 @@ jobs:
         with:
           version: "0.11.14"
 
-      - name: Build static docs site
-        run: uv run --no-project --script scripts/build_docs_site.py --out site
+      # Gives the public address of the site. It follows the custom domain in the
+      # repository's Pages settings, so the domain never has to be in this repo.
+      - name: Read the Pages address
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build the website
+        run: uv run --no-project --script scripts/build_docs_site.py --out site --base-url "$BASE_URL"
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

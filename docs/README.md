@@ -12,6 +12,7 @@ Bay is an infrastructure framework and **v3 signed host control plane** (`bayd`)
 | [security.md](security.md) | Multi-signer Ed25519 manifests, per-box X25519 sealed secrets, host hardening, and CrowdSec guardrails. |
 | [install.md](install.md) | Install `bay` once per machine, supported host OS, fleets, `bay skill`, `bay doctor`, `bay dev`/`preview`, and `bay mcp`. |
 | [onboarding.md](onboarding.md) | Stand up a fleet (`bay fleet init --scaffold`), provision your first server, and ship your first app. |
+| [glossary.md](glossary.md) | Every Bay term in plain words: fleet, box, rig, plan, verdict, receipt, canary swap, tailnet and more. |
 
 ## Configuration & Schemas
 
@@ -68,8 +69,4 @@ Machine-compiled directly from source code (`make docs-ref`, checked in CI).
 
 ## Glossary
 
-- **rig** — Framework-managed infrastructure (Traefik, CrowdSec, Watchtower, Headscale, Zot, `bay-webhook`, `bayd`) deployed via `bay deploy --rig`, distinct from apps in `services.yml`.
-- **service vs accessory** — In compiled [services.yml](services.md), a **service** gets Traefik routing and TLS; an **accessory** is an internal container (database, cache, egress helper) without public routing.
-- **config-hash gate & canary swap** — [bay_reconcile](reconciler.md) compares `com.bay.config-hash` + container `image_id` to plan `NoOp`, `Recreate`, or fail-closed `CanarySwap` (`zero_downtime: true`).
-- **given_name** — A Headscale node's MagicDNS display name and `X-Tailnet-Device` value, distinct from the enrolling user and ACL `hosts:` aliases ([tailnet-ingress.md](tailnet-ingress.md#naming--the-hybrid-tag-pattern)).
-- **control region** — In multi-region `access_gateway: headscale`, the single region running Headscale (`headscale_control_region`); peers run `tailscaled` only ([operations.md](operations.md#headscale-access-gateway-in-multi-region)).
+Every Bay term is defined in [glossary.md](glossary.md).

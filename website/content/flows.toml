@@ -1,0 +1,258 @@
+# The stories that the graphics on the site tell.
+# wires: cables that light up, one after the other. Put "+" between two names to light them together.
+#        "-name" runs from the end of the cable to its start.
+# dark:  cables that go dark at the start of the step.
+# lit:   parts with a ring during the step.
+# set:   part states at the start of the step. done: part states at its end.
+#        in / out = a caddy is in its bay or not. on / wait / bad / off = the color of its light.
+# text:  words that change inside the drawing.
+# The build fails when a name is not in the drawing.
+
+[map]
+alt = "A fleet. On the left are the laptop, the fleet repository and the app repository. In the middle are three servers: eu-1 and us-1 run apps, build-1 builds images. On the right are visitors, backup storage, alerts and a phone. A private network joins the three servers and the phone."
+
+[[map.flows]]
+key = "up"
+tab = "Deploy an app"
+icon = "upgrade"
+cmd = "bay up"
+[[map.flows.steps]]
+say = "<code>bay up</code> writes the exact version of the app into the fleet repository, and pushes it."
+wires = ["git"]
+lit = ["fleet"]
+[[map.flows.steps]]
+say = "Bay connects over SSH. It goes only to the servers that this change needs."
+wires = ["ssh"]
+lit = ["eu-1"]
+[[map.flows.steps]]
+say = "The app starts in a free bay. It gets its settings, its database and its domain."
+set = { api = "in wait" }
+lit = ["api", "postgres"]
+done = { api = "in on" }
+[[map.flows.steps]]
+say = "The app is online with HTTPS. The server keeps a receipt of what now runs."
+wires = ["visit"]
+tone = "ok"
+lit = ["visitor"]
+text = { addr = "api.example.com" }
+
+[[map.flows]]
+key = "push"
+tab = "Push new code"
+icon = "repo"
+cmd = "git push"
+[[map.flows.steps]]
+say = "You push code to GitHub as usual."
+wires = ["code"]
+lit = ["code"]
+[[map.flows.steps]]
+say = "GitHub calls your build server. It checks the signature of the call, then builds the image."
+wires = ["hook"]
+lit = ["builder"]
+set = { builder = "wait" }
+text = { builder = "building" }
+[[map.flows.steps]]
+say = "The image goes into your own registry."
+wires = ["push"]
+lit = ["registry"]
+set = { builder = "on" }
+text = { builder = "image ready" }
+[[map.flows.steps]]
+say = "The server of the app gets a signal, pulls the new image and replaces the container. If you also changed the settings, the push waits for <code>bay up</code>."
+wires = ["signal", "pull"]
+lit = ["blog"]
+set = { blog = "in wait" }
+done = { blog = "in on" }
+
+[[map.flows]]
+key = "open"
+tab = "Open an app"
+icon = "visitor"
+cmd = ""
+[[map.flows.steps]]
+say = "Anyone can open a public app. The address leads straight to your server. No Bay service sits in between."
+wires = ["visit", "-visit"]
+tone = "ok"
+lit = ["visitor", "shop"]
+[[map.flows.steps]]
+say = "A private app opens only on devices in your private network. With Headscale, your own server decides which devices may join."
+wires = ["private"]
+tone = "ok"
+lit = ["phone", "photos"]
+
+[[map.flows]]
+key = "care"
+tab = "Backups and alerts"
+icon = "backup"
+cmd = ""
+[[map.flows.steps]]
+say = "Turn backups on for a database or a volume, and Bay saves it every night. It is encrypted before it leaves the server."
+wires = ["backup"]
+lit = ["postgres", "storage"]
+[[map.flows.steps]]
+say = "A failed backup, a dead container or a full disk sends a message to your team."
+dark = ["backup"]
+wires = ["alert"]
+tone = "bad"
+lit = ["chat"]
+
+[inside]
+alt = "The inside of the server eu-1. Requests pass the firewall, then the Traefik proxy, then reach the apps shop, api and photos. Postgres and redis sit behind the apps. Docker runs the containers. Below are the part of Bay that compares, the receipt and the timers."
+
+[[inside.flows]]
+key = "visit"
+tab = "A visitor"
+icon = "visitor"
+[[inside.flows.steps]]
+say = "A browser asks for shop.example.com. The firewall lets web traffic through."
+wires = ["visit"]
+tone = "ok"
+lit = ["visitor", "firewall"]
+[[inside.flows.steps]]
+say = "Traefik answers with the certificate. It reads the domain and picks the app."
+wires = ["visit-app"]
+tone = "ok"
+lit = ["proxy"]
+[[inside.flows.steps]]
+say = "The app asks its database. Apps reach it inside the server. Bay gives it no public address."
+wires = ["query"]
+tone = "ok"
+lit = ["shop", "postgres"]
+
+[[inside.flows]]
+key = "attack"
+tab = "An attacker"
+icon = "guard"
+[[inside.flows.steps]]
+say = "A bot looks for weak spots. CrowdSec knows its address from a shared block list, or from the SSH log of this server. Web logs count too, once you add them."
+wires = ["attack"]
+tone = "bad"
+lit = ["attacker"]
+[[inside.flows.steps]]
+say = "The firewall drops the connection. The proxy and the apps never see it."
+lit = ["firewall"]
+set = { firewall = "on hit" }
+
+[[inside.flows]]
+key = "private"
+tab = "A private app"
+icon = "network"
+[[inside.flows.steps]]
+say = "A stranger finds the address of a private app and opens it."
+wires = ["visit"]
+tone = "bad"
+lit = ["visitor"]
+text = { addr = "photos.example.com" }
+[[inside.flows.steps]]
+say = "Traefik sees that the device is not in your private network, and answers with error 403. The app never sees the request."
+wires = ["-visit"]
+tone = "bad"
+lit = ["proxy"]
+done = { visitor = "bad", visitor-no = "bad" }
+[[inside.flows.steps]]
+say = "Your own laptop is in the private network. The same address opens the app."
+wires = ["own", "own-app"]
+tone = "ok"
+lit = ["laptop", "photos"]
+
+[[inside.flows]]
+key = "deploy"
+tab = "A deploy"
+icon = "upgrade"
+[[inside.flows.steps]]
+say = "<code>bay up</code> comes in over SSH, with your key."
+wires = ["ssh"]
+lit = ["laptop"]
+[[inside.flows.steps]]
+say = "Bay compares what should run with what runs. Containers without a change keep running."
+lit = ["bay"]
+set = { bay = "wait" }
+text = { bay = "1 new container: api" }
+done = { bay = "on" }
+[[inside.flows.steps]]
+say = "Docker starts the new container. Then Bay opens its public address and reports any problem."
+lit = ["api"]
+set = { api = "in wait" }
+done = { api = "in on" }
+[[inside.flows.steps]]
+say = "The server writes a receipt: which containers run, from which image and which commit."
+lit = ["receipt"]
+set = { receipt = "new" }
+
+[swap]
+alt = "One server with two bays. Traefik sends the visitors to version 41 of the app shop. A health check watches the bays."
+
+[[swap.flows]]
+key = "healthy"
+tab = "The new version works"
+icon = "check"
+[[swap.flows.steps]]
+say = "The new version starts next to the old one. Visitors still use the old one."
+wires = ["in+a"]
+tone = "ok"
+set = { newb = "in wait", probe = "wait" }
+lit = ["newb"]
+text = { probe = "waiting" }
+[[swap.flows.steps]]
+say = "Bay waits until the health check of the container passes. Without one, the app has to keep running for a short time."
+wires = ["pb"]
+lit = ["probe"]
+done = { newb = "in on", probe = "on" }
+after = { probe = "healthy" }
+[[swap.flows.steps]]
+say = "The traffic moves to the new version."
+set = { lever = "b" }
+dark = ["a"]
+wires = ["in+b"]
+tone = "ok"
+lit = ["proxy"]
+[[swap.flows.steps]]
+say = "Bay removes the old version. The app was online the whole time."
+set = { old = "out off" }
+
+[[swap.flows]]
+key = "broken"
+tab = "The new version is broken"
+icon = "caution"
+[[swap.flows.steps]]
+say = "The new version starts next to the old one. Visitors still use the old one."
+wires = ["in+a"]
+tone = "ok"
+set = { newb = "in wait", probe = "wait" }
+lit = ["newb"]
+text = { probe = "waiting" }
+[[swap.flows.steps]]
+say = "The health check does not pass."
+wires = ["pb"]
+tone = "bad"
+lit = ["probe"]
+done = { newb = "in bad", probe = "bad" }
+after = { probe = "unhealthy" }
+[[swap.flows.steps]]
+say = "Bay removes the new version and reports the error. The old one never stopped."
+set = { newb = "out off" }
+dark = ["pb"]
+wires = ["in+a"]
+tone = "ok"
+lit = ["old"]
+
+[[swap.flows]]
+key = "plain"
+tab = "Without zero_downtime"
+icon = "replay"
+[[swap.flows.steps]]
+say = "This is the default. Bay stops the old version and sets it aside. The app is offline from here."
+set = { old = "out off", aside = "in off", probe = "idle" }
+text = { probe = "not used" }
+lit = ["aside"]
+[[swap.flows.steps]]
+say = "The new version starts in the same bay. If Docker cannot start it, Bay brings the old one back."
+set = { newa = "in wait" }
+lit = ["newa"]
+done = { newa = "in on" }
+[[swap.flows.steps]]
+say = "Bay removes the old version. The app is online again as soon as the new one answers."
+set = { aside = "out off" }
+wires = ["in+a"]
+tone = "ok"
+lit = ["proxy"]

@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["markdown-it-py>=3.0", "pygments>=2.18"]
+# dependencies = ["jinja2>=3.1", "markdown-it-py>=3.0", "pygments>=2.18"]
 # ///
-"""Build the static HTML documentation site from docs/ for GitHub Pages.
+"""Build the Bay website: landing page, comparison, docs and glossary.
 
-Zero JS frameworks, fast, accessible, and built for both humans and coding agents:
-  - CommonMark + GFM parsing via markdown-it-py with server-side Pygments highlighting
-  - Styled GitHub callouts ([!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION])
-  - 3-column responsive layout with sticky right-hand "On this page" TOC & scroll-spy
-  - Full-text client-side search (search-index.json + Cmd/Ctrl+K / `/` modal)
-  - Shared cacheable assets/style.css and assets/app.js (relative paths for /bay/ subpath)
-  - Theme-aware Mermaid diagrams with click-to-expand lightbox
-  - Build-time validation of internal links, repo code links, and #fragment anchors
-  - Full machine-readable outputs: llms.txt, llms-full.txt, raw/*.md, raw/SKILL.md,
-    schemas/<version>/, schemas/latest/, 404.html, and sitemap.xml
+Input:
+  docs/*.md            the docs. docs/README.md defines the navigation.
+  website/templates/   Jinja templates, one per kind of page
+  website/assets/      CSS, JS and fonts, copied as they are
+  website/content/     comparison data and the plan examples on the landing page
 
-Navigation is derived directly from `docs/README.md` so the sidebar, `SKILL.md`,
-and the docs directory can never drift out of sync.
+Output is plain static HTML with relative links, so it works at any base URL.
+The build stops on a broken doc link, code link or #fragment, and on a doc that
+is missing from docs/README.md.
+
+For coding agents it also writes llms.txt, llms-full.txt, raw/*.md,
+raw/SKILL.md and schemas/<version>/ plus schemas/latest/.
 
 Usage:
     uv run --no-project --script scripts/build_docs_site.py --out site
+    uv run --no-project --script scripts/build_docs_site.py --out site --base-url https://docs.example.com
 """
+
 from __future__ import annotations
 
 import argparse
@@ -31,6 +32,7 @@ import json
 import posixpath
 import re
 import shutil
+import tomllib
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +40,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
+WEBSITE = ROOT / "website"
+GLOSSARY = "glossary.md"
 SCHEMAS_DIR = ROOT / "src" / "bay_cli" / "schemas"
 PUBLISHED_SCHEMAS: tuple[str, ...] = (
     "bay_toml.schema.json",
@@ -92,57 +96,16 @@ CALLOUT_TITLES: dict[str, str] = {
     "WARNING": "Warning",
     "CAUTION": "Caution",
 }
-CALLOUT_ICONS: dict[str, str] = {
-    "NOTE": '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7v4M8 4.8v.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-    "TIP": '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M 8 2 a 4.2 4.2 0 0 0 -2.4 7.6 c 0.4 0.3 0.6 0.7 0.7 1.2 h 3.4 c 0.1 -0.5 0.3 -0.9 0.7 -1.2 A 4.2 4.2 0 0 0 8 2 z M 6.3 13 h 3.4 M 7 14.5 h 2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    "IMPORTANT": '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v7.5H6l-3.5 2.5V3.5zM8 5.5v2.6M8 9.6v.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    "WARNING": '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8L8 2.2zM8 6.3v3.1M8 11.1v.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    "CAUTION": '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.2 2h5.6L14 5.2v5.6L10.8 14H5.2L2 10.8V5.2L5.2 2zM8 5.3v3.5M8 10.7v.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+SECTION_ICONS: dict[str, str] = {
+    "Start Here": "laptop",
+    "Configuration & Schemas": "file",
+    "Deploys, Builds & Bay v3": "upgrade",
+    "Networking & Security": "guard",
+    "Backups, Alerting & Operations": "backup",
+    "Generated Reference": "glossary",
+    "Decisions & ADRs": "approve",
+    "Glossary": "docs",
 }
-
-HEAD_THEME_SCRIPT = (
-    "<script>(function(){try{var s=localStorage.getItem('bay-theme');"
-    "if(s==='light'||s==='dark')document.documentElement.setAttribute('data-theme',s);"
-    "}catch(e){}})();</script>"
-)
-
-FAVICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
-    '<rect width="32" height="32" rx="7" fill="#0f766e"/>'
-    '<path d="M8 10h9a4 4 0 0 1 0 8H8zm0 8h10a4 4 0 0 1 0 8H8z" '
-    'fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linejoin="round"/>'
-    "</svg>"
-)
-
-BRAND_SVG = (
-    '<svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">'
-    '<rect width="24" height="24" rx="5.5" fill="currentColor"/>'
-    '<path d="M6.5 7.5h6.2a2.7 2.7 0 0 1 0 5.4H6.5zm0 5.4h7a2.8 2.8 0 0 1 0 5.6H6.5z" '
-    'fill="none" stroke="var(--bg)" stroke-width="2" stroke-linejoin="round"/>'
-    "</svg>"
-)
-
-SEARCH_ICON_SVG = (
-    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">'
-    '<circle cx="7" cy="7" r="4.8" fill="none" stroke="currentColor" stroke-width="1.5"/>'
-    '<path d="m10.8 10.8 3.2 3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>'
-    "</svg>"
-)
-
-SUN_ICON_SVG = (
-    '<svg class="icon-sun" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">'
-    '<circle cx="8" cy="8" r="3.1" fill="none" stroke="currentColor" stroke-width="1.4"/>'
-    '<path d="M8 1.4v1.7M8 12.9v1.7M1.4 8h1.7M12.9 8h1.7M3.3 3.3l1.2 1.2M11.5 11.5l1.2 1.2M12.7 3.3l-1.2 1.2M4.5 11.5l-1.2 1.2" '
-    'stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>'
-    "</svg>"
-)
-
-MOON_ICON_SVG = (
-    '<svg class="icon-moon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">'
-    '<path d="M13.2 9.8A5.6 5.6 0 0 1 6.2 2.8a5.8 5.8 0 1 0 7 7z" '
-    'fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>'
-    "</svg>"
-)
 
 
 @dataclass(frozen=True)
@@ -152,1656 +115,6 @@ class DocEntry:
     nav_title: str
     section: str
     summary: str
-
-
-STYLE_CSS = """/* Bay Documentation Site Stylesheet */
-:root {
-  --bg: #ffffff;
-  --surface: #f8fafc;
-  --surface-2: #f1f5f9;
-  --fg: #0f172a;
-  --fg-2: #334155;
-  --muted: #64748b;
-  --line: #e2e8f0;
-  --line-strong: #cbd5e1;
-  --accent: #0f766e;
-  --accent-fg: #ffffff;
-  --accent-soft: #f0fdfa;
-  --accent-border: #99f6e4;
-  --link: #0369a1;
-  --link-hover: #0c4a6e;
-  --code-bg: #f6f8fa;
-  --code-head: #eef2f6;
-  --code-inline: #f1f5f9;
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.16);
-  --radius: 9px;
-  --radius-sm: 6px;
-  --topbar-h: 54px;
-  --side-w: 268px;
-  --toc-w: 232px;
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, Roboto, Helvetica, Arial, sans-serif;
-  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-
-  /* Callouts */
-  --note-bg: #f0f9ff;
-  --note-bd: #0284c7;
-  --note-fg: #0369a1;
-  --tip-bg: #f0fdfa;
-  --tip-bd: #0d9488;
-  --tip-fg: #0f766e;
-  --imp-bg: #eef2ff;
-  --imp-bd: #4f46e5;
-  --imp-fg: #4338ca;
-  --warn-bg: #fffbeb;
-  --warn-bd: #d97706;
-  --warn-fg: #b45309;
-  --caut-bg: #fef2f2;
-  --caut-bd: #dc2626;
-  --caut-fg: #b91c1c;
-
-  /* Pygments syntax tokens (light) */
-  --tok-c: #64748b;
-  --tok-k: #0f766e;
-  --tok-s: #0369a1;
-  --tok-n: #7c3aed;
-  --tok-f: #0f172a;
-  --tok-num: #b45309;
-  --tok-op: #475569;
-  --tok-tag: #0e7490;
-  --tok-err: #dc2626;
-}
-
-:root[data-theme="dark"] {
-  --bg: #0b0f14;
-  --surface: #111720;
-  --surface-2: #17202c;
-  --fg: #e6edf5;
-  --fg-2: #b8c4d4;
-  --muted: #8494a7;
-  --line: #1f2a38;
-  --line-strong: #2e3d50;
-  --accent: #2dd4bf;
-  --accent-fg: #042f2e;
-  --accent-soft: rgba(45, 212, 191, 0.10);
-  --accent-border: rgba(45, 212, 191, 0.28);
-  --link: #58b4ff;
-  --link-hover: #93ceff;
-  --code-bg: #0f151d;
-  --code-head: #151d28;
-  --code-inline: #17212e;
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.60);
-
-  /* Callouts (dark) */
-  --note-bg: rgba(56, 189, 248, 0.09);
-  --note-bd: #38bdf8;
-  --note-fg: #7dd3fc;
-  --tip-bg: rgba(45, 212, 191, 0.09);
-  --tip-bd: #2dd4bf;
-  --tip-fg: #5eead4;
-  --imp-bg: rgba(129, 140, 248, 0.10);
-  --imp-bd: #818cf8;
-  --imp-fg: #a5b4fc;
-  --warn-bg: rgba(251, 191, 36, 0.09);
-  --warn-bd: #f59e0b;
-  --warn-fg: #fcd34d;
-  --caut-bg: rgba(248, 113, 113, 0.10);
-  --caut-bd: #ef4444;
-  --caut-fg: #fca5a5;
-
-  /* Pygments syntax tokens (dark) */
-  --tok-c: #7c8da1;
-  --tok-k: #2dd4bf;
-  --tok-s: #7dd3fc;
-  --tok-n: #c4b5fd;
-  --tok-f: #e6edf5;
-  --tok-num: #fbbf24;
-  --tok-op: #94a3b8;
-  --tok-tag: #5eead4;
-  --tok-err: #f87171;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #0b0f14;
-    --surface: #111720;
-    --surface-2: #17202c;
-    --fg: #e6edf5;
-    --fg-2: #b8c4d4;
-    --muted: #8494a7;
-    --line: #1f2a38;
-    --line-strong: #2e3d50;
-    --accent: #2dd4bf;
-    --accent-fg: #042f2e;
-    --accent-soft: rgba(45, 212, 191, 0.10);
-    --accent-border: rgba(45, 212, 191, 0.28);
-    --link: #58b4ff;
-    --link-hover: #93ceff;
-    --code-bg: #0f151d;
-    --code-head: #151d28;
-    --code-inline: #17212e;
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-    --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.60);
-    --note-bg: rgba(56, 189, 248, 0.09);
-    --note-bd: #38bdf8;
-    --note-fg: #7dd3fc;
-    --tip-bg: rgba(45, 212, 191, 0.09);
-    --tip-bd: #2dd4bf;
-    --tip-fg: #5eead4;
-    --imp-bg: rgba(129, 140, 248, 0.10);
-    --imp-bd: #818cf8;
-    --imp-fg: #a5b4fc;
-    --warn-bg: rgba(251, 191, 36, 0.09);
-    --warn-bd: #f59e0b;
-    --warn-fg: #fcd34d;
-    --caut-bg: rgba(248, 113, 113, 0.10);
-    --caut-bd: #ef4444;
-    --caut-fg: #fca5a5;
-    --tok-c: #7c8da1;
-    --tok-k: #2dd4bf;
-    --tok-s: #7dd3fc;
-    --tok-n: #c4b5fd;
-    --tok-f: #e6edf5;
-    --tok-num: #fbbf24;
-    --tok-op: #94a3b8;
-    --tok-tag: #5eead4;
-    --tok-err: #f87171;
-  }
-}
-
-*, *::before, *::after { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--fg);
-  font: 15.5px/1.7 var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-  overflow-x: clip;
-}
-body.nav-open, body.modal-open { overflow: hidden; }
-
-.skip-link {
-  position: fixed;
-  top: -100px;
-  left: 14px;
-  z-index: 200;
-  background: var(--accent);
-  color: var(--accent-fg);
-  padding: 8px 14px;
-  border-radius: var(--radius-sm);
-  font-size: 13px;
-  font-weight: 600;
-  text-decoration: none;
-}
-.skip-link:focus { top: 12px; }
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
-/* App Shell */
-.layout {
-  display: flex;
-  min-height: 100vh;
-}
-
-/* Left Sidebar */
-.backdrop { display: none; }
-nav.side {
-  width: var(--side-w);
-  min-width: var(--side-w);
-  height: 100dvh;
-  position: sticky;
-  top: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--surface);
-  border-right: 1px solid var(--line);
-}
-.side-head {
-  padding: 14px 14px 10px;
-  border-bottom: 1px solid var(--line);
-  flex-shrink: 0;
-}
-.brand-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-.brand-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--fg);
-  text-decoration: none;
-  font-weight: 700;
-  font-size: 15.5px;
-  letter-spacing: -0.02em;
-}
-.brand-mark { color: var(--accent); flex-shrink: 0; }
-.ver-pill {
-  font-size: 11px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  color: var(--accent);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  border-radius: 999px;
-  padding: 2px 9px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.drawer-close {
-  display: none;
-  background: none;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  color: var(--muted);
-  width: 30px;
-  height: 30px;
-  font-size: 18px;
-  line-height: 1;
-  cursor: pointer;
-}
-.drawer-close:hover { color: var(--fg); background: var(--surface-2); }
-
-.side-search-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--muted);
-  font: 13px/1.3 var(--font-sans);
-  cursor: pointer;
-  transition: border-color 0.15s, color 0.15s;
-}
-.side-search-btn:hover { border-color: var(--line-strong); color: var(--fg); }
-.side-search-left { display: inline-flex; align-items: center; gap: 7px; }
-.kbd {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--muted);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 1px 5px;
-}
-
-.side-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 8px 12px 18px;
-}
-.sec-label {
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--muted);
-  margin: 12px 8px 4px;
-}
-.sec-label:first-child { margin-top: 4px; }
-nav.side ul { list-style: none; margin: 0; padding: 0; }
-nav.side li { margin: 1px 0; }
-nav.side li a {
-  display: block;
-  padding: 4.5px 9px;
-  border-radius: var(--radius-sm);
-  color: var(--fg-2);
-  text-decoration: none;
-  font-size: 13.5px;
-  line-height: 1.38;
-  border-left: 2px solid transparent;
-  transition: background 0.12s, color 0.12s;
-}
-nav.side li a:hover { background: var(--surface-2); color: var(--fg); }
-nav.side li a.on {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-left-color: var(--accent);
-  font-weight: 600;
-}
-
-.side-foot {
-  padding: 10px 14px 12px;
-  border-top: 1px solid var(--line);
-  background: var(--surface);
-  box-shadow: 0 -8px 16px -10px rgba(15, 23, 42, 0.16);
-  position: relative;
-  z-index: 2;
-  flex-shrink: 0;
-}
-.side-foot-title {
-  font-size: 10.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--muted);
-  margin-bottom: 6px;
-}
-.side-foot-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-.side-foot-links a {
-  font-size: 11.5px;
-  font-family: var(--font-mono);
-  color: var(--fg-2);
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  padding: 2px 7px;
-  text-decoration: none;
-}
-.side-foot-links a:hover { border-color: var(--accent); color: var(--accent); }
-
-/* Right Column Shell */
-.workspace {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-/* Sticky Topbar */
-header.topbar {
-  position: sticky;
-  top: 0;
-  z-index: 30;
-  height: var(--topbar-h);
-  background: color-mix(in srgb, var(--bg) 90%, transparent);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border-bottom: 1px solid var(--line);
-  padding: 0 28px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.topbar-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-button.hamburger {
-  display: none;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-sm);
-  background: none;
-  border: 1px solid var(--line);
-  color: var(--fg);
-  font-size: 18px;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-button.hamburger:hover { background: var(--surface-2); }
-.crumb {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--muted);
-  font-size: 12.5px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.crumb a { color: var(--muted); text-decoration: none; }
-.crumb a:hover { color: var(--fg); }
-.crumb .sep { opacity: 0.45; }
-.crumb .cur { color: var(--fg); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
-
-.topbar-right {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-shrink: 0;
-}
-.top-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 31px;
-  padding: 0 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  background: var(--bg);
-  color: var(--fg-2);
-  font: 12.5px/1 var(--font-sans);
-  text-decoration: none;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: border-color 0.14s, color 0.14s, background 0.14s;
-}
-.top-btn:hover { border-color: var(--line-strong); color: var(--fg); background: var(--surface); }
-.top-btn.copied { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-.top-search-btn { display: none; }
-
-/* Theme icon swap */
-.theme-btn .icon-sun { display: none; }
-.theme-btn .icon-moon { display: inline-block; }
-:root[data-theme="dark"] .theme-btn .icon-sun { display: inline-block; }
-:root[data-theme="dark"] .theme-btn .icon-moon { display: none; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .theme-btn .icon-sun { display: inline-block; }
-  :root:not([data-theme="light"]) .theme-btn .icon-moon { display: none; }
-}
-
-/* Main Content + Right TOC Grid */
-.content-grid {
-  flex: 1;
-  width: 100%;
-  max-width: 1180px;
-  margin: 0 auto;
-  padding: 28px 36px 84px;
-  display: grid;
-  grid-template-columns: minmax(0, 780px) var(--toc-w);
-  gap: 44px;
-  justify-content: center;
-  align-items: start;
-}
-.content-grid.no-toc {
-  grid-template-columns: minmax(0, 960px);
-}
-main { min-width: 0; }
-
-/* Mobile collapsible TOC */
-details.toc-mobile {
-  display: none;
-  margin: 0 0 20px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-}
-details.toc-mobile summary {
-  padding: 9px 12px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg);
-  cursor: pointer;
-  list-style: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-details.toc-mobile summary::after { content: "▾"; color: var(--muted); }
-details.toc-mobile[open] summary::after { content: "▴"; }
-details.toc-mobile ul {
-  list-style: none;
-  margin: 0;
-  padding: 0 12px 10px;
-  border-top: 1px solid var(--line);
-}
-details.toc-mobile li a {
-  display: block;
-  padding: 4px 0;
-  font-size: 13px;
-  color: var(--fg-2);
-  text-decoration: none;
-}
-details.toc-mobile li.lvl-3 a { padding-left: 14px; font-size: 12.5px; color: var(--muted); }
-
-/* Right Sticky TOC */
-aside.toc-rail {
-  position: sticky;
-  top: calc(var(--topbar-h) + 24px);
-  max-height: calc(100dvh - var(--topbar-h) - 48px);
-  overflow-y: auto;
-  padding-left: 14px;
-  border-left: 1px solid var(--line);
-}
-.toc-title {
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--muted);
-  margin: 0 0 10px;
-}
-aside.toc-rail ul { list-style: none; margin: 0; padding: 0; }
-aside.toc-rail li { margin: 2px 0; }
-aside.toc-rail li a {
-  display: block;
-  padding: 3.5px 0 3.5px 8px;
-  margin-left: -15px;
-  border-left: 2px solid transparent;
-  font-size: 12.5px;
-  line-height: 1.4;
-  color: var(--muted);
-  text-decoration: none;
-  transition: color 0.12s, border-color 0.12s;
-}
-aside.toc-rail li.lvl-3 a { padding-left: 20px; font-size: 12px; }
-aside.toc-rail li a:hover { color: var(--fg); }
-aside.toc-rail li a.active { color: var(--accent); border-left-color: var(--accent); font-weight: 600; }
-
-/* Page Quick Actions Strip (shown on mobile when topbar actions collapse) */
-.page-meta-bar {
-  display: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin: 0 0 18px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--line);
-}
-.meta-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--muted);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  padding: 3px 8px;
-  text-decoration: none;
-  cursor: pointer;
-  font-family: var(--font-sans);
-}
-.meta-chip code { font-family: var(--font-mono); font-size: 11.5px; background: none; padding: 0; }
-.meta-chip:hover { color: var(--fg); border-color: var(--line-strong); }
-.meta-chip.copied { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
-
-/* Article Typography */
-article { overflow-wrap: break-word; }
-article h1, article h2, article h3, article h4, article [id] {
-  scroll-margin-top: calc(var(--topbar-h) + 22px);
-}
-article h1 {
-  font-size: 30px;
-  font-weight: 750;
-  letter-spacing: -0.028em;
-  line-height: 1.2;
-  margin: 0 0 14px;
-}
-article h2 {
-  font-size: 20.5px;
-  font-weight: 680;
-  letter-spacing: -0.018em;
-  line-height: 1.3;
-  margin: 2em 0 0.65em;
-  padding-bottom: 0.3em;
-  border-bottom: 1px solid var(--line);
-}
-article h3 {
-  font-size: 16.5px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  margin: 1.55em 0 0.45em;
-}
-article h4 {
-  font-size: 14.5px;
-  font-weight: 650;
-  color: var(--fg-2);
-  margin: 1.25em 0 0.35em;
-}
-.anchor {
-  margin-left: 7px;
-  color: var(--muted);
-  text-decoration: none;
-  font-weight: 400;
-  opacity: 0;
-  transition: opacity 0.14s, color 0.14s;
-}
-article h2:hover .anchor,
-article h3:hover .anchor,
-article h4:hover .anchor,
-.anchor:focus { opacity: 1; }
-.anchor:hover { color: var(--accent); }
-
-article p { margin: 0.82em 0; color: var(--fg); }
-article a {
-  color: var(--link);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--link) 40%, transparent);
-  text-underline-offset: 3px;
-  text-decoration-thickness: 1px;
-}
-article a:hover { color: var(--link-hover); text-decoration-color: currentColor; }
-article strong { font-weight: 650; color: var(--fg); }
-article ul, article ol { padding-left: 1.5em; margin: 0.7em 0; }
-article li { margin: 0.28em 0; }
-article li > p { margin: 0.35em 0; }
-article hr { border: none; border-top: 1px solid var(--line); margin: 2em 0; }
-
-/* Inline code */
-article :not(pre) > code {
-  background: var(--code-inline);
-  border: 1px solid var(--line);
-  padding: 0.1em 0.38em;
-  border-radius: 5px;
-  font-size: 0.855em;
-  font-family: var(--font-mono);
-  word-break: break-word;
-}
-
-/* Code Blocks with Header Bar & Pygments */
-.code-block {
-  margin: 1.15em 0;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--code-bg);
-  overflow: hidden;
-  box-shadow: var(--shadow-sm);
-}
-.code-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 12px;
-  background: var(--code-head);
-  border-bottom: 1px solid var(--line);
-  min-height: 34px;
-}
-.code-lang {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
-}
-.copy-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
-  font-family: var(--font-sans);
-  font-weight: 500;
-  background: var(--bg);
-  color: var(--fg-2);
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  padding: 3px 9px;
-  cursor: pointer;
-  transition: border-color 0.14s, color 0.14s, background 0.14s;
-}
-.copy-btn:hover { border-color: var(--line-strong); color: var(--fg); }
-.copy-btn.copied { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-
-.code-block pre {
-  margin: 0;
-  padding: 13px 16px;
-  overflow-x: auto;
-  background: transparent;
-  border: none;
-  border-radius: 0;
-}
-.code-block pre code {
-  background: none;
-  border: none;
-  padding: 0;
-  font-family: var(--font-mono);
-  font-size: 12.8px;
-  line-height: 1.6;
-  tab-size: 2;
-  white-space: pre;
-}
-
-/* Pygments Highlight Classes */
-.highlight .c, .highlight .c1, .highlight .cm, .highlight .ch, .highlight .cs { color: var(--tok-c); font-style: italic; }
-.highlight .k, .highlight .kc, .highlight .kd, .highlight .kn, .highlight .kp, .highlight .kr, .highlight .kt { color: var(--tok-k); font-weight: 500; }
-.highlight .s, .highlight .s1, .highlight .s2, .highlight .sb, .highlight .sc, .highlight .sd, .highlight .se, .highlight .sh, .highlight .si, .highlight .sr, .highlight .ss { color: var(--tok-s); }
-.highlight .na, .highlight .nb, .highlight .nc, .highlight .nd, .highlight .nf, .highlight .nn { color: var(--tok-n); }
-.highlight .nt { color: var(--tok-tag); font-weight: 500; }
-.highlight .nv, .highlight .vc, .highlight .vg, .highlight .vi { color: var(--tok-num); }
-.highlight .m, .highlight .mi, .highlight .mf, .highlight .mh, .highlight .mo, .highlight .mb { color: var(--tok-num); }
-.highlight .o, .highlight .ow, .highlight .p { color: var(--tok-op); }
-.highlight .err { color: var(--tok-err); }
-
-/* Blockquotes & GitHub Callouts */
-article blockquote {
-  margin: 1.15em 0;
-  padding: 0.7em 1.05em;
-  border-left: 3px solid var(--line-strong);
-  background: var(--surface);
-  color: var(--fg-2);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-}
-article blockquote p { margin: 0.3em 0; color: inherit; }
-
-aside.callout {
-  margin: 1.2em 0;
-  padding: 12px 15px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  border-left-width: 3.5px;
-}
-.callout-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  margin-bottom: 5px;
-}
-.callout-head svg { width: 15px; height: 15px; flex-shrink: 0; }
-.callout-body p { margin: 0.35em 0; font-size: 14.5px; }
-.callout-body p:first-child { margin-top: 0; }
-.callout-body p:last-child { margin-bottom: 0; }
-
-.callout-note { background: var(--note-bg); border-left-color: var(--note-bd); }
-.callout-note .callout-head { color: var(--note-fg); }
-.callout-tip { background: var(--tip-bg); border-left-color: var(--tip-bd); }
-.callout-tip .callout-head { color: var(--tip-fg); }
-.callout-important { background: var(--imp-bg); border-left-color: var(--imp-bd); }
-.callout-important .callout-head { color: var(--imp-fg); }
-.callout-warning { background: var(--warn-bg); border-left-color: var(--warn-bd); }
-.callout-warning .callout-head { color: var(--warn-fg); }
-.callout-caution { background: var(--caut-bg); border-left-color: var(--caut-bd); }
-.callout-caution .callout-head { color: var(--caut-fg); }
-
-/* Tables */
-.table-wrap {
-  width: 100%;
-  overflow-x: auto;
-  margin: 1.15em 0;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg);
-}
-article table {
-  border-collapse: collapse;
-  width: 100%;
-  margin: 0;
-  font-size: 13.5px;
-  font-variant-numeric: tabular-nums;
-}
-article th, article td {
-  border-bottom: 1px solid var(--line);
-  padding: 9px 13px;
-  text-align: left;
-  vertical-align: top;
-}
-article tr:last-child td { border-bottom: none; }
-article thead th {
-  background: var(--surface);
-  font-weight: 650;
-  font-size: 12.5px;
-  color: var(--fg);
-  white-space: nowrap;
-  position: sticky;
-  top: 0;
-}
-article tbody tr:hover { background: var(--surface); }
-article td:first-child code, article th code { white-space: nowrap; word-break: normal; }
-
-/* Mermaid Diagrams */
-.mermaid-wrap {
-  position: relative;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 20px 16px;
-  margin: 1.3em 0;
-  overflow-x: auto;
-  text-align: center;
-}
-.mermaid-wrap[data-mermaid-state="loading"] pre.mermaid { opacity: 0.25; }
-.mermaid-wrap pre.mermaid {
-  margin: 0;
-  background: transparent;
-  border: none;
-  padding: 0;
-  transition: opacity 0.2s;
-}
-.mermaid-zoom {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  font-size: 11px;
-  font-family: var(--font-sans);
-  background: var(--bg);
-  color: var(--muted);
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  padding: 3px 8px;
-  cursor: pointer;
-}
-.mermaid-zoom:hover { color: var(--fg); border-color: var(--line-strong); }
-
-/* Landing Page */
-.hero {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 28px 28px 24px;
-  margin-bottom: 26px;
-}
-.hero-eyebrow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-  margin-bottom: 12px;
-}
-.hero h1 {
-  font-size: 34px;
-  margin: 0 0 10px;
-}
-.hero-sub {
-  font-size: 16px;
-  color: var(--fg-2);
-  max-width: 68ch;
-  margin: 0 0 20px;
-}
-.hero-strips {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-.cmd-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  padding: 9px 11px;
-  min-width: 0;
-}
-.cmd-strip-body { min-width: 0; overflow: hidden; }
-.cmd-strip-label {
-  display: block;
-  font-size: 10.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
-  margin-bottom: 2px;
-}
-.cmd-strip code {
-  display: block;
-  font-family: var(--font-mono);
-  font-size: 12.2px;
-  color: var(--fg);
-  background: none;
-  border: none;
-  padding: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.entry-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin-bottom: 30px;
-}
-.entry-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 18px 18px 16px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg);
-  transition: border-color 0.15s, box-shadow 0.15s;
-}
-.entry-card:hover { border-color: var(--accent); box-shadow: var(--shadow-sm); }
-.entry-eyebrow {
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--accent);
-}
-.entry-card h2 {
-  font-size: 16.5px;
-  margin: 0;
-  padding: 0;
-  border: none;
-}
-.entry-card p {
-  font-size: 13.5px;
-  color: var(--fg-2);
-  margin: 0 0 6px;
-  line-height: 1.5;
-}
-.entry-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  margin-top: auto;
-  padding-top: 4px;
-}
-.entry-links a {
-  font-size: 12.5px;
-  font-weight: 600;
-  text-decoration: none;
-  color: var(--link);
-}
-.entry-links a:hover { text-decoration: underline; }
-
-.section-cards-head {
-  font-size: 18px;
-  font-weight: 680;
-  margin: 26px 0 12px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--line);
-}
-.doc-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 11px;
-  margin-bottom: 18px;
-}
-.doc-card {
-  display: block;
-  padding: 13px 15px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  text-decoration: none !important;
-  transition: border-color 0.14s, background 0.14s;
-}
-.doc-card:hover { border-color: var(--accent); background: var(--surface); }
-.doc-card-title {
-  display: block;
-  font-size: 14.5px;
-  font-weight: 650;
-  color: var(--fg);
-  margin-bottom: 4px;
-}
-.doc-card-desc {
-  display: block;
-  font-size: 13px;
-  color: var(--fg-2);
-  line-height: 1.48;
-}
-.doc-card-desc code {
-  font-family: var(--font-mono);
-  font-size: 0.88em;
-  background: var(--code-inline);
-  padding: 0.05em 0.3em;
-  border-radius: 3px;
-}
-
-/* Prev / Next Footer Cards */
-footer.pn {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin-top: 52px;
-  padding-top: 22px;
-  border-top: 1px solid var(--line);
-}
-footer.pn a {
-  display: block;
-  text-decoration: none;
-  padding: 13px 15px;
-  border-radius: var(--radius);
-  border: 1px solid var(--line);
-  background: var(--surface);
-  transition: border-color 0.14s, background 0.14s;
-}
-footer.pn a:hover { border-color: var(--accent); background: var(--bg); }
-footer.pn a.next { text-align: right; }
-footer.pn .lbl {
-  display: block;
-  font-size: 11px;
-  font-weight: 650;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
-  margin-bottom: 3px;
-}
-footer.pn .t {
-  display: block;
-  color: var(--fg);
-  font-size: 14.5px;
-  font-weight: 600;
-}
-
-/* Search Modal */
-.modal-overlay {
-  display: none;
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  background: rgba(11, 15, 20, 0.56);
-  backdrop-filter: blur(3px);
-  align-items: flex-start;
-  justify-content: center;
-  padding: 10vh 16px 24px;
-}
-.modal-overlay.open { display: flex; }
-.search-dialog {
-  width: 100%;
-  max-width: 620px;
-  background: var(--bg);
-  border: 1px solid var(--line-strong);
-  border-radius: 12px;
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  max-height: 76vh;
-}
-.search-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--line);
-}
-.search-head svg { color: var(--muted); flex-shrink: 0; }
-.search-input {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  outline: none;
-  background: transparent;
-  color: var(--fg);
-  font: 15px/1.4 var(--font-sans);
-}
-.search-results {
-  overflow-y: auto;
-  padding: 8px;
-  flex: 1;
-}
-.search-item {
-  display: block;
-  padding: 10px 12px;
-  border-radius: var(--radius-sm);
-  text-decoration: none;
-  color: var(--fg);
-  border: 1px solid transparent;
-}
-.search-item:hover, .search-item.selected {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-}
-.search-item-top {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-.search-item-title { font-size: 14px; font-weight: 650; color: var(--fg); }
-.search-item-sec { font-size: 11px; color: var(--muted); flex-shrink: 0; }
-.search-item-heading { font-size: 12.5px; color: var(--accent); margin-top: 2px; font-weight: 500; }
-.search-item-body {
-  font-size: 12.5px;
-  color: var(--fg-2);
-  margin-top: 3px;
-  line-height: 1.45;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.search-item mark {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 650;
-  padding: 0 2px;
-  border-radius: 3px;
-}
-.search-empty {
-  padding: 28px 16px;
-  text-align: center;
-  color: var(--muted);
-  font-size: 13.5px;
-}
-.search-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 8px 14px;
-  border-top: 1px solid var(--line);
-  background: var(--surface);
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-/* Mermaid Lightbox */
-.lightbox-dialog {
-  width: 94vw;
-  max-width: 1240px;
-  max-height: 88vh;
-  background: var(--bg);
-  border: 1px solid var(--line-strong);
-  border-radius: 12px;
-  box-shadow: var(--shadow-lg);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.lightbox-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--line);
-  font-size: 13px;
-  font-weight: 600;
-}
-.lightbox-body {
-  flex: 1;
-  overflow: auto;
-  padding: 20px;
-  text-align: center;
-}
-.lightbox-body svg { max-width: 100%; height: auto; }
-
-/* Responsive Breakpoints */
-@media (max-width: 1279px) {
-  .content-grid {
-    grid-template-columns: minmax(0, 820px);
-    padding: 24px 28px 72px;
-  }
-  aside.toc-rail { display: none; }
-  details.toc-mobile { display: block; }
-}
-
-@media (max-width: 1024px) {
-  button.hamburger { display: inline-flex; }
-  .top-search-btn { display: inline-flex; }
-  .drawer-close { display: inline-flex; align-items: center; justify-content: center; }
-  nav.side {
-    position: fixed;
-    left: 0;
-    top: 0;
-    z-index: 60;
-    width: min(86vw, 310px);
-    min-width: 0;
-    transform: translateX(-100%);
-    transition: transform 0.2s ease;
-    box-shadow: var(--shadow-lg);
-  }
-  body.nav-open nav.side { transform: translateX(0); }
-  body.nav-open .backdrop {
-    display: block;
-    position: fixed;
-    inset: 0;
-    background: rgba(11, 15, 20, 0.45);
-    z-index: 50;
-  }
-  header.topbar { padding: 0 16px; }
-}
-
-@media (max-width: 720px) {
-  .content-grid { padding: 18px 16px 60px; }
-  .hero { padding: 20px 18px; }
-  .hero h1 { font-size: 26px; }
-  article h1 { font-size: 24px; }
-  article h2 { font-size: 18.5px; }
-  .hero-strips, .entry-grid, .doc-grid, footer.pn {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  footer.pn a.next { text-align: left; }
-  .hide-xs { display: none; }
-  .page-meta-bar { display: flex; }
-  .top-btn { padding: 0 8px; }
-}
-"""
-
-APP_JS = """/* Bay Documentation Site Interactive Behavior */
-(function () {
-  var root = document.documentElement;
-  var relRoot = root.getAttribute('data-root') || './';
-  var liveRegion = document.getElementById('live-status');
-
-  function announce(msg) {
-    if (!liveRegion) return;
-    liveRegion.textContent = '';
-    setTimeout(function () { liveRegion.textContent = msg; }, 20);
-  }
-
-  function isDark() {
-    var cur = root.getAttribute('data-theme');
-    return cur ? cur === 'dark' : matchMedia('(prefers-color-scheme:dark)').matches;
-  }
-
-  /* Theme toggle */
-  var themeBtn = document.getElementById('theme-toggle');
-  function syncThemeUI() {
-    if (!themeBtn) return;
-    var dark = isDark();
-    var lbl = themeBtn.querySelector('.theme-label');
-    if (lbl) lbl.textContent = dark ? 'Light' : 'Dark';
-    themeBtn.setAttribute('aria-label', 'Switch to ' + (dark ? 'light' : 'dark') + ' theme');
-  }
-  syncThemeUI();
-  if (themeBtn) {
-    themeBtn.addEventListener('click', function () {
-      var next = isDark() ? 'light' : 'dark';
-      root.setAttribute('data-theme', next);
-      try { localStorage.setItem('bay-theme', next); } catch (e) {}
-      syncThemeUI();
-      window.dispatchEvent(new CustomEvent('bay-theme-change', { detail: { dark: next === 'dark' } }));
-    });
-  }
-
-  /* Mobile sidebar drawer */
-  var navBtn = document.getElementById('nav-btn');
-  var closeNavBtn = document.getElementById('nav-close');
-  var backdrop = document.getElementById('nav-backdrop');
-  function setNav(open) {
-    document.body.classList.toggle('nav-open', open);
-    if (navBtn) navBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (open && closeNavBtn) closeNavBtn.focus();
-  }
-  if (navBtn) navBtn.addEventListener('click', function () { setNav(!document.body.classList.contains('nav-open')); });
-  if (closeNavBtn) closeNavBtn.addEventListener('click', function () { setNav(false); if (navBtn) navBtn.focus(); });
-  if (backdrop) backdrop.addEventListener('click', function () { setNav(false); });
-  document.querySelectorAll('nav.side a').forEach(function (a) {
-    a.addEventListener('click', function () { setNav(false); });
-  });
-
-  /* Scroll active sidebar link into view on load */
-  var activeSide = document.querySelector('nav.side a.on');
-  if (activeSide && activeSide.scrollIntoView) {
-    activeSide.scrollIntoView({ block: 'nearest' });
-  }
-
-  /* Clipboard helper */
-  function copyText(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(text);
-    }
-    return new Promise(function (resolve, reject) {
-      var ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      try { document.execCommand('copy'); resolve(); }
-      catch (err) { reject(err); }
-      finally { document.body.removeChild(ta); }
-    });
-  }
-
-  function flashButton(btn, doneText) {
-    var orig = btn.getAttribute('data-orig') || btn.textContent;
-    btn.setAttribute('data-orig', orig);
-    btn.textContent = doneText;
-    btn.classList.add('copied');
-    announce(doneText);
-    setTimeout(function () {
-      btn.textContent = orig;
-      btn.classList.remove('copied');
-    }, 1500);
-  }
-
-  /* Code block copy buttons + hero copy buttons */
-  document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var sel = btn.getAttribute('data-copy-target');
-      var el = sel ? document.getElementById(sel) : null;
-      if (!el) return;
-      copyText(el.textContent || '').then(function () { flashButton(btn, 'Copied'); }).catch(function () {});
-    });
-  });
-
-  document.querySelectorAll('.code-block .copy-btn').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var block = btn.closest('.code-block');
-      var code = block ? block.querySelector('pre code') : null;
-      if (!code) return;
-      copyText(code.textContent || '').then(function () { flashButton(btn, 'Copied'); }).catch(function () {});
-    });
-  });
-
-  /* Copy Raw Markdown button */
-  document.querySelectorAll('[data-copy-raw]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var rawHref = btn.getAttribute('data-copy-raw');
-      if (!rawHref) return;
-      fetch(rawHref)
-        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
-        .then(function (md) { return copyText(md); })
-        .then(function () { flashButton(btn, 'Copied .md'); })
-        .catch(function () { flashButton(btn, 'Failed'); });
-    });
-  });
-
-  /* Heading anchor click-to-copy URL */
-  document.querySelectorAll('article .anchor').forEach(function (a) {
-    a.addEventListener('click', function () {
-      var url = window.location.origin + window.location.pathname + a.getAttribute('href');
-      copyText(url).then(function () { announce('Section link copied'); }).catch(function () {});
-    });
-  });
-
-  /* Sticky Right-Hand TOC Scroll-Spy */
-  var tocLinks = Array.from(document.querySelectorAll('aside.toc-rail a[href^="#"]'));
-  if (tocLinks.length > 0) {
-    var tracked = tocLinks.map(function (a) {
-      var id = decodeURIComponent(a.getAttribute('href').slice(1));
-      return { link: a, el: document.getElementById(id) };
-    }).filter(function (item) { return item.el !== null; });
-
-    function updateActiveHeading() {
-      if (!tracked.length) return;
-      var cutoff = window.scrollY + 110;
-      var current = tracked[0];
-      for (var i = 0; i < tracked.length; i++) {
-        if (tracked[i].el.offsetTop <= cutoff) current = tracked[i];
-        else break;
-      }
-      tocLinks.forEach(function (l) { l.classList.remove('active'); });
-      if (current) current.link.classList.add('active');
-    }
-
-    var rafId = 0;
-    window.addEventListener('scroll', function () {
-      if (rafId) return;
-      rafId = requestAnimationFrame(function () {
-        rafId = 0;
-        updateActiveHeading();
-      });
-    }, { passive: true });
-    updateActiveHeading();
-  }
-
-  /* Full-Text Client-Side Search Modal */
-  var searchModal = document.getElementById('search-modal');
-  var searchInput = document.getElementById('search-input');
-  var searchResults = document.getElementById('search-results');
-  var searchCount = document.getElementById('search-count');
-  var indexData = null;
-  var indexPromise = null;
-  var selectedIdx = 0;
-  var lastFocused = null;
-
-  function loadSearchIndex() {
-    if (indexData) return Promise.resolve(indexData);
-    if (!indexPromise) {
-      indexPromise = fetch(relRoot + 'search-index.json')
-        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-        .then(function (data) { indexData = data; return data; })
-        .catch(function () { indexPromise = null; return []; });
-    }
-    return indexPromise;
-  }
-
-  function escapeHtml(str) {
-    return str.replace(/[&<>"']/g, function (c) {
-      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
-    });
-  }
-
-  function highlight(text, terms) {
-    var safe = escapeHtml(text);
-    terms.forEach(function (term) {
-      if (term.length < 2) return;
-      var esc = term.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
-      safe = safe.replace(new RegExp('(' + esc + ')', 'ig'), '<mark>$1</mark>');
-    });
-    return safe;
-  }
-
-  function scoreEntry(entry, terms, fullQuery) {
-    var titleL = (entry.t || '').toLowerCase();
-    var headL = (entry.h || '').toLowerCase();
-    var bodyL = (entry.b || '').toLowerCase();
-    var secL = (entry.s || '').toLowerCase();
-    var score = 0;
-    for (var i = 0; i < terms.length; i++) {
-      var t = terms[i];
-      var hit = false;
-      if (titleL.indexOf(t) !== -1) { score += 14; hit = true; }
-      if (headL.indexOf(t) !== -1) { score += 11; hit = true; }
-      if (secL.indexOf(t) !== -1) { score += 4; hit = true; }
-      if (bodyL.indexOf(t) !== -1) { score += 3; hit = true; }
-      if (!hit) return 0;
-    }
-    if (titleL === fullQuery || headL === fullQuery) score += 20;
-    else if (titleL.indexOf(fullQuery) !== -1 || headL.indexOf(fullQuery) !== -1) score += 10;
-    else if (bodyL.indexOf(fullQuery) !== -1) score += 4;
-    if (!entry.h) score += 1;
-    return score;
-  }
-
-  function renderSearch(query) {
-    if (!searchResults) return;
-    var q = (query || '').trim().toLowerCase();
-    if (!q) {
-      searchResults.innerHTML = '<div class="search-empty">Type to search across all docs, commands, config keys, and runbooks.</div>';
-      if (searchCount) searchCount.textContent = indexData ? (indexData.length + ' indexed sections') : '';
-      selectedIdx = 0;
-      return;
-    }
-    var terms = q.split(/\\s+/).filter(Boolean);
-    var scored = [];
-    for (var i = 0; i < (indexData || []).length; i++) {
-      var entry = indexData[i];
-      var s = scoreEntry(entry, terms, q);
-      if (s > 0) scored.push({ score: s, entry: entry });
-    }
-    scored.sort(function (a, b) { return b.score - a.score; });
-    var top = scored.slice(0, 18);
-    if (searchCount) searchCount.textContent = scored.length + ' match' + (scored.length === 1 ? '' : 'es');
-    if (!top.length) {
-      searchResults.innerHTML = '<div class="search-empty">No matches for "' + escapeHtml(query) + '".</div>';
-      selectedIdx = 0;
-      return;
-    }
-    selectedIdx = 0;
-    searchResults.innerHTML = top.map(function (item, idx) {
-      var e = item.entry;
-      var href = relRoot + e.u;
-      var cls = idx === 0 ? 'search-item selected' : 'search-item';
-      var headHtml = e.h ? '<div class="search-item-heading"># ' + highlight(e.h, terms) + '</div>' : '';
-      var bodyHtml = e.b ? '<div class="search-item-body">' + highlight(e.b, terms) + '</div>' : '';
-      return '<a class="' + cls + '" href="' + escapeHtml(href) + '" data-idx="' + idx + '">' +
-        '<div class="search-item-top"><span class="search-item-title">' + highlight(e.t, terms) + '</span>' +
-        '<span class="search-item-sec">' + escapeHtml(e.s) + '</span></div>' +
-        headHtml + bodyHtml + '</a>';
-    }).join('');
-  }
-
-  function moveSelection(delta) {
-    if (!searchResults) return;
-    var items = searchResults.querySelectorAll('.search-item');
-    if (!items.length) return;
-    items[selectedIdx] && items[selectedIdx].classList.remove('selected');
-    selectedIdx = (selectedIdx + delta + items.length) % items.length;
-    items[selectedIdx].classList.add('selected');
-    items[selectedIdx].scrollIntoView({ block: 'nearest' });
-  }
-
-  function openSearch() {
-    if (!searchModal || !searchInput) return;
-    lastFocused = document.activeElement;
-    setNav(false);
-    searchModal.classList.add('open');
-    document.body.classList.add('modal-open');
-    searchInput.focus();
-    searchInput.select();
-    loadSearchIndex().then(function () { renderSearch(searchInput.value); });
-  }
-
-  function closeSearch() {
-    if (!searchModal) return;
-    searchModal.classList.remove('open');
-    document.body.classList.remove('modal-open');
-    if (lastFocused && lastFocused.focus) lastFocused.focus();
-  }
-
-  document.querySelectorAll('[data-open-search]').forEach(function (btn) {
-    btn.addEventListener('click', openSearch);
-  });
-  if (searchModal) {
-    searchModal.addEventListener('click', function (e) {
-      if (e.target === searchModal) closeSearch();
-    });
-  }
-  if (searchInput) {
-    searchInput.addEventListener('input', function () { renderSearch(searchInput.value); });
-    searchInput.addEventListener('keydown', function (e) {
-      if (e.key === 'ArrowDown') { e.preventDefault(); moveSelection(1); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); }
-      else if (e.key === 'Enter') {
-        var cur = searchResults ? searchResults.querySelector('.search-item.selected') : null;
-        if (cur) { e.preventDefault(); closeSearch(); window.location.href = cur.getAttribute('href'); }
-      }
-    });
-  }
-
-  /* Mermaid Lightbox */
-  var lightbox = document.getElementById('mermaid-lightbox');
-  var lightboxBody = document.getElementById('mermaid-lightbox-body');
-  var lightboxClose = document.getElementById('mermaid-lightbox-close');
-  function closeLightbox() {
-    if (!lightbox) return;
-    lightbox.classList.remove('open');
-    document.body.classList.remove('modal-open');
-  }
-  document.querySelectorAll('.mermaid-zoom').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      if (!lightbox || !lightboxBody) return;
-      var wrap = btn.closest('.mermaid-wrap');
-      var svg = wrap ? wrap.querySelector('svg') : null;
-      if (!svg) return;
-      lightboxBody.innerHTML = '';
-      lightboxBody.appendChild(svg.cloneNode(true));
-      lightbox.classList.add('open');
-      document.body.classList.add('modal-open');
-      if (lightboxClose) lightboxClose.focus();
-    });
-  });
-  if (lightboxClose) lightboxClose.addEventListener('click', closeLightbox);
-  if (lightbox) {
-    lightbox.addEventListener('click', function (e) { if (e.target === lightbox) closeLightbox(); });
-  }
-
-  /* Global Keyboard Shortcuts */
-  document.addEventListener('keydown', function (e) {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-      e.preventDefault();
-      if (searchModal && searchModal.classList.contains('open')) closeSearch();
-      else openSearch();
-      return;
-    }
-    var tag = (document.activeElement && document.activeElement.tagName) || '';
-    if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && tag !== 'INPUT' && tag !== 'TEXTAREA') {
-      e.preventDefault();
-      openSearch();
-      return;
-    }
-    if (e.key === 'Escape') {
-      if (searchModal && searchModal.classList.contains('open')) { closeSearch(); return; }
-      if (lightbox && lightbox.classList.contains('open')) { closeLightbox(); return; }
-      if (document.body.classList.contains('nav-open')) {
-        setNav(false);
-        if (navBtn) navBtn.focus();
-      }
-    }
-  });
-})();
-"""
-
-MERMAID_SCRIPT = """<script type="module">
-import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-const wraps = Array.from(document.querySelectorAll('.mermaid-wrap'));
-const nodes = wraps.map(w => w.querySelector('pre.mermaid')).filter(Boolean);
-for (const el of nodes) el.dataset.src = el.textContent;
-function currentDark() {
-  const cur = document.documentElement.getAttribute('data-theme');
-  return cur ? cur === 'dark' : matchMedia('(prefers-color-scheme:dark)').matches;
-}
-function themeConfig(dark) {
-  return dark ? {
-    theme: 'base',
-    themeVariables: {
-      background: '#111720',
-      primaryColor: '#172330',
-      primaryTextColor: '#e6edf5',
-      primaryBorderColor: '#2dd4bf',
-      secondaryColor: '#131d29',
-      tertiaryColor: '#0f1722',
-      lineColor: '#64748b',
-      textColor: '#e6edf5',
-      clusterBkg: '#0f151d',
-      clusterBorder: '#2e3d50',
-      edgeLabelBackground: '#111720',
-      actorBkg: '#172330',
-      actorBorder: '#2dd4bf',
-      actorTextColor: '#e6edf5',
-      signalColor: '#94a3b8',
-      signalTextColor: '#e6edf5'
-    }
-  } : {
-    theme: 'base',
-    themeVariables: {
-      background: '#f8fafc',
-      primaryColor: '#f0fdfa',
-      primaryTextColor: '#0f172a',
-      primaryBorderColor: '#0f766e',
-      secondaryColor: '#f1f5f9',
-      tertiaryColor: '#ffffff',
-      lineColor: '#475569',
-      textColor: '#0f172a',
-      clusterBkg: '#ffffff',
-      clusterBorder: '#cbd5e1',
-      edgeLabelBackground: '#ffffff',
-      actorBkg: '#f0fdfa',
-      actorBorder: '#0f766e',
-      actorTextColor: '#0f172a',
-      signalColor: '#475569',
-      signalTextColor: '#0f172a'
-    }
-  };
-}
-let busy = false;
-let rerun = false;
-async function renderMermaid() {
-  if (busy) { rerun = true; return; }
-  busy = true;
-  try {
-    do {
-      rerun = false;
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', ...themeConfig(currentDark()) });
-      for (const el of nodes) {
-        el.removeAttribute('data-processed');
-        el.textContent = el.dataset.src;
-      }
-      await mermaid.run({ nodes });
-      for (const w of wraps) w.setAttribute('data-mermaid-state', 'ready');
-    } while (rerun);
-  } finally {
-    busy = false;
-  }
-}
-renderMermaid();
-window.addEventListener('bay-theme-change', renderMermaid);
-matchMedia('(prefers-color-scheme:dark)').addEventListener('change', () => {
-  if (!document.documentElement.getAttribute('data-theme')) renderMermaid();
-});
-</script>"""
 
 
 def slug_base(text: str) -> str:
@@ -1844,8 +157,8 @@ def load_doc_catalog(docs_dir: Path = DOCS) -> list[tuple[str, list[DocEntry]]]:
                 current_items.append(
                     DocEntry(
                         rel_md="README.md",
-                        title="Bay Documentation",
-                        nav_title="Home",
+                        title="Bay documentation",
+                        nav_title="All docs",
                         section=current_section,
                         summary="Documentation hub and architecture guide.",
                     )
@@ -1887,31 +200,20 @@ def load_nav_from_readme(docs_dir: Path = DOCS) -> list[tuple[str, list[tuple[st
 
 
 def page_dir(rel_md: str) -> str:
-    """Output URL directory relative to site root ('' for README.md)."""
+    """Output URL directory relative to the site root. The docs index is ``docs/``."""
     if rel_md == "README.md":
-        return ""
+        return "docs"
     return rel_md[:-3]
 
 
 def rel_root_prefix(rel_md: str) -> str:
-    """Relative path prefix from ``rel_md`` back to site root (``'./'``, ``'../'``, ``'../../'``)."""
-    pdir = page_dir(rel_md)
-    if not pdir:
-        return "./"
-    depth = len(pdir.split("/"))
-    return "../" * depth
+    """Relative path prefix from ``rel_md`` back to the site root (``'../'``, ``'../../'``)."""
+    return "../" * len(page_dir(rel_md).split("/"))
 
 
 def rel_href(from_rel_md: str, to_rel_md: str) -> str:
     """Compute a clean relative link between two doc pages (works at any base URL)."""
-    src = page_dir(from_rel_md) or "."
-    dst = page_dir(to_rel_md)
-    if not dst:
-        if src == ".":
-            return "./"
-        depth = len(src.split("/"))
-        return "../" * depth
-    rel = posixpath.relpath(dst, src)
+    rel = posixpath.relpath(page_dir(to_rel_md), page_dir(from_rel_md))
     return "./" if rel == "." else f"{rel}/"
 
 
@@ -1938,9 +240,7 @@ def rewrite_md_links(
         if resolved.startswith(".."):
             rel_repo = re.sub(r"^(?:\.\./)+", "", resolved)
             if repo_root is not None and not (repo_root / rel_repo).exists():
-                raise ValueError(
-                    f"{current_rel_md}: broken code link -> {href!r} ({rel_repo})"
-                )
+                raise ValueError(f"{current_rel_md}: broken code link -> {href!r} ({rel_repo})")
             kind = "tree" if (repo_root is not None and (repo_root / rel_repo).is_dir()) else "blob"
             return f'href="{REPO_URL}/{kind}/main/{rel_repo}{frag}"'
         if not resolved.endswith(".md"):
@@ -1980,15 +280,28 @@ def _highlight_code(code: str, lang: str) -> str:
     return highlight(code, lexer, formatter)
 
 
+def icon_body(name: str) -> str:
+    """Return the shapes of one file in website/icons, without the outer svg tag."""
+    text = (WEBSITE / "icons" / f"{name}.svg").read_text(encoding="utf-8").strip()
+    return text[text.index(">") + 1 : text.rindex("</svg>")]
+
+
+def icon_svg(name: str, cls: str = "") -> str:
+    """Return one Bay icon for use inside a page. The page styles give it its colors."""
+    classes = f"i {cls}".strip()
+    return f'<svg class="{classes}" viewBox="0 0 32 32" aria-hidden="true">{icon_body(name)}</svg>'
+
+
 def _transform_callouts(html_body: str) -> str:
     """Convert GitHub-style `[!NOTE]`..`[!CAUTION]` blockquotes into styled callout boxes."""
+
     def _sub(match: re.Match[str]) -> str:
         kind = match.group(1)
         first_body = match.group(2).strip()
         rest = match.group(3).strip()
         cls = kind.lower()
         title = CALLOUT_TITLES[kind]
-        icon = CALLOUT_ICONS[kind]
+        icon = icon_svg(cls)
         inner = f"<p>{first_body}</p>{rest}" if first_body else rest
         return (
             f'<aside class="callout callout-{cls}" aria-label="{title}">'
@@ -2047,7 +360,9 @@ def render_markdown(
     # Strip YAML frontmatter delimiter if a doc opens with bare `---\n# ...`
     text = re.sub(r"\A---\s*\n(?=# )", "", text)
 
-    md = MarkdownIt("commonmark", {"html": True, "linkify": False}).enable(["table", "strikethrough"])
+    md = MarkdownIt("commonmark", {"html": True, "linkify": False}).enable(
+        ["table", "strikethrough"]
+    )
     has_mermaid = False
 
     def _render_fence(_renderer: Any, tokens: list[Any], idx: int, _options: Any, _env: Any) -> str:
@@ -2059,8 +374,10 @@ def render_markdown(
             has_mermaid = True
             return (
                 '<div class="mermaid-wrap" data-mermaid-state="loading">'
-                f'<pre class="mermaid">{html.escape(content.strip())}</pre>'
-                '<button class="mermaid-zoom" type="button" aria-label="Expand diagram">Expand</button>'
+                f'<div class="mermaid-scroll"><pre class="mermaid">{html.escape(content.strip())}'
+                "</pre></div>"
+                '<button class="mermaid-zoom" type="button" '
+                'aria-label="Open the diagram full size">Full size</button>'
                 "</div>\n"
             )
         lang_label = info.lower() if info else "text"
@@ -2068,8 +385,7 @@ def render_markdown(
         badge = html.escape(lang_label)
         return (
             '<div class="code-block">'
-            f'<div class="code-head"><span class="code-lang">{badge}</span>'
-            '<button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div>'
+            '<button class="copy-btn" type="button" aria-label="Copy this code">Copy</button>'
             f'<pre class="highlight"><code class="language-{badge}">{highlighted}</code></pre>'
             "</div>\n"
         )
@@ -2081,116 +397,6 @@ def render_markdown(
     rendered = TABLE_RE.sub(r'<div class="table-wrap">\1</div>', rendered)
     rendered, headings = _inject_heading_ids_and_toc(rendered)
     return rendered, has_mermaid, headings
-
-
-def render_landing_page(
-    version: str,
-    catalog: list[tuple[str, list[DocEntry]]],
-    raw_readme: str,
-    valid_pages: set[str],
-    repo_root: Path | None = None,
-) -> tuple[str, list[tuple[int, str, str]]]:
-    """Synthesize a clean, task-oriented landing page from docs/README.md."""
-    install_cmd = "curl -fsSL https://raw.githubusercontent.com/AltanS/bay/main/bootstrap.sh | bash"
-    skill_cmd = "bay skill install   # or: bay --skill"
-
-    parts: list[str] = [
-        '<section class="hero">',
-        '<div class="hero-eyebrow">'
-        f'<span class="ver-pill">Bay {html.escape(version)}</span>'
-        '<span class="ver-pill">Agent-First · Signed Control Plane</span>'
-        "</div>",
-        '<h1 id="bay-documentation">Bay Documentation</h1>',
-        '<p class="hero-sub">Hardened Docker fleet management pairing <strong>Ansible host provisioning</strong> '
-        'with <strong>Bay v3 (<code>bayd</code>)</strong> — signed Ed25519 manifests, per-box X25519 sealed secrets, '
-        'zero-downtime canary swaps, self-hosted Headscale split-DNS, and native MCP tooling.</p>',
-        '<div class="hero-strips">',
-        '<div class="cmd-strip"><div class="cmd-strip-body">'
-        '<span class="cmd-strip-label">Install CLI once per machine</span>'
-        f'<code id="hero-install-cmd">{html.escape(install_cmd)}</code></div>'
-        '<button class="copy-btn" type="button" data-copy-target="hero-install-cmd">Copy</button></div>',
-        '<div class="cmd-strip"><div class="cmd-strip-body">'
-        '<span class="cmd-strip-label">Install coding agent skill</span>'
-        f'<code id="hero-skill-cmd">{html.escape(skill_cmd)}</code></div>'
-        '<button class="copy-btn" type="button" data-copy-target="hero-skill-cmd">Copy</button></div>',
-        "</div>",
-        "</section>",
-        '<section class="entry-grid" aria-label="Primary entry points">',
-        '<div class="entry-card">'
-        '<span class="entry-eyebrow">01 · Quick Start</span>'
-        '<h2>Install &amp; First Fleet</h2>'
-        '<p>Install <code>bay</code> once per workstation, scaffold a fleet with <code>bay fleet init --scaffold</code>, '
-        'provision Debian/Ubuntu boxes, and ship your first app.</p>'
-        '<div class="entry-links">'
-        '<a href="install/">Install Bay &rarr;</a>'
-        '<a href="onboarding/">Onboarding Guide &rarr;</a>'
-        '<a href="architecture/">Architecture &rarr;</a>'
-        "</div></div>",
-        '<div class="entry-card">'
-        '<span class="entry-eyebrow">02 · Configure &amp; Ship</span>'
-        '<h2>Declarative Apps &amp; Deploys</h2>'
-        '<p>Author <code>bay.toml</code>, verify plans and risk verdicts, and deploy with pinned '
-        '<code>bay up</code> or direct signed <code>bay v3 up</code>.</p>'
-        '<div class="entry-links">'
-        '<a href="bay-toml/">bay.toml Reference &rarr;</a>'
-        '<a href="plan/">Deploy Workflow &rarr;</a>'
-        '<a href="build-pipeline/">Build Pipeline &rarr;</a>'
-        "</div></div>",
-        '<div class="entry-card">'
-        '<span class="entry-eyebrow">03 · Operate &amp; Recover</span>'
-        '<h2>Runbooks &amp; Hardening</h2>'
-        '<p>Restic S3 backups and Postgres WAL PITR restores, CrowdSec lockout recovery, '
-        'Headscale default-deny ACLs, and safe OS upgrades.</p>'
-        '<div class="entry-links">'
-        '<a href="backups/">Backups &amp; PITR &rarr;</a>'
-        '<a href="crowdsec/">CrowdSec &rarr;</a>'
-        '<a href="host-upgrade/">Host Upgrades &rarr;</a>'
-        '<a href="tailnet-ingress/">Tailnet Ingress &rarr;</a>'
-        "</div></div>",
-        '<div class="entry-card">'
-        '<span class="entry-eyebrow">04 · For AI Agents</span>'
-        '<h2>Machine-Readable Endpoints</h2>'
-        '<p>Single-fetch markdown bundles, compiled <code>SKILL.md</code>, pinned Draft 2020-12 JSON Schemas, '
-        'and the generated v3 API / MCP / CLI <code>--json</code> matrix.</p>'
-        '<div class="entry-links">'
-        '<a href="llms.txt">llms.txt &rarr;</a>'
-        '<a href="llms-full.txt">llms-full.txt &rarr;</a>'
-        '<a href="raw/SKILL.md">SKILL.md &rarr;</a>'
-        '<a href="schemas/latest/manifest.json">Schemas &rarr;</a>'
-        '<a href="reference-v3/">v3 Reference &rarr;</a>'
-        "</div></div>",
-        "</section>",
-    ]
-
-    for section_label, entries in catalog:
-        docs_only = [e for e in entries if e.rel_md != "README.md"]
-        if not docs_only:
-            continue
-        sec_id = slug_base(section_label) or "section"
-        parts.append(
-            f'<h2 id="{html.escape(sec_id)}" class="section-cards-head">{html.escape(section_label)}</h2>'
-        )
-        parts.append('<div class="doc-grid">')
-        for entry in docs_only:
-            href = rel_href("README.md", entry.rel_md)
-            parts.append(
-                f'<a class="doc-card" href="{html.escape(href)}">'
-                f'<span class="doc-card-title">{html.escape(entry.title)}</span>'
-                f'<span class="doc-card-desc">{_inline_md_to_html(entry.summary)}</span>'
-                "</a>"
-            )
-        parts.append("</div>")
-
-    # Preserve the Glossary section from docs/README.md cleanly rendered
-    glossary_idx = raw_readme.find("\n## Glossary")
-    if glossary_idx != -1:
-        glossary_md = raw_readme[glossary_idx:].strip()
-        glossary_html, _, _ = render_markdown(
-            glossary_md, "README.md", valid_pages, repo_root=repo_root
-        )
-        parts.append(glossary_html)
-
-    return "\n".join(parts), []
 
 
 def extract_search_entries(
@@ -2206,7 +412,7 @@ def extract_search_entries(
     # Remove script/mermaid noise and heading `#` anchor glyphs before extracting plain text
     cleaned = re.sub(r'<div class="mermaid-wrap".*?</div>', " ", body_html, flags=re.DOTALL)
     cleaned = re.sub(r'<a class="anchor"[^>]*>#</a>', "", cleaned)
-    cleaned = re.sub(r'<button[^>]*>.*?</button>', "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<button[^>]*>.*?</button>", "", cleaned, flags=re.DOTALL)
 
     parts = re.split(r'(<h[23]\s+id="[^"]+">.*?</h[23]>)', cleaned, flags=re.DOTALL)
     records: list[dict[str, str]] = []
@@ -2329,6 +535,7 @@ def publish_agent_bundle(
     nav: list[tuple[str, list[tuple[str, str]]]],
     docs_dir: Path = DOCS,
     repo_root: Path = ROOT,
+    base_url: str = SITE_BASE_URL,
 ) -> None:
     """Emit raw Markdown mirrors, ``llms.txt``, and ``llms-full.txt`` for agents."""
     raw_dir = out_dir / "raw"
@@ -2341,11 +548,11 @@ def publish_agent_bundle(
         "> Agent-first infrastructure framework and signed host control plane (bayd).",
         "",
         "## Machine-Readable Entrypoints",
-        f"- [SKILL.md]({SITE_BASE_URL}/raw/SKILL.md): "
+        f"- [SKILL.md]({base_url}/raw/SKILL.md): "
         "Complete agent orientation, CLI inventory, and doc map.",
-        f"- [llms-full.txt]({SITE_BASE_URL}/llms-full.txt): "
+        f"- [llms-full.txt]({base_url}/llms-full.txt): "
         "Single-fetch bundle of SKILL.md and all docs.",
-        f"- [JSON Schemas manifest]({SITE_BASE_URL}/schemas/latest/manifest.json): "
+        f"- [JSON Schemas manifest]({base_url}/schemas/latest/manifest.json): "
         "Pinned Draft 2020-12 schemas.",
         "",
     ]
@@ -2362,7 +569,7 @@ def publish_agent_bundle(
             dest = raw_dir / rel_md
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(raw_text, encoding="utf-8")
-            llms_lines.append(f"- [{title}]({SITE_BASE_URL}/raw/{rel_md})")
+            llms_lines.append(f"- [{title}]({base_url}/raw/{rel_md})")
             full_chunks.append(f"<!-- SOURCE: docs/{rel_md} -->\n\n{raw_text.strip()}\n")
         llms_lines.append("")
 
@@ -2370,300 +577,461 @@ def publish_agent_bundle(
     (out_dir / "llms-full.txt").write_text("\n\n---\n\n".join(full_chunks) + "\n", encoding="utf-8")
 
 
-def _render_toc_lists(headings: list[tuple[int, str, str]]) -> tuple[str, str]:
-    """Return (mobile_toc_html, desktop_rail_toc_html)."""
-    if len(headings) < 2:
-        return "", ""
-    items = "".join(
-        f'<li class="lvl-{lvl}"><a href="#{html.escape(slug)}">{html.escape(text)}</a></li>'
-        for lvl, slug, text in headings
-    )
-    mobile = (
-        '<details class="toc-mobile">'
-        "<summary>On this page</summary>"
-        f"<ul>{items}</ul>"
-        "</details>"
-    )
-    rail = (
-        '<aside class="toc-rail" aria-label="On this page">'
-        '<div class="toc-title">On this page</div>'
-        f"<ul>{items}</ul>"
-        "</aside>"
-    )
-    return mobile, rail
+@dataclass(frozen=True)
+class RenderedDoc:
+    entry: DocEntry
+    body: str
+    has_mermaid: bool
+    headings: list[tuple[int, str, str]]
 
 
-def _render_sidebar(
-    rel_md: str,
-    version: str,
-    nav: list[tuple[str, list[tuple[str, str]]]],
-    rel_root: str,
-) -> str:
-    parts = [
-        '<div class="side-head">',
-        '<div class="brand-row">',
-        f'<a class="brand-link" href="{rel_href(rel_md, "README.md")}">{BRAND_SVG}<span>Bay</span></a>',
-        '<div style="display:flex;align-items:center;gap:6px">',
-        f'<span class="ver-pill">{html.escape(version)}</span>',
-        '<button id="nav-close" class="drawer-close" type="button" aria-label="Close navigation">&times;</button>',
-        "</div></div>",
-        '<button class="side-search-btn" type="button" data-open-search aria-label="Search documentation">',
-        f'<span class="side-search-left">{SEARCH_ICON_SVG}<span>Search docs...</span></span>',
-        '<span class="kbd">&#8984;K</span>',
-        "</button>",
-        "</div>",
-        '<div class="side-scroll">',
-    ]
-    for section_label, items in nav:
-        parts.append(f'<div class="sec-label">{html.escape(section_label)}</div><ul>')
-        for item_md, item_title in items:
-            active = ' class="on" aria-current="page"' if item_md == rel_md else ""
-            parts.append(
-                f'<li><a{active} href="{rel_href(rel_md, item_md)}">{html.escape(item_title)}</a></li>'
-            )
-        parts.append("</ul>")
-    parts.extend(
-        [
-            "</div>",
-            '<div class="side-foot">',
-            '<div class="side-foot-title">For AI Agents</div>',
-            '<div class="side-foot-links">',
-            f'<a href="{rel_root}llms.txt">llms.txt</a>',
-            f'<a href="{rel_root}llms-full.txt">llms-full</a>',
-            f'<a href="{rel_root}raw/SKILL.md">SKILL.md</a>',
-            f'<a href="{rel_root}schemas/latest/manifest.json">schemas</a>',
-            "</div></div>",
-        ]
-    )
-    return "".join(parts)
+FLOW_STEP: dict[str, Any] = {
+    "say": "",
+    "tone": "go",
+    "wires": [],
+    "dark": [],
+    "lit": [],
+    "set": {},
+    "done": {},
+    "text": {},
+    "after": {},
+}
+PLAN_STEP_COLUMNS = ("STEP", "FROM", "RISK", "ACTION", "PROJECT", "WHAT", "WHY")
+# The landing page shows these files. Each holds real `bay plan` output, and
+# tests/test_docs_site.py compares it with what the plan renderer prints today.
+PLAN_EXAMPLES: tuple[tuple[str, str, str], ...] = (
+    (
+        "auto",
+        "A normal change",
+        "New settings and new code, with no risk to data. bay up applies it.",
+    ),
+    (
+        "approve",
+        "A renamed volume",
+        "Someone renamed a volume, so the app would start with an empty disk. "
+        "Bay says so, and waits until a person approves it.",
+    ),
+    (
+        "blocked",
+        "A missing secret",
+        "The app needs a secret that the fleet does not have. "
+        "Bay stops before it touches the server.",
+    ),
+)
 
 
-def _search_and_lightbox_modals() -> str:
-    return (
-        '<div id="search-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-label="Search documentation">'
-        '<div class="search-dialog">'
-        f'<div class="search-head">{SEARCH_ICON_SVG}'
-        '<input id="search-input" class="search-input" type="search" '
-        'placeholder="Search docs, commands, config keys..." autocomplete="off" aria-label="Search documentation">'
-        '<span class="kbd">Esc</span></div>'
-        '<div id="search-results" class="search-results"></div>'
-        '<div class="search-foot">'
-        '<span><span class="kbd">&uarr;</span> <span class="kbd">&darr;</span> navigate &middot; '
-        '<span class="kbd">&crarr;</span> open</span>'
-        '<span id="search-count"></span>'
-        "</div></div></div>"
-        '<div id="mermaid-lightbox" class="modal-overlay" role="dialog" aria-modal="true" aria-label="Expanded diagram">'
-        '<div class="lightbox-dialog">'
-        '<div class="lightbox-head"><span>Diagram</span>'
-        '<button id="mermaid-lightbox-close" class="top-btn" type="button">Close</button></div>'
-        '<div id="mermaid-lightbox-body" class="lightbox-body"></div>'
-        "</div></div>"
-    )
+def parse_plan_text(text: str) -> dict[str, Any]:
+    """Split the fixed-width output of ``bay plan`` into records, steps and closing lines."""
+    records: list[tuple[str, str]] = []
+    steps: list[dict[str, str]] = []
+    tail: list[str] = []
+    starts: list[int] = []
+    for line in text.splitlines()[1:]:
+        if not line.strip():
+            continue
+        if line.split()[0] == "STEP":
+            starts = [line.index(name) for name in PLAN_STEP_COLUMNS]
+            continue
+        if line.startswith("  ") and not starts:
+            key, value = line.split(maxsplit=1)
+            records.append((key, value))
+            continue
+        if line.startswith("  "):
+            bounds = [*starts, len(line)]
+            cells = [line[a:b].strip() for a, b in zip(bounds, bounds[1:], strict=False)]
+            steps.append(dict(zip((c.lower() for c in PLAN_STEP_COLUMNS), cells, strict=True)))
+            continue
+        tail.append(line)
+    if len(records) != 3 or not steps or not tail:
+        raise ValueError(f"cannot read this plan example:\n{text}")
+    return {"records": records, "steps": steps, "tail": tail}
 
 
-def build_site(out_dir: Path, docs_dir: Path = DOCS) -> int:
+def load_plan_examples() -> list[dict[str, Any]]:
+    plans = []
+    for index, (key, tab, say) in enumerate(PLAN_EXAMPLES):
+        text = (WEBSITE / "content" / "plans" / f"{key}.txt").read_text(encoding="utf-8")
+        plans.append(
+            {"key": key, "verdict": key, "tab": tab, "say": say, "active": index == 1}
+            | parse_plan_text(text)
+        )
+    return plans
+
+
+def load_comparison() -> dict[str, Any]:
+    """Read website/content/compare.toml and check that every tool has every row."""
+    data = tomllib.loads((WEBSITE / "content" / "compare.toml").read_text(encoding="utf-8"))
+    keys = ["bay", *(tool["key"] for tool in data["tools"])]
+    rows = []
+    for row in data["rows"]:
+        missing = [k for k in keys if k not in row]
+        if missing:
+            raise ValueError(f"compare.toml row {row['label']!r} has no cell for {missing}")
+        rows.append({"label": row["label"], "cells": {k: row[k] for k in keys}})
+    return {**data, "rows": rows}
+
+
+def load_flows() -> dict[str, dict[str, Any]]:
+    """Read website/content/flows.toml and check every name against its drawing."""
+    raw = tomllib.loads((WEBSITE / "content" / "flows.toml").read_text(encoding="utf-8"))
+    env = _template_env()
+    graphics = {}
+    for key, graphic in raw.items():
+        drawing = env.get_template(f"graphics/{key}.html").render(alt="")
+        wide, small = (
+            {kind: set(re.findall(rf'data-{kind}="([^"]+)"', part)) for kind in "nwt"}
+            for part in drawing.split('<svg class="g-small"')
+        )
+        flows = []
+        for flow in graphic["flows"]:
+            steps = [{**FLOW_STEP, **step} for step in flow["steps"]]
+            for step in steps:
+                wires = {w.lstrip("-") for group in step["wires"] for w in group.split("+")}
+                wires |= set(step["dark"])
+                parts = {*step["lit"], *step["set"], *step["done"]}
+                words = {*step["text"], *step["after"]}
+                unknown = (
+                    (set(step) - set(FLOW_STEP))
+                    | (wires - (wide["w"] & small["w"]))
+                    | (parts - (wide["n"] | small["n"]))
+                    | (words - (wide["t"] | small["t"]))
+                )
+                if unknown:
+                    raise ValueError(f"flows.toml, {key}/{flow['key']}: unknown {sorted(unknown)}")
+            flows.append({**flow, "steps": steps})
+        graphics[key] = {"alt": graphic["alt"], "flows": flows}
+    return graphics
+
+
+def split_glossary(body: str) -> tuple[str, list[dict[str, Any]]]:
+    """Cut the rendered glossary into an intro and groups of terms."""
+    intro, *chunks = re.split(r"(?=<h2 )", body)
+    groups = []
+    for chunk in chunks:
+        heading, *terms = re.split(r"(?=<h3 )", chunk)
+        groups.append(
+            {
+                "heading": heading.strip(),
+                "terms": [
+                    dict(zip(("heading", "body"), t.split("</h3>", 1), strict=True)) for t in terms
+                ],
+            }
+        )
+    for group in groups:
+        for term in group["terms"]:
+            term["heading"] += "</h3>"
+    return intro, groups
+
+
+def glossary_previews(groups: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Map a term's anchor to its name and first paragraph, for link previews."""
+    previews = {}
+    for group in groups:
+        for term in group["terms"]:
+            slug = ANY_ID_RE.search(term["heading"])
+            first = re.search(r"<p>(.*?)</p>", term["body"], re.DOTALL)
+            if not slug or not first:
+                raise ValueError(f"glossary term without a definition: {term['heading']}")
+            name = TAG_RE.sub("", re.sub(r'<a class="anchor".*?</a>', "", term["heading"]))
+            text = " ".join(html.unescape(TAG_RE.sub("", first.group(1))).split())
+            previews[slug.group(1)] = {"t": html.unescape(name).strip(), "d": text}
+    return previews
+
+
+def render_catalog(
+    docs_dir: Path, repo_root: Path
+) -> tuple[list[tuple[str, list[DocEntry]]], list[RenderedDoc]]:
+    """Render every doc, and stop when docs/README.md and the folder disagree."""
     catalog = load_doc_catalog(docs_dir)
-    nav = [(sec, [(e.rel_md, e.nav_title) for e in entries]) for sec, entries in catalog]
-    flat_entries: list[DocEntry] = [e for _, entries in catalog for e in entries]
-    valid_pages = {e.rel_md for e in flat_entries}
-
+    entries = [e for _, items in catalog for e in items]
+    listed = {e.rel_md for e in entries}
     on_disk = {p.relative_to(docs_dir).as_posix() for p in docs_dir.rglob("*.md")}
-    unindexed = sorted(on_disk - valid_pages)
-    if unindexed:
-        raise SystemExit(f"Docs present on disk but missing from docs/README.md: {unindexed}")
-    missing = sorted(valid_pages - on_disk)
-    if missing:
-        raise SystemExit(f"Docs listed in docs/README.md but missing on disk: {missing}")
+    if on_disk - listed:
+        raise SystemExit(
+            f"Docs present on disk but missing from docs/README.md: {sorted(on_disk - listed)}"
+        )
+    if listed - on_disk:
+        raise SystemExit(
+            f"Docs listed in docs/README.md but missing on disk: {sorted(listed - on_disk)}"
+        )
 
-    if out_dir.exists():
-        for child in out_dir.iterdir():
-            if child.is_dir():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
-    else:
-        out_dir.mkdir(parents=True)
-    (out_dir / ".nojekyll").write_text("", encoding="utf-8")
-
-    assets_dir = out_dir / "assets"
-    assets_dir.mkdir(parents=True, exist_ok=True)
-    (assets_dir / "style.css").write_text(STYLE_CSS, encoding="utf-8")
-    (assets_dir / "app.js").write_text(APP_JS, encoding="utf-8")
-    (assets_dir / "favicon.svg").write_text(FAVICON_SVG, encoding="utf-8")
-
-    version = read_version()
-    repo_root = docs_dir.parent
-
-    rendered_pages: list[tuple[DocEntry, str, bool, list[tuple[int, str, str]]]] = []
-    page_ids: dict[str, set[str]] = {}
-    page_body_map: dict[str, str] = {}
-    search_records: list[dict[str, str]] = []
-
-    for entry in flat_entries:
+    docs = []
+    for entry in entries:
         raw = (docs_dir / entry.rel_md).read_text(encoding="utf-8")
-        if entry.rel_md == "README.md":
-            body_html, headings = render_landing_page(
-                version, catalog, raw, valid_pages, repo_root=repo_root
-            )
-            has_mermaid = False
-        else:
-            body_html, has_mermaid, headings = render_markdown(
-                raw, entry.rel_md, valid_pages, repo_root=repo_root
-            )
-            search_records.extend(
-                extract_search_entries(entry.rel_md, entry.title, entry.section, body_html)
-            )
-        rendered_pages.append((entry, body_html, has_mermaid, headings))
-        page_ids[entry.rel_md] = set(ANY_ID_RE.findall(body_html))
-        page_body_map[entry.rel_md] = body_html
+        body, has_mermaid, headings = render_markdown(
+            raw, entry.rel_md, listed, repo_root=repo_root
+        )
+        docs.append(RenderedDoc(entry, body, has_mermaid, headings))
+    return catalog, docs
 
-    validate_rendered_fragments(page_ids, page_body_map)
 
-    (out_dir / "search-index.json").write_text(
-        json.dumps(search_records, ensure_ascii=False, separators=(",", ":")),
+def _empty_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    for child in path.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+            continue
+        child.unlink()
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
+def _template_env() -> Any:
+    from jinja2 import Environment, FileSystemLoader, StrictUndefined
+    from markupsafe import Markup
+
+    env = Environment(
+        loader=FileSystemLoader(WEBSITE / "templates"),
+        autoescape=True,
+        undefined=StrictUndefined,
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+
+    def cell(value: list[str]) -> Markup:
+        text, url = value
+        return Markup('<a href="{}">{}</a>').format(url, text)
+
+    env.globals.update(
+        cell=cell,
+        hl=lambda code, lang: Markup(_highlight_code(code, lang)),
+        icon=lambda name, cls="": Markup(icon_svg(name, cls)),
+        icon_body=lambda name: Markup(icon_body(name)),
+        repo_url=REPO_URL,
+        section_icons=SECTION_ICONS,
+    )
+    return env
+
+
+def build_site(out_dir: Path, docs_dir: Path = DOCS, base_url: str = SITE_BASE_URL) -> int:
+    """Write the whole site to ``out_dir`` and return the number of doc pages."""
+    from markupsafe import Markup
+
+    base_url = base_url.rstrip("/")
+    version = read_version()
+    catalog, docs = render_catalog(docs_dir, docs_dir.parent)
+    comparison = load_comparison()
+    env = _template_env()
+    env.globals["version"] = version
+    env.globals["site_url"] = base_url
+    flows = load_flows()
+    for graphic in flows.values():
+        graphic["json"] = Markup(json.dumps(graphic["flows"], separators=(",", ":")))
+    app_file = (WEBSITE / "content" / "shop.toml").read_text(encoding="utf-8")
+
+    _empty_dir(out_dir)
+    (out_dir / ".nojekyll").write_text("", encoding="utf-8")
+    shutil.copytree(WEBSITE / "assets", out_dir / "assets")
+
+    sitemap: list[str] = []
+    page_ids: dict[str, set[str]] = {}
+    page_html: dict[str, str] = {}
+    search: list[dict[str, str]] = []
+
+    def write_page(template: str, directory: str, **context: Any) -> str:
+        url = f"{base_url}/{directory}/" if directory else f"{base_url}/"
+        root = "../" * len(directory.split("/")) if directory else "./"
+        text: str = env.get_template(template).render(canonical=url, root=root, **context)
+        dest = out_dir / directory / "index.html"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        sitemap.append(url)
+        return text
+
+    landing = write_page(
+        "landing.html",
+        "",
+        title="Bay, a deployment framework for your own servers",
+        description="Bay runs your Docker apps on Linux servers that you control. Describe the app "
+        "in one file and run bay up. It goes online with its own domain and HTTPS.",
+        section="home",
+        has_sidebar=False,
+        plans=load_plan_examples(),
+        tools=comparison["tools"],
+        bay_pick=comparison["bay_pick"],
+        flows=flows,
+        app_file=app_file.strip().split("\n\n"),
+    )
+    how = write_page(
+        "how.html",
+        "how-it-works",
+        title="How Bay works",
+        description="The parts of a Bay fleet, the way of a request through one server, and how a "
+        "deploy replaces a container. With graphics that you can play step by step.",
+        section="how",
+        has_sidebar=False,
+        flows=flows,
+    )
+    compare = write_page(
+        "compare.html",
+        "compare",
+        title="Bay compared with Kamal, Coolify, Dokku, Fly.io and Kubernetes",
+        description="How Bay differs from Kamal, Coolify, Dokku, Fly.io, Kubernetes and Ansible, "
+        "with a source for every claim and advice on when to pick each one.",
+        section="compare",
+        has_sidebar=False,
+        tools=comparison["tools"],
+        rows=comparison["rows"],
+        checked=comparison["checked"],
+    )
+    search.append(
+        {
+            "t": "How Bay works",
+            "s": "Overview",
+            "h": "",
+            "u": "how-it-works/",
+            "b": "Topology of a fleet, architecture of a server, deploys, canary swap, parts list.",
+        }
+    )
+    search.append(
+        {
+            "t": "Bay and the alternatives",
+            "s": "Compare",
+            "h": "",
+            "u": "compare/",
+            "b": "Bay compared with " + ", ".join(t["name"] for t in comparison["tools"]) + ".",
+        }
+    )
+
+    for index, doc in enumerate(docs):
+        entry = doc.entry
+        rel_md = entry.rel_md
+
+        def link(other: RenderedDoc | None, source: str = rel_md) -> dict[str, str] | None:
+            if other is None:
+                return None
+            return {"href": rel_href(source, other.entry.rel_md), "title": other.entry.nav_title}
+
+        context: dict[str, Any] = {
+            "title": f"{entry.title} | Bay",
+            "description": TAG_RE.sub("", _inline_md_to_html(entry.summary)).replace("&quot;", '"'),
+            "section": "docs",
+            "has_sidebar": True,
+            "has_mermaid": doc.has_mermaid,
+            "nav": [
+                (
+                    label,
+                    [
+                        {
+                            "href": rel_href(rel_md, e.rel_md),
+                            "title": e.nav_title,
+                            "on": e.rel_md == rel_md,
+                        }
+                        for e in items
+                    ],
+                )
+                for label, items in catalog
+            ],
+            "headings": doc.headings,
+            "raw_href": posixpath.relpath(f"raw/{rel_md}", page_dir(rel_md)),
+            "edit_url": f"{REPO_URL}/edit/main/docs/{rel_md}",
+            "prev": link(docs[index - 1] if index else None),
+            "next": link(docs[index + 1] if index + 1 < len(docs) else None),
+        }
+        template = "doc.html"
+        body = doc.body
+        if rel_md == "README.md":
+            template = "docs_index.html"
+            context["title"] = "Bay documentation"
+            context["headings"] = [(2, slug_base(label), label) for label, _ in catalog]
+            context["sections"] = [
+                (
+                    label,
+                    slug_base(label),
+                    [
+                        {
+                            "href": rel_href(rel_md, e.rel_md),
+                            "title": e.nav_title,
+                            "summary": Markup(_inline_md_to_html(e.summary)),
+                        }
+                        for e in items
+                        if e.rel_md != rel_md
+                    ],
+                )
+                for label, items in catalog
+            ]
+        if rel_md == GLOSSARY:
+            template = "glossary.html"
+            intro, groups = split_glossary(body)
+            _write_json(out_dir / "glossary.json", glossary_previews(groups))
+            context["section"] = "glossary"
+            context["headings"] = [h for h in doc.headings if h[0] == 2]
+            context["term_count"] = sum(len(g["terms"]) for g in groups)
+            context["intro"] = Markup(intro)
+            context["groups"] = [
+                {
+                    "heading": Markup(g["heading"]),
+                    "terms": [{k: Markup(v) for k, v in t.items()} for t in g["terms"]],
+                }
+                for g in groups
+            ]
+        if rel_md != "README.md":
+            search.extend(extract_search_entries(rel_md, entry.title, entry.section, body))
+        text = write_page(template, page_dir(rel_md), body=Markup(body), **context)
+        page_ids[rel_md] = set(ANY_ID_RE.findall(text))
+        page_html[rel_md] = text
+
+    validate_rendered_fragments(page_ids, page_html)
+    validate_site_links({"": landing, "how-it-works": how, "compare": compare}, page_ids)
+    _write_json(out_dir / "search-index.json", search)
+
+    not_found = env.get_template("404.html").render(
+        title="Page not found | Bay",
+        description="This page does not exist.",
+        canonical="",
+        root=f"{base_url}/",
+        section="",
+        has_sidebar=False,
+    )
+    (out_dir / "404.html").write_text(not_found, encoding="utf-8")
+    (out_dir / "sitemap.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        + "".join(f"  <url><loc>{html.escape(u)}</loc></url>\n" for u in sitemap)
+        + "</urlset>\n",
         encoding="utf-8",
     )
 
-    sitemap_urls: list[str] = []
-    for idx, (entry, body_html, has_mermaid, headings) in enumerate(rendered_pages):
-        rel_md = entry.rel_md
-        rel_root = rel_root_prefix(rel_md)
-        nav_html = _render_sidebar(rel_md, version, nav, rel_root)
-        mobile_toc, rail_toc = _render_toc_lists(headings)
-        grid_cls = "content-grid" if rail_toc else "content-grid no-toc"
-
-        prev_link = (
-            f'<a href="{rel_href(rel_md, flat_entries[idx - 1].rel_md)}">'
-            f'<span class="lbl">&larr; Previous · {html.escape(flat_entries[idx - 1].section)}</span>'
-            f'<span class="t">{html.escape(flat_entries[idx - 1].nav_title)}</span></a>'
-            if idx > 0
-            else "<div></div>"
-        )
-        next_link = (
-            f'<a class="next" href="{rel_href(rel_md, flat_entries[idx + 1].rel_md)}">'
-            f'<span class="lbl">{html.escape(flat_entries[idx + 1].section)} · Next &rarr;</span>'
-            f'<span class="t">{html.escape(flat_entries[idx + 1].nav_title)}</span></a>'
-            if idx < len(flat_entries) - 1
-            else "<div></div>"
-        )
-
-        page_title = "Bay Documentation" if rel_md == "README.md" else f"{entry.title} · Bay"
-        meta_desc = entry.summary or "Bay infrastructure framework and signed v3 host control plane documentation."
-        canonical_sub = f"{page_dir(rel_md)}/" if page_dir(rel_md) else ""
-        canonical_url = f"{SITE_BASE_URL}/{canonical_sub}"
-        sitemap_urls.append(canonical_url)
-
-        edit_url = f"{REPO_URL}/edit/main/docs/{rel_md}"
-        raw_rel = posixpath.relpath(f"raw/{rel_md}", page_dir(rel_md) or ".")
-        extra_script = MERMAID_SCRIPT if has_mermaid else ""
-
-        crumb_html = (
-            f'<a href="{rel_href(rel_md, "README.md")}">Docs</a>'
-            + (
-                f'<span class="sep">/</span><span class="hide-xs">{html.escape(entry.section)}</span>'
-                f'<span class="sep hide-xs">/</span><span class="cur">{html.escape(entry.nav_title)}</span>'
-                if rel_md != "README.md"
-                else '<span class="sep">/</span><span class="cur">Home</span>'
-            )
-        )
-
-        page_actions = (
-            ""
-            if rel_md == "README.md"
-            else (
-                '<div class="page-meta-bar">'
-                f'<button class="meta-chip" type="button" data-copy-raw="{html.escape(raw_rel)}">Copy Markdown</button>'
-                f'<a class="meta-chip" href="{html.escape(raw_rel)}">Raw <code>.md</code></a>'
-                f'<a class="meta-chip" href="{rel_root}llms.txt"><code>llms.txt</code></a>'
-                f'<a class="meta-chip" href="{html.escape(edit_url)}" rel="noopener">Edit on GitHub</a>'
-                "</div>"
-            )
-        )
-
-        page_html = (
-            f'<!doctype html><html lang="en" data-root="{html.escape(rel_root)}"><head>'
-            '<meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f"<title>{html.escape(page_title)}</title>"
-            f'<meta name="description" content="{html.escape(meta_desc)}">'
-            f'<link rel="canonical" href="{html.escape(canonical_url)}">'
-            f'<link rel="icon" type="image/svg+xml" href="{rel_root}assets/favicon.svg">'
-            f"{HEAD_THEME_SCRIPT}"
-            f'<link rel="stylesheet" href="{rel_root}assets/style.css">'
-            "</head><body>"
-            '<a class="skip-link" href="#main-content">Skip to content</a>'
-            '<div id="live-status" class="sr-only" aria-live="polite"></div>'
-            '<div id="nav-backdrop" class="backdrop" aria-hidden="true"></div>'
-            '<div class="layout">'
-            f'<nav id="site-nav" class="side" aria-label="Documentation">{nav_html}</nav>'
-            '<div class="workspace">'
-            '<header class="topbar">'
-            '<div class="topbar-left">'
-            '<button id="nav-btn" class="hamburger" type="button" aria-label="Toggle navigation" '
-            'aria-expanded="false" aria-controls="site-nav">&#9776;</button>'
-            f'<div class="crumb" aria-label="Breadcrumb">{crumb_html}</div>'
-            "</div>"
-            '<div class="topbar-right">'
-            f'<button class="top-btn top-search-btn" type="button" data-open-search aria-label="Search docs">'
-            f'{SEARCH_ICON_SVG}<span class="hide-xs">Search</span></button>'
-            f'<button class="top-btn hide-xs" type="button" data-copy-raw="{html.escape(raw_rel)}">Copy .md</button>'
-            f'<a class="top-btn hide-xs" href="{html.escape(raw_rel)}">Raw</a>'
-            f'<a class="top-btn hide-xs" href="{html.escape(edit_url)}" rel="noopener">Edit</a>'
-            f'<button id="theme-toggle" class="top-btn theme-btn" type="button">'
-            f'{SUN_ICON_SVG}{MOON_ICON_SVG}<span class="theme-label hide-xs">Dark</span></button>'
-            "</div></header>"
-            f'<div class="{grid_cls}">'
-            '<main id="main-content">'
-            f"{page_actions}{mobile_toc}"
-            f"<article>{body_html}</article>"
-            f'<footer class="pn">{prev_link}{next_link}</footer>'
-            "</main>"
-            f"{rail_toc}"
-            "</div></div></div>"
-            f"{_search_and_lightbox_modals()}"
-            f'<script src="{rel_root}assets/app.js" defer></script>'
-            f"{extra_script}</body></html>"
-        )
-
-        dest = out_dir / page_dir(rel_md) / "index.html"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(page_html, encoding="utf-8")
-
-    # Emit 404.html and sitemap.xml
-    not_found_html = (
-        '<!doctype html><html lang="en" data-root="./"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        "<title>Page Not Found · Bay</title>"
-        f'<link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">{HEAD_THEME_SCRIPT}'
-        '<link rel="stylesheet" href="./assets/style.css"></head><body>'
-        '<div style="max-width:540px;margin:14vh auto;padding:24px;text-align:center">'
-        '<span class="ver-pill">404</span>'
-        '<h1 style="margin:14px 0 8px">Page not found</h1>'
-        '<p style="color:var(--fg-2);margin-bottom:20px">This documentation page moved or was consolidated.</p>'
-        f'<a class="top-btn" href="{SITE_BASE_URL}/">Back to Bay Docs</a>'
-        "</div></body></html>"
-    )
-    (out_dir / "404.html").write_text(not_found_html, encoding="utf-8")
-
-    sitemap_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-        + "".join(f"  <url><loc>{html.escape(u)}</loc></url>\n" for u in sitemap_urls)
-        + "</urlset>\n"
-    )
-    (out_dir / "sitemap.xml").write_text(sitemap_xml, encoding="utf-8")
-
     publish_schemas(out_dir, version)
-    publish_agent_bundle(out_dir, version, nav, docs_dir=docs_dir, repo_root=repo_root)
-    return len(flat_entries)
+    nav = [(label, [(e.rel_md, e.nav_title) for e in items]) for label, items in catalog]
+    publish_agent_bundle(
+        out_dir, version, nav, docs_dir=docs_dir, repo_root=docs_dir.parent, base_url=base_url
+    )
+    return len(docs)
+
+
+def validate_site_links(pages: dict[str, str], page_ids: dict[str, set[str]]) -> None:
+    """Check the hand-written pages: every link into the docs must hit a page and an anchor."""
+    ids_by_dir = {page_dir(rel): ids for rel, ids in page_ids.items()}
+    known = {*ids_by_dir, *pages, "."}
+    broken = []
+    for directory, text in pages.items():
+        for href in ANY_HREF_RE.findall(text):
+            if href.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            path, _, fragment = html.unescape(href).partition("#")
+            target = posixpath.normpath(posixpath.join(directory or ".", path))
+            if posixpath.splitext(target)[1] or target.startswith("assets"):
+                continue
+            if target not in known or (fragment and fragment not in ids_by_dir.get(target, set())):
+                broken.append(f"/{directory} -> {href}")
+    if broken:
+        raise ValueError("Broken link(s) on a hand-written page:\n  " + "\n  ".join(broken))
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build static Bay docs site.")
+    parser = argparse.ArgumentParser(description="Build the Bay website.")
     parser.add_argument("--out", type=Path, default=ROOT / "site", help="Output directory")
+    parser.add_argument(
+        "--base-url",
+        default=SITE_BASE_URL,
+        help="Public address of the site, for canonical links, the sitemap and llms.txt",
+    )
     args = parser.parse_args()
-    count = build_site(args.out)
-    print(f"Built {count} static HTML pages into {args.out}")
+    count = build_site(args.out, base_url=args.base_url)
+    print(f"Built {count} doc pages, the landing page and the comparison into {args.out}")
     return 0
 
 

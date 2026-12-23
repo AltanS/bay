@@ -1,0 +1,28 @@
+{% import "_parts.html" as p with context %}
+{# A deploy with and without zero_downtime. #}
+<svg class="g-wide" viewBox="0 0 1160 330" role="img" aria-label="{{ alt }}">
+  {{ p.chassis("eu-1", 300, 8, 600, 308, "eu-1", tag=0.74) }}
+  <g data-n="proxy" data-s="on">{{ p.ring(354, 29, 126, 266, 5) }}<rect class="mod" x="350" y="25" width="134" height="274" rx="3"/><text class="dt" x="364" y="50">Traefik</text><circle class="led" cx="468" cy="45" r="4.2"/><rect class="well" x="396" y="74" width="42" height="176" rx="21"/><g class="lever" data-n="lever" data-s="a"><rect class="latch" x="400" y="78" width="34" height="58" rx="17"/></g><text class="sb" x="417" y="280" text-anchor="middle">traffic</text></g>
+  {{ p.bay(548, 27, 324, 126, "free bay") }}{{ p.bay(548, 171, 324, 126, "free bay") }}
+  <g class="dk">{{ p.wire("in", "M192 162H350") }}{{ p.wire("a", "M484 90H550") }}{{ p.wire("b", "M484 234H550") }}</g>
+  <g>{{ p.wire("pa", "M962 162H942q-12 0-12-12V102q0-12-12-12H898") }}{{ p.wire("pb", "M962 162H942q-12 0-12 12V222q0 12-12 12H898", "joined") }}</g>
+  {{ p.caddy("old", 548, 27, 324, 126, "shop", "version 41") }}
+  {{ p.caddy("newb", 548, 171, 324, 126, "shop", "version 42", "out off") }}
+  {{ p.caddy("aside", 548, 171, 324, 126, "shop", "version 41, set aside", "out off") }}
+  {{ p.caddy("newa", 548, 27, 324, 126, "shop", "version 42", "out off") }}
+  {{ p.browser("visitor", 0, 114, 192, 96, "shop.example.com") }}<text class="cap" x="0" y="236">Visitors</text>
+  <g data-n="probe" data-s="idle">{{ p.ring(962, 90, 198, 144, 11) }}{{ p.case(962, 90, 198, 144) }}<text class="dt" x="978" y="117">Health check</text><circle class="led" cx="1142" cy="112" r="4.6"/><rect class="well" x="974" y="130" width="174" height="92" rx="3"/><text class="tm" x="988" y="160">HEALTHCHECK</text><text class="tm ans" x="988" y="196" data-t="probe">idle</text></g>
+</svg>
+<svg class="g-small" viewBox="0 0 360 420" role="img" aria-label="{{ alt }}">
+  {{ p.tile("visitor", 2, 26, 64, 64, "visitor", "Visitors", True) }}
+  <g data-n="proxy" data-s="on">{{ p.ring(112, 26, 100, 64, 10) }}{{ p.case(112, 26, 100, 64, 6) }}<text class="dt" x="124" y="50">Traefik</text><rect class="well" x="124" y="60" width="76" height="20" rx="10"/><g class="lever lever-h" data-n="lever" data-s="a"><rect class="latch" x="126" y="62" width="30" height="16" rx="8"/></g></g>
+  <g data-n="probe" data-s="idle">{{ p.ring(258, 26, 100, 64, 10) }}{{ p.case(258, 26, 100, 64, 6) }}<circle class="led" cx="344" cy="40" r="4.2"/><text class="sb" x="268" y="46">Health</text><text class="tm ans" x="268" y="76" data-t="probe">idle</text></g>
+  {{ p.case(0, 128, 360, 280) }}<text class="tag" x="42" y="152">eu-1</text><circle class="led on" cx="312" cy="146" r="4"/><rect class="well" x="8" y="164" width="344" height="236" rx="4"/>
+  {{ p.bay(42, 172, 276, 106, "free bay") }}{{ p.bay(42, 286, 276, 106, "free bay") }}
+  <g class="dk">{{ p.wire("in", "M66 58H112") }}{{ p.wire("b", "M141 90V104q0 8-8 8H33q-8 0-8 8V331q0 8 8 8H44") }}{{ p.wire("a", "M141 90V104q0 8-8 8H33q-8 0-8 8V217q0 8 8 8H44", "joined") }}
+  {{ p.wire("pb", "M336 90V331q0 8-8 8H316") }}{{ p.wire("pa", "M336 90V217q0 8-8 8H316", "joined") }}</g>
+  {{ p.caddy("old", 42, 172, 276, 106, "shop", "version 41") }}
+  {{ p.caddy("newb", 42, 286, 276, 106, "shop", "version 42", "out off") }}
+  {{ p.caddy("aside", 42, 286, 276, 106, "shop", "version 41, set aside", "out off") }}
+  {{ p.caddy("newa", 42, 172, 276, 106, "shop", "version 42", "out off") }}
+</svg>

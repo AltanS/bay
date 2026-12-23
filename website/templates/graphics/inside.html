@@ -1,0 +1,50 @@
+{% import "_parts.html" as p with context %}
+{# One server from the front, with the way of a request through it. #}
+{% macro bricks(x, y, w, rows, open) %}{% for r in range(rows) %}{% set yy = y + r * 25 %}{% if r in open %}<rect class="gap" x="{{ x }}" y="{{ yy }}" width="{{ w }}" height="21" rx="1.5"/>{% elif r % 2 %}<rect class="brick" x="{{ x }}" y="{{ yy }}" width="{{ w * 0.3 - 2 }}" height="21" rx="1.5"/><rect class="brick" x="{{ x + w * 0.3 + 2 }}" y="{{ yy }}" width="{{ w * 0.7 - 2 }}" height="21" rx="1.5"/>{% else %}<rect class="brick" x="{{ x }}" y="{{ yy }}" width="{{ w * 0.62 - 2 }}" height="21" rx="1.5"/><rect class="brick" x="{{ x + w * 0.62 + 2 }}" y="{{ yy }}" width="{{ w * 0.38 - 2 }}" height="21" rx="1.5"/>{% endif %}{% endfor %}{% endmacro %}
+<svg class="g-wide" viewBox="0 0 1160 548" role="img" aria-label="{{ alt }}">
+  {{ p.chassis("eu-1", 226, 8, 934, 528, "eu-1") }}
+  <g class="wall" data-n="firewall" data-s="on">{{ p.ring(276, 29, 124, 486, 5) }}<rect class="mod" x="272" y="25" width="132" height="494" rx="3"/><text class="dt" x="284" y="50">Firewall</text><circle class="led" cx="388" cy="45" r="4.2"/>{{ bricks(282, 64, 112, 18, [0, 13, 15]) }}<rect class="hit" x="282" y="189" width="65" height="21" rx="1.5"/></g>
+  <g data-n="proxy" data-s="on">{{ p.ring(446, 29, 150, 296, 5) }}<rect class="mod" x="442" y="25" width="158" height="304" rx="3"/><text class="dt" x="456" y="50">Traefik</text><circle class="led" cx="584" cy="45" r="4.2"/>
+    <text class="sb" x="456" y="116">Certificates and</text><text class="sb" x="456" y="133">domains. Sends each</text><text class="sb" x="456" y="150">request to its app.</text></g>
+  {{ p.bay(646, 31, 216, 90) }}{{ p.bay(646, 131, 216, 90, "free bay") }}{{ p.bay(646, 231, 216, 90) }}{{ p.bay(912, 31, 216, 90) }}{{ p.bay(912, 131, 216, 90) }}
+  <g class="dk">
+  {{ p.wire("visit", "M172 74H442") }}{{ p.wire("visit-app", "M442 74H648") }}{{ p.wire("query", "M860 74H914") }}
+  {{ p.wire("attack", "M160 199H272") }}
+  {{ p.wire("own", "M172 399H412q11 0 11-11V287q0-11 11-11H442") }}{{ p.wire("own-app", "M442 276H648") }}
+  {{ p.wire("ssh", "M172 449H442") }}
+  </g>
+  {{ p.caddy("shop", 646, 31, 216, 90, "shop", "shop.example.com") }}
+  {{ p.caddy("photos", 646, 231, 216, 90, "photos", "private network only") }}
+  {{ p.caddy("api", 646, 131, 216, 90, "api", "api.example.com", "out off") }}
+  {{ p.caddy("postgres", 912, 31, 216, 90, "postgres", "no address on the internet") }}
+  {{ p.caddy("redis", 912, 131, 216, 90, "redis", "no address on the internet") }}
+  <g class="rig" data-n="docker" data-s="on"><rect class="mod" x="442" y="341" width="686" height="34" rx="3"/><circle class="led" cx="458" cy="358" r="4.2"/><text class="md" x="472" y="362.5">Docker runs every container, also Traefik</text></g>
+  <g data-n="bay" data-s="on">{{ p.ring(446, 391, 306, 124, 5) }}<rect class="mod" x="442" y="387" width="314" height="132" rx="3"/>{{ p.part("compare", 456, 402, 44) }}<text class="dt" x="514" y="420">Bay compares</text><circle class="led" cx="740" cy="402" r="4.2"/><text class="sb" x="514" y="441">What should run, and what runs.</text><text class="sb" x="456" y="475">It replaces only the containers that differ.</text><text class="md" x="456" y="502" data-t="bay">nothing to change</text></g>
+  <g data-n="receipt" data-s="on">{{ p.ring(772, 391, 174, 124, 5) }}<rect class="mod" x="768" y="387" width="182" height="132" rx="3"/><text class="dt" x="782" y="411">Receipt</text><rect class="well" x="780" y="420" width="158" height="8" rx="3"/><g class="roll"><path class="paper" d="M788 424H930V506l-8-6-9 6-9-6-9 6-9-6-9 6-9-6-9 6-9-6-9 6-9-6-9 6-9-6-9 6-9-6-9 6z"/><text class="fl" x="798" y="446">shop    4f2c91e</text><text class="fl" x="798" y="464">photos  a81d03b</text><text class="fl new-line" x="798" y="482">api     e09b5d7</text></g></g>
+  <g data-n="timers" data-s="on">{{ p.ring(966, 391, 158, 124, 5) }}<rect class="mod" x="962" y="387" width="166" height="132" rx="3"/><text class="dt" x="976" y="411">Timers</text><circle class="led" cx="1112" cy="402" r="4.2"/><text class="sb" x="976" y="440">backups</text><text class="sb" x="976" y="461">your jobs</text><text class="sb" x="976" y="482">disk and</text><text class="sb" x="976" y="499">certificate checks</text></g>
+
+  {{ p.browser("visitor", 0, 26, 172, 96, "shop.example.com") }}<text class="cap" x="0" y="147">A browser</text>
+  <g class="foe" data-n="attacker" data-s="bad">{{ p.ring(0, 168, 160, 62, 11) }}{{ p.case(0, 168, 160, 62) }}<circle class="led" cx="140" cy="184" r="4.2"/><text class="fl foe-t" x="14" y="195">/.env</text><text class="fl foe-t" x="14" y="215">/wp-login.php</text></g><text class="cap" x="0" y="254">An attacker</text>
+  {{ p.laptop("laptop", 0, 348, 172, "bay up") }}<text class="cap" x="0" y="520">Your laptop</text>
+</svg>
+<svg class="g-small" viewBox="0 0 360 590" role="img" aria-label="{{ alt }}">
+  {{ p.tile("visitor", 8, 26, 64, 64, "visitor", "A browser", True) }}
+  <g class="foe" data-n="attacker" data-s="bad">{{ p.ring(136, 26, 64, 64, 10) }}{{ p.case(136, 26, 64, 64, 6) }}<text class="fl foe-t" x="150" y="55">/.env</text><text class="fl foe-t" x="150" y="73">/wp-</text><text class="cap" x="168" y="17" text-anchor="middle">An attacker</text></g>
+  {{ p.tile("laptop", 288, 26, 64, 64, "laptop", "Laptop", True) }}
+  <text class="no-s" x="40" y="66" text-anchor="middle" data-n="visitor-no" data-s="off">403</text>
+  <g data-n="eu-1" data-s="on">{{ p.case(0, 122, 360, 456) }}</g><rect class="well" x="8" y="130" width="344" height="440" rx="4"/>
+  <g class="wall" data-n="firewall" data-s="on">{{ p.ring(18, 140, 324, 42, 5) }}<rect class="mod" x="14" y="136" width="332" height="50" rx="3"/>{% for x, w in [(20, 10), (52, 70), (126, 84), (214, 62), (280, 20), (332, 8)] %}<rect class="brick" x="{{ x }}" y="142" width="{{ w }}" height="38" rx="1.5"/>{% endfor %}<rect class="hit" x="126" y="142" width="84" height="38" rx="1.5"/><text class="md" x="87" y="165.5" text-anchor="middle">Firewall</text></g>
+  <g data-n="proxy" data-s="on">{{ p.ring(18, 212, 194, 40, 5) }}<rect class="mod" x="14" y="208" width="202" height="48" rx="3"/><circle class="led" cx="200" cy="232" r="4"/><text class="dt" x="66" y="237.5">Traefik</text></g>
+  {{ p.bay(48, 280, 146, 36) }}{{ p.bay(48, 324, 146, 36, "free bay") }}{{ p.bay(48, 368, 146, 36) }}{{ p.bay(226, 280, 84, 36) }}
+  <g class="dk">
+  {{ p.wire("visit", "M40 92V208") }}{{ p.wire("visit-app", "M28 256V290q0 8 8 8H50") }}{{ p.wire("query", "M192 298H228") }}
+  {{ p.wire("attack", "M168 92V140") }}
+  {{ p.wire("own", "M306 92V223q0 9-9 9H216") }}{{ p.wire("own-app", "M28 256V378q0 8 8 8H50") }}
+  {{ p.wire("ssh", "M328 92V452") }}
+  </g>
+  {{ p.caddy("shop", 48, 280, 146, 36, "shop") }}{{ p.caddy("photos", 48, 368, 146, 36, "photos") }}{{ p.caddy("api", 48, 324, 146, 36, "api", "", "out off") }}
+  {{ p.caddy("postgres", 226, 280, 84, 36, "db") }}
+  <g class="rig" data-n="docker" data-s="on"><rect class="mod" x="14" y="416" width="296" height="24" rx="2"/><circle class="led" cx="26" cy="428" r="3.4"/><text class="md" x="37" y="432.5">Docker</text></g>
+  <g data-n="bay" data-s="on">{{ p.ring(158, 456, 184, 102, 5) }}<rect class="mod" x="154" y="452" width="192" height="110" rx="3"/>{{ p.part("compare", 164, 464, 34) }}<text class="dt" x="208" y="486">Bay compares</text><text class="sb" x="164" y="518">and changes only</text><text class="sb" x="164" y="536">what differs</text></g>
+  <g data-n="receipt" data-s="on">{{ p.ring(18, 456, 122, 102, 5) }}<rect class="mod" x="14" y="452" width="130" height="110" rx="3"/><text class="dt" x="26" y="475">Receipt</text><rect class="well" x="24" y="483" width="110" height="7" rx="3"/><g class="roll"><path class="paper" d="M30 486H128V552l-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5z"/><text class="fl" x="38" y="504">shop</text><text class="fl" x="38" y="520">photos</text><text class="fl new-line" x="38" y="536">api</text></g></g>
+</svg>

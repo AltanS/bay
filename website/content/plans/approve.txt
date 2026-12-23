@@ -1,0 +1,9 @@
+plan b30f6d18e972  shop production -> box eu-1 (production)
+  WANTED  4f2c91e7ab03
+  PINNED  a81d03b65c2e
+  RUNNING receipt e09b5d7712ca
+
+  STEP  FROM     RISK         ACTION  PROJECT  WHAT                     WHY
+  s1    compile  safe         update  shop     container shop           changed: volumes
+  s2    compile  destructive  rename  shop     volume shop-data (shop)  volume shop-data becomes shop_data; a rename is a delete in disguise: the data stays in shop-data and shop_data starts empty
+verdict: approve (exit 10); run `bay approve b30f6d18e972 --reason "<why>"`, then bay up

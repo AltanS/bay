@@ -1,9 +1,11 @@
-"""Tests for scripts/build_docs_site.py (static GitHub Pages docs builder)."""
+"""Tests for scripts/build_docs_site.py (the Bay website builder)."""
+
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
+import os
 import posixpath
 import re
 import sys
@@ -30,13 +32,12 @@ def test_nav_matches_all_docs_on_disk() -> None:
 
 
 def test_rel_href_nested_and_root() -> None:
-    assert site_builder.rel_href("README.md", "architecture.md") == "architecture/"
-    assert site_builder.rel_href("architecture.md", "README.md") == "../"
+    assert site_builder.rel_href("README.md", "architecture.md") == "../architecture/"
+    assert site_builder.rel_href("architecture.md", "README.md") == "../docs/"
+    assert site_builder.rel_root_prefix("README.md") == "../"
+    assert site_builder.rel_root_prefix("adr/001-docker-run-over-compose.md") == "../../"
     assert site_builder.rel_href("architecture.md", "security.md") == "../security/"
-    assert (
-        site_builder.rel_href("adr/001-docker-run-over-compose.md", "README.md")
-        == "../../"
-    )
+    assert site_builder.rel_href("adr/001-docker-run-over-compose.md", "README.md") == "../../docs/"
     assert (
         site_builder.rel_href("adr/001-docker-run-over-compose.md", "architecture.md")
         == "../../architecture/"
@@ -53,13 +54,10 @@ def test_rewrite_md_links_handles_dotfiles_code_links_and_fragments() -> None:
         "README.md",
         valid,
     )
-    assert (
-        'href="https://github.com/AltanS/bay/blob/main/.github/pull_request_template.md"'
-        in out
-    )
+    assert 'href="https://github.com/AltanS/bay/blob/main/.github/pull_request_template.md"' in out
     assert 'href="https://github.com/AltanS/bay/blob/main/src/bayd/server.py#L156"' in out
     assert 'href="https://github.com/AltanS/bay/blob/main/roles/bayd"' in out
-    assert 'href="architecture/#layer-split"' in out
+    assert 'href="../architecture/#layer-split"' in out
 
 
 def test_rewrite_md_links_validates_repo_code_links_when_root_supplied() -> None:
@@ -200,13 +198,13 @@ def test_validate_rendered_fragments_passes_and_catches_broken() -> None:
         "install.md": {"quick-start", "harnesses"},
     }
     good = {
-        "README.md": '<a href="install/#quick-start">go</a>',
-        "install.md": '<a href="#harnesses">h</a> <a href="../#glossary">g</a>',
+        "README.md": '<a href="../install/#quick-start">go</a>',
+        "install.md": '<a href="#harnesses">h</a> <a href="../docs/#glossary">g</a>',
     }
     site_builder.validate_rendered_fragments(page_ids, good)
 
     bad = {
-        "README.md": '<a href="install/#nonexistent">broken</a>',
+        "README.md": '<a href="../install/#nonexistent">broken</a>',
         "install.md": "",
     }
     with pytest.raises(ValueError, match="missing #nonexistent in install.md"):
@@ -249,8 +247,19 @@ def test_build_site_end_to_end_outputs_assets_search_and_clean_html(tmp_path: Pa
         "raw/SKILL.md",
         "schemas/latest/manifest.json",
         "assets/style.css",
+        "assets/landing.css",
         "assets/app.js",
+        "assets/mermaid.js",
         "assets/favicon.svg",
+        "assets/share.png",
+        "assets/graphics.css",
+        "assets/graphics.js",
+        "assets/fonts/funnel-display.woff2",
+        "how-it-works/index.html",
+        "compare/index.html",
+        "docs/index.html",
+        "glossary/index.html",
+        "glossary.json",
     ):
         assert (tmp_path / rel).is_file(), f"Missing generated file: {rel}"
 
@@ -263,15 +272,191 @@ def test_build_site_end_to_end_outputs_assets_search_and_clean_html(tmp_path: Pa
     for html_file in tmp_path.rglob("index.html"):
         text = html_file.read_text(encoding="utf-8")
         assert "<p>```" not in text, f"Leaked code fence in {html_file}"
-        assert 'data-open-search' in text
+        assert "data-open-search" in text
         assert 'id="theme-toggle"' in text
 
     crowdsec_html = (tmp_path / "crowdsec" / "index.html").read_text(encoding="utf-8")
     assert 'class="callout callout-note"' in crowdsec_html
     assert 'class="code-block"' in crowdsec_html
     assert 'class="copy-btn"' in crowdsec_html
-    assert 'class="toc-rail"' in crowdsec_html
+    assert 'class="rail toc-rail"' in crowdsec_html
 
     arch_html = (tmp_path / "architecture" / "index.html").read_text(encoding="utf-8")
     assert 'class="mermaid-wrap"' in arch_html
-    assert "mermaid@11" in arch_html
+    assert "assets/mermaid.js" in arch_html
+    assert "assets/mermaid.js" not in crowdsec_html
+
+
+def test_base_url_reaches_every_absolute_link(tmp_path: Path) -> None:
+    site_builder.build_site(tmp_path, docs_dir=DOCS, base_url="https://docs.example.com/")
+    for rel in ("index.html", "404.html", "sitemap.xml", "llms.txt", "glossary/index.html"):
+        text = (tmp_path / rel).read_text(encoding="utf-8")
+        assert "https://docs.example.com/" in text, rel
+        assert site_builder.SITE_BASE_URL not in text, rel
+
+
+def test_glossary_has_one_entry_per_term_with_a_preview(tmp_path: Path) -> None:
+    site_builder.build_site(tmp_path, docs_dir=DOCS)
+    source = (DOCS / "glossary.md").read_text(encoding="utf-8")
+    terms = re.findall(r"^### ", source, re.MULTILINE)
+    page = (tmp_path / "glossary" / "index.html").read_text(encoding="utf-8")
+    previews = json.loads((tmp_path / "glossary.json").read_text(encoding="utf-8"))
+    assert page.count('<div class="term">') == len(terms) == len(previews)
+    assert previews["box"]["t"] == "Box"
+    assert all(p["d"] for p in previews.values())
+
+
+def test_hand_written_pages_cannot_link_to_a_missing_page_or_anchor() -> None:
+    import pytest
+
+    ids = {"README.md": set(), "install.md": {"quick-start"}}
+    site_builder.validate_site_links({"": '<a href="install/#quick-start">ok</a>'}, ids)
+    for bad in ('<a href="instal/">x</a>', '<a href="install/#nope">x</a>'):
+        with pytest.raises(ValueError, match="Broken link"):
+            site_builder.validate_site_links({"": bad}, ids)
+
+
+def test_comparison_is_complete_and_cites_a_source_for_every_cell() -> None:
+    data = site_builder.load_comparison()
+    for row in data["rows"]:
+        for tool, (text, url) in row["cells"].items():
+            assert text.strip(), (row["label"], tool)
+            assert url.startswith("../" if tool == "bay" else "https://"), (row["label"], tool, url)
+
+
+def test_bay_toml_example_on_the_landing_page_is_valid() -> None:
+    from bay_cli import bay_toml
+
+    path = ROOT / "website" / "content" / "shop.toml"
+    assert bay_toml.validate_file(path) == []
+
+
+def test_every_font_ships_with_its_license() -> None:
+    fonts = sorted((ROOT / "website" / "assets" / "fonts").glob("*.woff2"))
+    assert fonts
+    for font in fonts:
+        text = font.with_name(f"OFL-{font.stem}.txt").read_text(encoding="utf-8")
+        assert text.startswith("Copyright"), font.name
+        assert "SIL OPEN FONT LICENSE" in text, font.name
+
+
+def test_icons_share_one_grid_and_take_their_colors_from_the_page() -> None:
+    icons = sorted((ROOT / "website" / "icons").glob("*.svg"))
+    assert len(icons) > 40
+    for path in icons:
+        text = path.read_text(encoding="utf-8")
+        assert text.startswith('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'), path
+        assert not re.search(r"#[0-9a-fA-F]{3,8}|fill=|stroke=", text), path
+        assert set(re.findall(r'class="([^"]+)"', text)) <= {
+            *("p", "l", "c", "h", "s", "k", "w", "hs"),
+            *("hot", "hot lit"),
+        }, path
+    callouts = [kind.lower() for kind in site_builder.CALLOUT_TITLES]
+    for name in [*site_builder.SECTION_ICONS.values(), *callouts]:
+        assert site_builder.icon_svg(name)
+
+
+def test_graphic_stories_use_only_parts_that_are_drawn(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    import pytest
+
+    flows = site_builder.load_flows()
+    assert set(flows) == {"map", "inside", "swap"}
+    assert all(step["say"] for g in flows.values() for f in g["flows"] for step in f["steps"])
+
+    website = tmp_path / "website"
+    shutil.copytree(ROOT / "website", website)
+    monkeypatch.setattr(site_builder, "WEBSITE", website)
+    path = website / "content" / "flows.toml"
+    good = path.read_text(encoding="utf-8")
+    typo, wrong_key = ('wires = ["git"]', 'wires = ["gti"]'), ('lit = ["fleet"]', 'lid = ["fleet"]')
+    for old, new in (typo, wrong_key):
+        assert old in good
+        path.write_text(good.replace(old, new), encoding="utf-8")
+        with pytest.raises(ValueError, match="unknown"):
+            site_builder.load_flows()
+
+
+def test_site_copy_has_no_em_dash() -> None:
+    files = [
+        *sorted((ROOT / "website").rglob("*.html")),
+        *sorted((ROOT / "website").rglob("*.toml")),
+        *sorted((ROOT / "website").rglob("*.js")),
+    ]
+    files.append(DOCS / "glossary.md")
+    assert files
+    for path in files:
+        assert not re.search(r"[\u2013\u2014]|&[mn]dash;", path.read_text(encoding="utf-8")), path
+
+
+def _plan_example(key: str) -> str:
+    """Render one landing page example with the real plan code."""
+    from bay_cli import plan as plan_mod
+
+    def service(**changes: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "image": "shop",
+            "port": 3000,
+            "environment": {"LOG_LEVEL": "info"},
+            "volumes": ["shop-data:/data"],
+        }
+        return base | changes
+
+    def steps(new: dict[str, object]) -> list[dict[str, object]]:
+        return plan_mod._container_steps("shop", service(), new, project="shop", running={"shop"})
+
+    new_code = plan_mod._step(
+        "image",
+        "update",
+        "safe",
+        'the box runs code a81d03b65c2e; bay up deploys 4f2c91e7ab03 (track = "pin")',
+        container="shop",
+        project="shop",
+        source="box",
+    )
+    plan_id, plan_steps, blockers = {
+        "auto": (
+            "7c1e90b2d4fa",
+            [*steps(service(environment={"LOG_LEVEL": "warn"})), new_code],
+            [],
+        ),
+        "approve": ("b30f6d18e972", steps(service(volumes=["shop_data:/data"])), []),
+        "blocked": (
+            "e4a7710c5b2f",
+            steps(service(environment={"LOG_LEVEL": "info", "STRIPE_KEY": "x"})),
+            ["secret SHOP_STRIPE_KEY is missing in the fleet for production (used by shop)"],
+        ),
+    }[key]
+    for number, step in enumerate(plan_steps, 1):
+        step["id"] = f"s{number}"
+    plan = {
+        "plan_id": plan_id,
+        "project": "shop",
+        "env": "production",
+        "box": "eu-1",
+        "box_env": "production",
+        "wanted": {"commit": "4f2c91e7ab03", "dirty": False},
+        "pinned": {"commit": "a81d03b65c2e"},
+        "running": {"checked": True, "receipt_sha256": "e09b5d7712ca"},
+        "steps": plan_steps,
+        "blockers": blockers,
+        "notes": [],
+        "stale": [],
+        "approval": None,
+    }
+    plan_mod.decide(plan)
+    assert plan["verdict"] == key
+    return plan_mod.render(plan) + "\n"
+
+
+def test_plan_examples_on_the_landing_page_match_the_real_renderer() -> None:
+    for key, _tab, _say in site_builder.PLAN_EXAMPLES:
+        path = ROOT / "website" / "content" / "plans" / f"{key}.txt"
+        expected = _plan_example(key)
+        if os.environ.get("BAY_UPDATE_PLAN_EXAMPLES") == "1":
+            path.write_text(expected, encoding="utf-8")
+        assert path.read_text(encoding="utf-8") == expected, (
+            f"{path.name} is stale. Run: BAY_UPDATE_PLAN_EXAMPLES=1 uv run pytest "
+            "tests/test_docs_site.py -k plan_examples"
+        )

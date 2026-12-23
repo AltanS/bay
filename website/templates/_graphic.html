@@ -1,0 +1,22 @@
+{# One graphic with its stories. Set "key" to a table of content/flows.toml. #}
+{% set g = flows[key] %}
+<div class="g" data-g="{{ key }}">
+  <div class="g-tabs" role="group" aria-label="Choose what to watch">
+    {% for f in g.flows %}
+    <button type="button" data-flow="{{ f.key }}" aria-pressed="{{ "true" if loop.first else "false" }}">{{ icon(f.icon) }}<span>{{ f.tab }}</span></button>
+    {% endfor %}
+    <button type="button" class="g-play" hidden>{{ icon("pause", "i-pause") }}{{ icon("play", "i-play") }}{{ icon("replay", "i-replay") }}<span>Pause</span></button>
+  </div>
+  <div class="g-stage">
+{% with alt = g.alt %}{% include "graphics/" ~ key ~ ".html" %}{% endwith %}
+  </div>
+  <div class="g-say">
+    {% for f in g.flows %}
+    <ol data-steps="{{ f.key }}" aria-label="{{ f.tab }}"{% if not loop.first %} hidden{% endif %}>
+      {% for s in f.steps %}<li><button type="button"><b>{{ loop.index }}</b><span>{{ s.say|safe }}</span></button></li>{% endfor %}
+    </ol>
+    {% endfor %}
+  </div>
+  <noscript><style>.g-say ol[hidden] { display: grid !important; }</style></noscript>
+  <script type="application/json">{{ g.json }}</script>
+</div>
