@@ -8,6 +8,8 @@ Machine-compiled from [`src/bayd/server.py`](../src/bayd/server.py), [`src/bayd/
 
 Source: [`src/bayd/server.py`](../src/bayd/server.py)
 
+`GET /v1/health` needs no auth. `POST /v1/webhook/github` checks its own HMAC-SHA256 signature. Every other route needs a bearer token or an allowed `X-Tailnet-Device`. `POST /v1/apply` streams NDJSON when the request sends `Accept: application/x-ndjson`.
+
 | Method | Endpoint | Source |
 |---|---|---|
 | `GET` | `/v1/health` | [`server.py#L156`](../src/bayd/server.py#L156) |
@@ -16,7 +18,7 @@ Source: [`src/bayd/server.py`](../src/bayd/server.py)
 | `GET` | `/v1/traefik/config` | [`server.py#L185`](../src/bayd/server.py#L185) |
 | `GET` | `/v1/forensics` | [`server.py#L189`](../src/bayd/server.py#L189) |
 | `GET` | `/v1/forensics/<id>` | [`server.py#L194`](../src/bayd/server.py#L194) |
-| `GET` | `/v1/logs/<id>` | [`server.py#L210`](../src/bayd/server.py#L210) |
+| `GET` | `/v1/logs/<service>` | [`server.py#L210`](../src/bayd/server.py#L210) |
 | `POST` | `/v1/webhook/github` | [`server.py#L261`](../src/bayd/server.py#L261) |
 | `POST` | `/v1/plan` | [`server.py#L283`](../src/bayd/server.py#L283) |
 | `POST` | `/v1/apply` | [`server.py#L296`](../src/bayd/server.py#L296) |
@@ -39,6 +41,8 @@ Source: [`src/bayd/telemetry.py`](../src/bayd/telemetry.py)
 | `bayd_backup_last_success_timestamp_seconds` | `gauge` | Unix timestamp of last successful backup. |
 | `bayd_forensic_bundles_total` | `counter` | Total forensic bundles captured on failure. |
 | `bayd_builds_total` | `counter` | Total on-host webhook/pull builds. |
+
+`bayd_builds_total` appears only after the daemon has recorded a build.
 
 ## Native MCP Tools (`bay mcp`)
 

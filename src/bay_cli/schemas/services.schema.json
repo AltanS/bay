@@ -104,7 +104,7 @@
     },
     "volume_owners": {
       "type": "object",
-      "description": "Volume mounts with an owner (since 2.26.0), compiled from bay.toml mounts. Keyed by the volume name. The deploy sets the owner of <stack_name>_<volume> on the box that runs `container`, before and after the container pass, only when the top directory of the volume has another owner.",
+      "description": "Volume mounts with an owner, compiled from bay.toml mounts. Keyed by the volume name. The deploy sets the owner of <stack_name>_<volume> on the box that runs `container`, before and after the container pass, only when the top directory of the volume has another owner.",
       "propertyNames": {
         "type": "string",
         "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"
@@ -621,7 +621,7 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
           "minItems": 1,
-          "description": "Reserved for future use. Not yet supported."
+          "description": "Gitignore-style glob patterns (compiled from bay.toml watch). A push rebuilds only if a changed file matches; exclude applies after it."
         }
       },
       "additionalProperties": false

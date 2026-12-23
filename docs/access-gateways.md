@@ -27,7 +27,7 @@ Bay supports three access-gateway backends, selected with `access_gateway` in `g
 | Backend | What it is | Node management |
 |---|---|---|
 | `wireguard` | **Default.** Plain WireGuard on the VPS, peers configured by hand. | None — edit `vpn_allowed_ips` and reprovision. |
-| `headscale` | Self-hosted Tailscale control plane (`0.29.8`, pinned in [`../roles/headscale/defaults/main.yml`](../roles/headscale/defaults/main.yml)), automatic tunnels, split-DNS, ACLs. | Full, via `bay gateway` ([`../src/bay_cli/commands/gateway.py`](../src/bay_cli/commands/gateway.py)). |
+| `headscale` | Self-hosted Tailscale control plane (`0.29.8`; the authoritative pin is `headscale_version` in [`../roles/access_gateway/defaults/main.yml`](../roles/access_gateway/defaults/main.yml)), automatic tunnels, split-DNS, ACLs. | Full, via `bay gateway` ([`../src/bay_cli/commands/gateway.py`](../src/bay_cli/commands/gateway.py)). |
 | `none` | No private overlay at all. Everything is public (`access: vpn` fails validation). | None. |
 
 `wireguard` and `headscale` both terminate in a WireGuard tunnel and feed the same downstream pipeline — nftables firewall, CrowdSec IDS, Traefik IPAllowList. With `none`, `access: vpn` is rejected at validation time rather than silently serving nobody.
@@ -126,8 +126,8 @@ When a tailnet client visits a VPN domain (`status.example.com`), normal DNS res
 Three pieces cooperate:
 
 1. **Extra records (`extra-records.json`):** The `headscale` role templates an `A` record for every split-DNS domain mapping to `headscale_server_tailnet_ip`. Headscale watches the file and hot-reloads netmaps automatically.
-2. **Split DNS routes (`nameservers.split`):** Headscale configures each VPN domain with an **empty** resolver list (`domain: []`). An empty route tells the client's `100.100.100.100` resolver it owns that suffix (`extra-records.json` hits resolve; missing names under the suffix return `NXDOMAIN` immediately instead of pre-2.8.0 `dns-forward-failing` self-loops). Any public subdomain under a VPN domain without an extra record returns `NXDOMAIN` on tailnet clients unless listed in `headscale_extra_dns_records`.
-3. **Traefik host networking:** Traefik listens on `0.0.0.0:443` (or `websecure_tailnet` when `traefik_split_entrypoints: true`), serving the same Let's Encrypt certificate over `tailscale0`. Non-tailnet clients resolve public DNS to the public IP and receive `403`.
+2. **Split DNS routes (`nameservers.split`):** Headscale configures each VPN domain with an **empty** resolver list (`domain: []`). An empty route tells the client's `100.100.100.100` resolver it owns that suffix (`extra-records.json` hits resolve; missing names under the suffix return `NXDOMAIN` immediately instead of `dns-forward-failing` self-loops). Any public subdomain under a VPN domain without an extra record returns `NXDOMAIN` on tailnet clients unless listed in `headscale_extra_dns_records`.
+3. **Traefik host networking:** Traefik listens on `:443` (all addresses, IPv4 and IPv6), or on the separate `websecure_tailnet` entrypoint when `traefik_split_entrypoints: true`, serving the same Let's Encrypt certificate over `tailscale0`. Non-tailnet clients resolve public DNS to the public IP and receive `403`.
 
 ### Multi-region, manual records, and DNS overrides
 

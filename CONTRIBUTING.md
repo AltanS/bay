@@ -44,7 +44,7 @@ Bay is a Python + Ansible project managed with [uv](https://docs.astral.sh/uv/).
 
 ## Running tests, lint, and doc checks
 
-All dev targets live in [`Makefile`](Makefile) (`make test`, `make lint`, `make lint-cli`, `make typecheck`, `make docs`, `make docs-check`, `make toc`). Run `make test`, `make lint`, and `make docs-check` before opening a pull request. CI runs the same targets and will not merge a red build.
+All dev targets live in [`Makefile`](Makefile) (`make test`, `make lint`, `make lint-cli`, `make typecheck`, `make docs`, `make docs-check`, `make toc`). Run `make test`, `make lint`, and `make docs-check` before opening a pull request. CI runs the targets as separate steps (see [CI must be green before merge](#ci-must-be-green-before-merge)). It does not call `make docs-check` or `make lint-cli`, but the Python tests check the generated docs and TOCs.
 
 ## Commit convention
 
@@ -96,8 +96,8 @@ If you have found a security vulnerability, do not open a public issue — see
 Every pull request runs through CI (`.github/workflows/ci.yml`), which must
 pass before merge:
 
-- **Tests** — `make test` (Python tests, framework tests, bootstrap
-  end-to-end test)
+- **Tests** — `make test-python`, `make test-framework` (with
+  `SKIP_ANSIBLE_LINT=1`) and `make test-bootstrap`
 - **Lint & typecheck** — `make typecheck` (mypy + ruff) and `ansible-lint`
 - **Identity leak scan** — a guard that fails the build if real operator
   IPs, fleet names, or private hostnames are reintroduced into the
@@ -125,6 +125,7 @@ tags, so an untagged commit is invisible to them. Releases go out through one co
 
    Patch for fixes and docs, minor for features, major for breaking changes.
 
-`make release` bumps `version.yml`, commits, tags and pushes in one step.
+`make release` bumps `version.yml` and `pyproject.toml`, stages them with
+`uv.lock`, commits, tags and pushes in one step.
 Never run `git tag` or `git push` by hand for a release: `version.yml` would
 drift from the tags, which breaks the framework's minimum-version checks.

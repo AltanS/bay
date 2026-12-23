@@ -88,7 +88,7 @@ Reconciler hash/canary/rollback semantics live in [reconciler.md](reconciler.md)
 
 ## Host Files Owned by `bayd`
 
-Source of truth: [`roles/bayd/tasks/main.yml`](../roles/bayd/tasks/main.yml) and [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml) (see [reference-roles.md](reference-roles.md)).
+Source of truth: [`roles/bayd/tasks/main.yml`](../roles/bayd/tasks/main.yml) and [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml) (see [reference-roles.md](reference-roles.md)). The one exception is the receipts directory, which [`roles/container_lifecycle/tasks/reconcile.yml`](../roles/container_lifecycle/tasks/reconcile.yml) creates.
 
 | Path | Mode | Purpose |
 |---|---|---|

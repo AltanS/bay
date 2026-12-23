@@ -26,8 +26,8 @@ A manual upgrade had three problems:
 
 - It collided with a running `bay up`. apt held the dpkg lock, the deploy died
   on it, and a project was left half deployed.
-- Nothing told the operator that a reboot was pending. Boxes ran for more than
-  200 days on an old kernel.
+- Nothing told the operator that a reboot was pending, so a box could run on an
+  old kernel for months.
 - An upgrade of the `nftables` package flushed the whole firewall (see
   [The firewall after an upgrade](#the-firewall-after-an-upgrade)).
 
@@ -65,7 +65,9 @@ bay host upgrade production --box alpha --json --log /tmp/upgrade.log
    `apt-get -s dist-upgrade`.
 5. It starts `apt-get -y dist-upgrade` in a transient systemd unit,
    `bay-host-upgrade`, with `--force-confdef --force-confold`. Changed
-   config files keep their local version. The output goes to
+   config files keep their local version. The unit sets `NEEDRESTART_MODE=l`,
+   so needrestart lists services and restarts none. With no package to upgrade,
+   no unit starts. The output goes to
    `/var/log/bay-host-upgrade.log`, the exit code to
    `/var/lib/bay/host-upgrade/rc`. apt waits up to 10 minutes for a dpkg lock
    that another process holds, such as unattended-upgrades.
@@ -75,7 +77,8 @@ bay host upgrade production --box alpha --json --log /tmp/upgrade.log
    connection again. The run fails after `host_upgrade_timeout` (2400 s).
 7. When apt exits with an error, it runs one repair pass (see
    [When apt fails](#when-apt-fails)).
-8. It runs `dpkg --configure -a`, then `dpkg --audit`.
+8. It runs `dpkg --configure -a`, then `dpkg --audit`, also when there was no
+   package to upgrade, so it finishes what an earlier broken run left.
 9. It repairs the firewall when needed
    (see [The firewall after an upgrade](#the-firewall-after-an-upgrade)).
 10. It decides if a reboot is needed: `/var/run/reboot-required` exists, or the
@@ -89,7 +92,7 @@ bay host upgrade production --box alpha --json --log /tmp/upgrade.log
 A known race: the postinst of `crowdsec-firewall-bouncer-nftables` starts the
 bouncer while CrowdSec restarts. The bouncer cannot reach the CrowdSec API, the
 start fails, and `apt-get dist-upgrade` exits 100. The package stays half
-configured. A live trial hit this on a real upgrade of 78 packages.
+configured.
 
 So a failed first pass does not end the run. The command runs one repair pass:
 
@@ -125,8 +128,7 @@ package. It runs the checks and fails.
 ruleset: the Bay tables, Docker's NAT and filter rules, and the CrowdSec sets.
 The start loads only `/etc/nftables.conf`. Docker writes its rules only when it
 starts. So published ports and container egress stay broken until Docker
-restarts. On a real box this lasted 49 seconds, and only because the Docker
-package was in the same upgrade.
+restarts.
 
 The command repairs the firewall when one of these is true:
 
@@ -142,6 +144,9 @@ The repair has a fixed order:
 2. `systemctl restart docker`. Docker writes its rules on top of the loaded
    firewall. Containers with a restart policy start again.
 3. `systemctl restart crowdsec-firewall-bouncer`, so its sets return.
+
+The command also restarts an installed bouncer that is not active, when the
+firewall needed no repair.
 
 Then the checks wait for the containers. The result says `firewall.repaired`
 and why.
@@ -166,12 +171,12 @@ result.
 
 The kernel before and after is in the result. It is not a check.
 
-Why the restart check: after a cold boot, Traefik runs with the host network
-and binds a tailnet address. It started before tailscaled had that address,
-failed to bind, and restarted in a loop. Every site of the box was down while
-`docker ps` showed Traefik as `Up` between two restarts. The sysctl
-`net.ipv4.ip_nonlocal_bind=1` from the traefik role fixes the loop itself
-(2.18.1). The check makes such a loop fail the run instead of passing it.
+Why the restart check: a container can restart in a loop and still show `Up`
+in `docker ps` between two restarts. For example, Traefik runs with the host
+network and binds a tailnet address. After a cold boot it can start before
+tailscaled has that address. The sysctl `net.ipv4.ip_nonlocal_bind=1` from the
+traefik role prevents that loop. The check makes such a loop fail the run
+instead of passing it.
 
 ## The deploy lock
 

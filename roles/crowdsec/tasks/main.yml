@@ -1,6 +1,5 @@
 ---
 # CrowdSec IDS/IPS — detection engine, nftables firewall bouncer, custom scenarios
-# Migrated from vendor/trellis_crowdsec to native Bay role
 
 # =============================================================================
 # Legacy Cleanup: Disable fail2ban and ferm when migrating to CrowdSec

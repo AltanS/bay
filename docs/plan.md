@@ -92,9 +92,10 @@ Every `bay up --json` / `bay rollback --json` envelope includes:
 
 | Field | Semantics |
 |---|---|
-| `reason` | `null` on success; else `receipt_unpushed`, `deploy_failed`, `claim_refused`, `remote_unreachable`, `diverged`, `no_upstream`, `git_failed`, `fleet_busy`, `env_busy`, `dirty`, `app_commit_unpushed`, `blocked`, `stale`, `approve`, or `error`. |
+| `reason` | `null` on success; else `receipt_unpushed`, `deploy_failed`, `claim_refused`, `remote_unreachable`, `diverged`, `no_upstream`, `git_failed`, `fleet_busy`, `env_busy`, `dirty`, `bay_older`, `compat_invalid`, `compat_newer`, `app_commit_unpushed`, `blocked`, `stale`, `approve`, or `error`. |
 | `box_touched` | `true` once Ansible started against any box; `false` if stopped earlier (including pre-playbook validation). |
 | `took_over` / `allowed_dirty` | Overridden claim metadata (`--take-over`) or dirty paths (`--allow-dirty`), else `null`. |
+| `allowed_older_bay` | `{"deployed_with", "installed"}` when `--allow-older-bay` skipped the version check, else `null`. |
 | `receipt_unread` | `[{"box", "host", "error"}]` for boxes whose receipt could not be read after deploy, else `[]`. |
 | `next` | Suggested remediation command, or `null`. |
 | `fleet` / `fleet_sync` | Selected fleet metadata (`name`, `path`, `selected_by`) and pull/claim/receipt push status (`null` without remote). |
@@ -142,7 +143,7 @@ Runs `deploy_stack` in check mode (`-e bay_reconciler_plan_only=true --check`), 
 | `config_hash` / `image` | Compiled config hash changed (or missing), or target image/digest changed. |
 | `env` / `env_file` | Env keys differ, or rendered env file bytes differ (names changed keys only, never values). |
 | `labels`, `ports`, `volumes` | Spec settings differ from running container inspect. |
-| `memory` / `cpus` / `dns` | `mem_limit`/`memswap_limit` (Bay sets both equal, no swap), CPU limit, or ordered DNS list differs. |
+| `memory` / `cpus` / `shm_size` / `dns` | `mem_limit`/`memswap_limit` (Bay sets both equal, no swap), CPU limit, `/dev/shm` size, or ordered DNS list differs. |
 | `networks` | Missing required network or fixed IP mismatch (recreate trigger for `egress` services/clients). |
 | `stopped` / `zero_downtime` | Stopped container is left stopped; canary swap counts as `recreate`. |
 
@@ -263,13 +264,13 @@ Each box writes `/var/lib/bay/receipts/<env>.json` stamped with the run's `fleet
 
 - A project stays `HALF` (`result: "failed"`) even after a later scoped run passes on its own box until `half_boxes` is empty.
 - **Example remediation:** If `shop` (`eu`) failed on `build_server` (`na`), `half_boxes` is `["na"]`. A subsequent `bay up production --project shop` touches `eu` only and leaves `shop` `HALF`; run `bay up production --project shop --all-boxes` (or fleet `bay up production`) to clear `na`.
-- Pre-2.18.1 records without `half_boxes` wait for all boxes in `box_env`; boxes removed from `bay.fleet.toml` drop out automatically.
+- A record with no `half_boxes` list waits for all boxes in `box_env` and its own box; boxes removed from `bay.fleet.toml` drop out automatically.
 
 ## Rollback, moves, removal & inspection
 
 ### `bay rollback`
 
-Reverts config (`previous` pin) and code (`previous.containers` target, falling back to `<env>.prev.json` only for pre-2.2.0 locks), and writes `frozen: true` + `frozen_commit` in `bay.lock`. While frozen, webhook pushes build `:<commit12>` and hold; cleared only by `bay up` to a descendant of `frozen_commit`.
+Reverts config (`previous` pin) and code (`previous.containers` target, falling back to `<env>.prev.json` only when the lock record has no `previous.containers`), and writes `frozen: true` + `frozen_commit` in `bay.lock`. While frozen, webhook pushes build `:<commit12>` and hold; cleared only by `bay up` to a descendant of `frozen_commit`.
 
 - **Pre-flight guards (plain rollback):**
   1. **Missing image:** Queries `docker image ls` when target commit != running commit; if `<image>:<T12>` is absent on the box, stops before writing locks or claiming (`--force` cannot skip).

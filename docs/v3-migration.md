@@ -51,8 +51,10 @@ bay migrate preflight --env production
 bay migrate preflight --env production --json
 ```
 
+`preflight` checks that the files parse and that the expected keys and boxes exist. It does not validate them against the JSON Schemas (use `bay fleet validate` and `bay toml validate` for that).
+
 Confirm that:
-- `ok` is `true` and zero lockfile or schema issues are reported.
+- `ok` is `true` and `issues` is empty.
 - All target boxes are currently detected under `v2_boxes`.
 - Any pending v2 config drift has been deployed via `bay up` so live containers match your current fleet commit.
 
@@ -65,6 +67,8 @@ bay migrate prepare eu2 --endpoint http://100.64.0.22:9443
 ```
 
 This creates `.bay-keys/` (mode `0700`, gitignored) and `bay.v3.keys.json` (public keys only, safe to commit). For multi-workstation setups, add independent per-operator Ed25519 keys with `bay v3 keys add-signer <name> --generate` (stored in `.bay-keys/signers/<name>.ed25519.key`).
+
+`bay migrate prepare` and `bay v3 keys init` use different file names under `.bay-keys/`, so use one of them per box. `prepare` writes `signing.ed25519.key` and `boxes/<box>.x25519.key`. `keys init` (and box key rotation) writes `signing.key` and `box-<box>.key`. When both signing files exist, Bay signs with `signing.ed25519.key`.
 
 Next, enable the `bayd` role in `group_vars/<env>/bayd.yml` or `host_vars/<box>.yml` (all variables & defaults live in [`roles/bayd/defaults/main.yml`](../roles/bayd/defaults/main.yml)):
 
@@ -90,7 +94,7 @@ bay deploy --tags bayd production -- --limit eu2
 
 What this does on `eu2`:
 - Ships `bay_spec`, `bayd`, and `bay_reconcile` into `/opt/<stack>/.bayd/` (version-stamped no-op when unchanged).
-- Writes `/etc/bay/bayd.toml` (`0600 root:root`) and `/etc/bay/bayd.env` (`0600 root:root`).
+- Writes `/etc/bay/bayd.toml` (`0600 root:root`) and `/etc/bay/bayd.env` (`0600 root:root`). `bayd` takes its settings from `bayd.toml` only; it does not read the variables in `bayd.env`.
 - Starts `bayd.service` bound to the tailnet address (or `127.0.0.1`).
 - **Does NOT stop, recreate, or restart any running Docker container.**
 
@@ -111,6 +115,9 @@ bay migrate verify eu2 \
   --token "$BAYD_BEARER_TOKEN_EU2"
 # Or pass a pre-compiled file explicitly with --manifest /path/to/eu2-manifest.json
 ```
+
+> [!WARNING]
+> Without `--manifest`, `verify` and `cutover` compile a **minimal** manifest: only the projects with an `image` in `projects/<name>/bay.toml`, with no secrets, env or volumes. Real containers then show as drifted. Pass `--manifest` with the full manifest, and never pass `--allow-recreate` to a minimal one.
 
 `verify` sends a read-only `POST /v1/adopt` request. `bayd` verifies the Ed25519 signature, decrypts per-box env envelopes in memory, inspects every live container's `com.bay.config-hash` and `image_id`, and returns:
 - `zero_restart_adopted`: containers classified as `NoOp` (exact match).
@@ -147,11 +154,10 @@ bay migrate status
 
 After the box has run cleanly on `bayd` through at least one routine deploy:
 
-1. **Traefik HTTP provider (optional phase-2 toggle)**: Set `bayd_traefik_provider_enabled: true` in `host_vars/eu2.yml` and run `bay deploy --tags bayd production -- --limit eu2`. This renders `dynamic/bayd-provider.yml` pointing Traefik v3 to `http://<bayd_bind_ip>:9443/v1/traefik/config` so cross-box HA and multi-replica routes update dynamically without container restarts.
+1. **Traefik HTTP provider (optional phase-2 toggle)**: Set `bayd_traefik_provider_enabled: true` in `host_vars/eu2.yml` and run `bay deploy --tags bayd production -- --limit eu2`. This renders `dynamic/bayd-provider.yml` pointing Traefik v3 to `http://<bayd_bind_ip>:9443/v1/traefik/config` so cross-box HA and multi-replica routes update dynamically without container restarts. The snippet authenticates with the bearer token only. With no `bayd_bearer_token` (tailnet-only auth), `bayd` answers the Traefik poll with `401`.
+
 Postgres continuous WAL archiving is not a `bayd` setting. It is a key of the
 database backup in `bay.toml` (`pitr`), see [backups.md](backups.md#continuous-wal-archiving-for-postgres-pitr).
-The old `bayd_pitr_wal_*` helpers were removed: they ran `archive_command` on the host, which a
-Postgres in a container cannot call.
 
 Note on env var naming: `bay migrate` reads `BAYD_BEARER_TOKEN` (`--token`), and `bay v3` checks `BAYD_TOKEN` with `BAYD_BEARER_TOKEN` fallback (keep bearer tokens in environment variables or Ansible Vault, never committed in `bay.fleet.toml`) — see [`src/bay_cli/commands/migrate_cmd.py`](../src/bay_cli/commands/migrate_cmd.py) and [`src/bay_cli/v3_control.py`](../src/bay_cli/v3_control.py).
 
@@ -161,11 +167,11 @@ Bay v2 encrypts all environment secrets together in Ansible Vault (`group_vars/<
 
 - A compromised host key on `eu2` **cannot** decrypt envelopes compiled for `na` or `infra`.
 - Private keys live only in `.bay-keys/` (gitignored, mode `0600`) and on the single target host in `/etc/bay/bayd.toml` (`0600 root:root`).
-- During migration, keep your existing v2 Ansible Vault files untouched so rollback works immediately. Once every box in an environment has migrated and soaked, you can retire legacy shared vault secrets box by box.
+- During migration, keep your existing v2 Ansible Vault files untouched so rollback works immediately. Once every box in an environment has migrated and soaked, you can retire shared v2 vault secrets box by box.
 
 ## Webhook Handoff (`bay-webhook` + `rebuild.sh` to `bayd`)
 
-Keep `bay-webhook` + `rebuild.sh` (`roles/git_deploy`) as the active GitHub push build pipeline for now. While `bayd` exposes `POST /v1/webhook/github` and `POST /v1/webhook/pull-image` (see [`src/bayd/builder.py`](../src/bayd/builder.py)), `bayd.__main__.main()` does not yet wire a live git/buildx `build_runner`, and `BuildTargetSpec` does not yet implement `build.watch` / `build.ignore` path filtering.
+Keep `bay-webhook` + `rebuild.sh` (`roles/git_deploy`) as the active GitHub push build pipeline for now. While `bayd` exposes `POST /v1/webhook/github` and `POST /v1/webhook/pull-image` (see [`src/bayd/builder.py`](../src/bayd/builder.py)), `bayd.__main__.main()` does not yet wire a live git/buildx `build_runner` or any `HostHooks` (`sync_jobs`, `sync_backups`, `sync_egress`, `sync_log_archives`), and `BuildTargetSpec` does not yet implement `build.watch` / `build.ignore` path filtering.
 
 ## Rollback at Every Phase
 

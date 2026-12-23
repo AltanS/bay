@@ -233,7 +233,8 @@ def _parse_bayd_routes() -> list[tuple[str, str, str]]:
                     and isinstance(test.args[0].value, str)
                 ):
                     prefix = test.args[0].value
-                    routes.append((method, f"{prefix}<id>", f"L{stmt.lineno}"))
+                    param = "<service>" if prefix == "/v1/logs/" else "<id>"
+                    routes.append((method, f"{prefix}{param}", f"L{stmt.lineno}"))
     return routes
 
 
@@ -347,6 +348,10 @@ def render_v3_reference() -> str:
         "",
         "Source: [`src/bayd/server.py`](../src/bayd/server.py)",
         "",
+        "`GET /v1/health` needs no auth. `POST /v1/webhook/github` checks its own HMAC-SHA256 "
+        "signature. Every other route needs a bearer token or an allowed `X-Tailnet-Device`. "
+        "`POST /v1/apply` streams NDJSON when the request sends `Accept: application/x-ndjson`.",
+        "",
         "| Method | Endpoint | Source |",
         "|---|---|---|",
     ]
@@ -365,6 +370,7 @@ def render_v3_reference() -> str:
     ])
     for name, mtype, desc in metrics:
         out.append(f"| `{name}` | `{mtype}` | {_md_escape(desc, 140)} |")
+    out.extend(["", "`bayd_builds_total` appears only after the daemon has recorded a build."])
 
     out.extend([
         "",

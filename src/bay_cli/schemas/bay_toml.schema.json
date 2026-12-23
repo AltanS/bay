@@ -9,11 +9,11 @@
   "properties": {
     "name": { "$ref": "#/$defs/name", "description": "Unique project slug (lowercase letters, digits, hyphens)." },
     "fleet": { "$ref": "#/$defs/name", "description": "Target fleet name resolved from ~/.config/bay/fleets/<name>." },
-    "publish": { "type": "boolean", "description": "Expose project config in public metadata." },
+    "publish": { "type": "boolean", "description": "Let other projects in the same fleet depend on this project through needs." },
     "image": { "$ref": "#/$defs/image", "description": "Container image reference (mutually exclusive with [build])." },
     "port": { "$ref": "#/$defs/port", "description": "Container listen port (required for public/tailnet access or expose)." },
-    "command": { "$ref": "#/$defs/command", "description": "Override container entrypoint command (string split like exec, or argv array)." },
-    "release": { "$ref": "#/$defs/run_command", "description": "Pre-swap release command run via /bin/sh -c before traffic shifts." },
+    "command": { "$ref": "#/$defs/command", "description": "Replace the image CMD. A string only: split into words like a shell does, but no shell runs it." },
+    "release": { "$ref": "#/$defs/run_command", "description": "Command run once before traffic moves. A string runs via /bin/sh -c; a list keeps the image ENTRYPOINT." },
     "health": { "$ref": "#/$defs/health", "description": "HTTP healthcheck path or \"none\" (required when access.password is set)." },
     "replicas": { "$ref": "#/$defs/replicas", "description": "Container replica count." },
     "memory": { "$ref": "#/$defs/size", "description": "Container memory cap (enforces mem_limit == memswap_limit, no container swap)." },
@@ -24,10 +24,10 @@
     "zero_downtime": { "type": "boolean", "description": "Enable canary swap: start new container and pass healthcheck before stopping old." },
     "logs": { "$ref": "#/$defs/logs", "description": "Box-side cursor log archival retention (e.g. 30d, 12w, or \"off\")." },
     "logs_max_size": { "$ref": "#/$defs/size", "description": "Max total disk budget for archived logs." },
-    "log_rotation": { "$ref": "#/$defs/log_rotation", "description": "Docker json-file driver rotation override, or false for daemon default." },
-    "expose": { "$ref": "#/$defs/expose", "description": "Publish container port on box interface (tailnet/gateway, localhost, or host)." },
+    "log_rotation": { "$ref": "#/$defs/log_rotation", "description": "Docker json-file driver rotation override: max_size and max_file." },
+    "expose": { "$ref": "#/$defs/expose", "description": "Publish the container port on the box: loopback or tailnet." },
     "secrets": { "$ref": "#/$defs/secrets", "description": "Secret env var names resolved from the fleet secrets store." },
-    "needs": { "$ref": "#/$defs/needs", "description": "Dependencies on fleet resources or other boxes' services." },
+    "needs": { "$ref": "#/$defs/needs", "description": "Dependencies on fleet resources or on projects with publish = true." },
     "build": { "$ref": "#/$defs/build", "description": "Source build config (mutually exclusive with image)." },
     "env": { "$ref": "#/$defs/env", "description": "Non-secret environment variables." },
     "fleet_secrets": { "$ref": "#/$defs/fleet_secrets", "description": "Map container env vars to shared fleet secret keys." },
@@ -38,7 +38,7 @@
       "x-messages": { "required": "is required; choose public, tailnet or internal" }
     },
     "mounts": { "$ref": "#/$defs/mounts", "description": "Named volumes and read-only config file mounts." },
-    "backup": { "$ref": "#/$defs/backup", "description": "Volume or database backup schedule and retention." },
+    "backup": { "$ref": "#/$defs/backup", "description": "Backup hour and retention for mounted volumes and service database backups (not fleet [resources.*] databases)." },
     "jobs": {
       "type": "array",
       "description": "Scheduled container jobs run as systemd timers.",
@@ -580,7 +580,7 @@
         "env": { "$ref": "#/$defs/env", "description": "Non-secret environment variables." },
         "secrets": { "$ref": "#/$defs/secrets", "description": "Secret env var names from the fleet secrets store." },
         "fleet_secrets": { "$ref": "#/$defs/fleet_secrets", "description": "Mapped shared fleet secret keys." },
-        "needs": { "$ref": "#/$defs/needs", "description": "Dependencies on fleet resources or other boxes' targets." },
+        "needs": { "$ref": "#/$defs/needs", "description": "Dependencies on fleet resources or on projects with publish = true." },
         "backup": { "$ref": "#/$defs/service_backup", "description": "Database backup & optional Postgres WAL PITR config." }
       },
       "allOf": [
@@ -628,7 +628,7 @@
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/domain" }
         },
-        "redirect": { "type": "boolean", "description": "Reserved for HTTP 308 alias redirects (currently rejected by compiler)." },
+        "redirect": { "type": "boolean", "description": "HTTP 308 redirect of aliases, not deployed yet: with aliases, true or unset is blocked unless --allow-unsupported. false serves the aliases." },
         "branch": {
           "type": "string",
           "description": "Git branch tracked by webhook builds for this environment.",
@@ -649,7 +649,7 @@
         "update": { "$ref": "#/$defs/update", "description": "Per-env update policy override." },
         "zero_downtime": { "type": "boolean", "description": "Per-env canary swap override." },
         "logs": { "$ref": "#/$defs/logs", "description": "Per-env log retention override." },
-        "secrets": { "$ref": "#/$defs/secrets", "description": "Additional secret names for this environment." },
+        "secrets": { "$ref": "#/$defs/secrets", "description": "Secret env var names for this environment. Replaces the top-level secrets list." },
         "env": { "$ref": "#/$defs/env", "description": "Per-env non-secret env overrides." },
         "access": { "$ref": "#/$defs/access", "description": "Per-env access override." },
         "build": {

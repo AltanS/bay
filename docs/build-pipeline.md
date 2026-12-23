@@ -33,7 +33,7 @@ Operator-facing reference for image delivery strategies (`registry`, `remote`, `
 | `remote` | Dedicated builder box builds & pushes to private Zot registry, then fans out pull signals over the tailnet. | Multi-box fleets that want `git push` deploys without burdening production app boxes. |
 | `local` | Target box builds locally on `git push` or `bay up`. | Single-box fleets with spare RAM/CPU. |
 
-*(Note: `bayd` exposes `POST /v1/webhook/github` in [`src/bayd/builder.py`](../src/bayd/builder.py), but `bayd.__main__` does not yet wire a live buildx runner; live push webhooks run through `bay-webhook` in `roles/git_deploy`.)*
+*(Note: `bayd` exposes `POST /v1/webhook/github` in [`src/bayd/server.py`](../src/bayd/server.py), which delegates to [`src/bayd/builder.py`](../src/bayd/builder.py), but `bayd.__main__` does not yet wire a live buildx runner; live push webhooks run through `bay-webhook` in `roles/git_deploy`.)*
 
 ## Trigger File Format
 
@@ -51,11 +51,11 @@ Trigger files live at `/opt/<stack>/triggers/<service>.trigger` and define the c
 - **Alias fan-out triggers (dedup path):**
   - Line 1 only (`<corr_id>`), written atomically (`printf` + `mv -f`) by a primary service's `rebuild.sh` after its build completes.
   - Alias runs retag locally from the primary's image rather than pulling from the registry.
-- **Legacy v1 & log correlation markers:**
+- **Single-line triggers & log correlation markers:**
 
 | Trigger / Marker | Cause | Meaning & caveat |
 |---|---|---|
-| Single line `pull` / empty file | Legacy v1 trigger | Accepted by `rebuild.sh`; logs correlation ID as `[unknown]`. |
+| Single line `pull` / empty file | Trigger with no correlation ID | Accepted by `rebuild.sh`; logs correlation ID as `[unknown]`. |
 | `[unknown]` in logs | Zero-byte `touch` trigger | Manual `touch` or outdated external script instead of `printf` + `mv`. |
 | `manual-<epoch>` in logs | No trigger file present | Manual `systemctl start bay-build@<svc>.service`, or host reboot after a clean failure consumed the trigger (known limitation: original `CORR_ID` is lost; on reboot-after-hang, the trigger file and `CORR_ID` survive). |
 
@@ -86,7 +86,7 @@ Every build is tagged `<image>:<commit12>` (`git rev-parse --short=12`) with lab
    - `_hold_build` logs `HOLD <svc> at <commit>: <reason>`, emits `build.held` (`warn`), keeps only `:<commit12>`, leaves `:latest` and the container untouched, neither increments nor resets the circuit breaker, sends no pull signal, and exits `0`.
 3. **Promote, `bay_reconcile.swap` delegation & receipt stamp:**
    - When allowed to deploy, `_promote_latest` rotates old `:latest` to `:previous` (unless `:latest` already points to the target image, preserving the last known-good image for rollback) and moves `:latest` to `:<commit12>`.
-   - Container replacement is delegated to [`python3 -m bay_reconcile.swap`](../src/bay_reconcile/swap.py) using `.reconcile-specs/<svc>.json` (`--image`, `--canary-timeout`, `--stop-timeout`, `--release-timeout`, and optional `--log-flush-*`). This runs canary overlap when `zero_downtime = true` or rename-to-rollback recreate when `false`, preserving 100% of the deploy spec (`cap_drop`, `read_only`, `user`, `entrypoint`, `healthcheck`, `log_rotation`, `tmpfs`) without duplicating secrets into `rebuild.sh` (`_run_container` remains only as a pre-M114 fallback).
+   - Container replacement is delegated to [`python3 -m bay_reconcile.swap`](../src/bay_reconcile/swap.py) using `.reconcile-specs/<svc>.json` (`--image`, `--canary-timeout`, `--stop-timeout`, `--release-timeout`, and optional `--log-flush-*`). This runs canary overlap when `zero_downtime = true` or rename-to-rollback recreate when `false` (`swap.py` also forces the recreate when `ports` is non-empty or `network_mode = "host"`), preserving 100% of the deploy spec (`cap_drop`, `read_only`, `user`, `entrypoint`, `healthcheck`, `log_rotation`, `tmpfs`) without duplicating secrets into `rebuild.sh` (`_run_container` is only the fallback when the box has no spec file or no shipped `bay_reconcile`).
    - After swap, `rebuild.sh` stamps `commit` and `image` into the box receipt via `python3 -m bay_reconcile.receipt stamp` ([deploy-receipt.md](deploy-receipt.md)), preserving `com.bay.config-hash` so the next `bay up` plans a no-op.
 4. **Pull path (`POST /webhook/pull-image`):**
    - App boxes evaluate `track` and `frozen` from their own compiled config (the build server may be behind).
@@ -272,7 +272,7 @@ ssh bay-admin@203.0.113.12 "sudo -u bay ls -la /opt/<stack>/triggers/"
 ### Split-entrypoint Zot 404 or 60s push timeout
 - With `traefik_split_entrypoints: true`, Zot binds `websecure,websecure_tailnet` (`zot_entrypoints`) and pins `zot_domain` via `zot_tailnet_pin_ip` (`/etc/hosts`).
 - Diagnostic on control host: `getent hosts <zot_domain>` must return the tailnet IP, and `curl --resolve <zot_domain>:443:<tailnet-ip> https://<zot_domain>/v2/` must return `200`/`401` (not `404`).
-- `502` / `i/o timeout` at 60s on large layers: raise `zot_http_read_timeout` / `zot_http_write_timeout` (default `30m`) and `traefik_tailnet_read_timeout` / `traefik_public_read_timeout` (see [`roles/zot/defaults/main.yml`](../roles/zot/defaults/main.yml) and [`roles/traefik/defaults/main.yml`](../roles/traefik/defaults/main.yml)).
+- `502` / `i/o timeout` at 60s on large layers: raise `zot_http_read_timeout` / `zot_http_write_timeout` (default `30m`) and `traefik_tailnet_read_timeout` / `traefik_public_read_timeout` (the latter defaults to `""`, unset; see [`roles/zot/defaults/main.yml`](../roles/zot/defaults/main.yml) and [`roles/traefik/defaults/main.yml`](../roles/traefik/defaults/main.yml)).
 
 ## Remote Build Strategy & `image-map.json`
 
@@ -324,3 +324,5 @@ To offload heavy `docker buildx` compiles from a small build box to a tailnet wo
    ```
 2. Configure GC on the remote host in `buildkitd.toml` (`[worker.oci] gc = true`, `gckeepstorage = "20GB"`), since Bay's cron prune touches only local builders.
 3. Add a directional Headscale ACL rule allowing the build box (`src`) to reach `<remote-tailnet-ip>:1234`, and set `git_deploy_remote_builder_endpoint` + client certs in vault. Large image pushes to Zot may require raising `traefik_public_read_timeout` / `zot_http_read_timeout`.
+
+If the remote builder does not answer the probe before a build, the build uses the local builder with no alert: the log shows only the `select-builder:` reason and `builder=<name>`. If the remote builder is lost during a build, the log shows `Remote builder <name> lost mid-build; retrying once on <local>` and Bay sends `build.remote_fallback`.

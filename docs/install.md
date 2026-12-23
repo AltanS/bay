@@ -34,7 +34,7 @@ git clone https://github.com/AltanS/bay ~/.local/share/bay/framework
 ~/.local/share/bay/framework/bootstrap.sh
 ```
 
-Or install directly via `curl -fsSL https://raw.githubusercontent.com/AltanS/bay/main/bootstrap.sh | bash` (pass `--version v3.4.1` for a fixed tag or `--edge` for `main`; override locations with `BAY_FRAMEWORK_DIR`, `XDG_DATA_HOME`, or `BAY_REPO` — see [`bootstrap.sh`](../bootstrap.sh)).
+Or install directly via `curl -fsSL https://raw.githubusercontent.com/AltanS/bay/main/bootstrap.sh | bash` (pass `--version <tag>`, for example `vX.Y.Z`, for a fixed tag or `--edge` for `main`; override locations with `BAY_FRAMEWORK_DIR`, `XDG_DATA_HOME`, or `BAY_REPO` — see [`bootstrap.sh`](../bootstrap.sh)).
 
 This is the whole install. It is safe to run again. `bootstrap.sh` does three things:
 
@@ -55,13 +55,13 @@ run `bay self update` or `make install` before the first `bay provision`: both f
 
 If your shell cannot find `bay`, run `uv tool update-shell` and open a new shell.
 
-For a fixed release, run `bay self update --to v3.4.1` after the install (an interactive `bootstrap.sh` clone checks out the latest release tag automatically unless `--edge` is passed). A fleet with `format = 2` in `bay.fleet.toml` needs Bay 2.1 or newer. Run `bay self update` on every machine that uses such a fleet.
+For a fixed release, run `bay self update --to <tag>` after the install (an interactive `bootstrap.sh` clone checks out the latest release tag automatically unless `--edge` is passed). A CLI refuses a fleet `format` newer than it knows, so run `bay self update` on every machine that uses the fleet.
 
 ## Update
 
 ```bash
 bay self update              # newest release
-bay self update --to v3.4.1  # one given tag
+bay self update --to <tag>   # one given tag (vX.Y.Z)
 bay self version             # what is installed, and where
 ```
 
@@ -216,7 +216,7 @@ builds it again; the repo cache is cloned again on the next plan.
 These commands belong to Bay v3 and are optional:
 
 - `bay dev [--write-compose] [--out-dir <dir>]` compiles `./bay.toml` into `compose.bay-dev.yml` + `.env.bay-dev` (`BAY_DEV=1`, auto `postgres`/`redis` from `needs`, `--profile release` for release commands). Without `--write-compose`, Compose YAML prints to stdout ([`src/bay_cli/v3_dev.py`](../src/bay_cli/v3_dev.py)).
-- `bay preview up <pr_number> [--project <p>] [--image <img>] [--domain <d>] [--ttl-hours 72] [--apply]` and `bay preview down <pr_number> [--project <p>] [--domain <d>] [--apply]` generate an isolated `pr-<n>.preview.<domain>` manifest (dry-run unless `--apply` is passed; see `bay preview --help`).
+- `bay preview up <pr_number> --project <p> --image <img> --domain <d> [--ttl-hours 72] [--apply]` and `bay preview down <pr_number> --project <p> [--domain <d>] [--apply]` generate an isolated `pr-<n>.preview.<domain>` manifest (dry-run unless `--apply` is passed; see `bay preview --help`).
 - `bay mcp` runs a stdio JSON-RPC 2.0 MCP server exposing 7 read-only & `PolicySpec`-gated SRE tools (full generated tool reference in [reference-v3.md](reference-v3.md)).
 
 See [architecture.md](architecture.md), [v3-migration.md](v3-migration.md), and [reference-v3.md](reference-v3.md).

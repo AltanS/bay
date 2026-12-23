@@ -36,7 +36,7 @@ Every alert has a stable ID and severity in `alerts/registry.yml` (`bay alerts l
 bay alerts list                 # every alert, and who currently gets it
 bay alerts doctor               # duplicate targets, dead config, live mutes
 bay alerts disable 'log.*' --for 24h
-bay alerts test deploy.failed   # dry run: where would this land?
+bay alerts test deploy.failed   # dry run only: where would this land? (--live is not implemented)
 ```
 
 ## Recipients
@@ -156,6 +156,7 @@ sudo test -s /etc/bay/alert.env && echo present || echo MISSING
   bay deploy production --tags alert_policy
   bay provision production --tags alert_policy   # for provision-only probes
   ```
+  The expiry is one shared value, `alert_policy_mute_until`: each `disable --for` sets it again for all IDs that are in the mute list. `disable` also adds the IDs to `alerts_disabled`, which a full deploy writes into recipient routing. The expiry does not undo that, so run `bay alerts enable <id>` after the window.
 - **Global opt-in (`alerts_enabled`):** overrides both `enabled_by_default` and a recipient's `min_level`.
 
 Precedence when an ID appears in multiple places:
@@ -287,7 +288,7 @@ Jinja resolves each recipient's `min_level` against `alerts/registry.yml` and re
 
 ## Guarantees
 
-- **Fail-open:** Delivery failures are swallowed (and logged to `${stack_dir}/state/telegram-failures.log` when `BAY_ALERT_FAILURE_LOG` is set).
+- **Fail-open:** Delivery failures are swallowed (and logged to `${stack_dir}/state/telegram-failures.log` when `BAY_ALERT_FAILURE_LOG` is set). `bay-webhook` writes its delivery failures to the same file, through `TELEGRAM_FAILURES_LOG=/state/telegram-failures.log`.
 - **Off by default & no container churn:** Unconfigured recipients produce zero outbound calls and add no `BAY_ALERT_ROUTING` / `BAY_RC_*` entries to `bay-webhook.env`.
 - **Untrusted text escaped:** Build log tails pass through `bay_html_escape` before HTML formatting.
 
@@ -329,6 +330,6 @@ bay alerts test <alert.id>
 - **Nothing arrives:** Check URL/token values and lowercase vault keys, check `bay alerts list` for `min_level`, and inspect `journalctl -u <unit>` for `alert <id> failed` (or `${stack_dir}/state/telegram-failures.log`).
 - **One alert never arrives, others do:** Likely below `min_level` or muted; run `bay alerts test <id>`.
 - **Disk, outbound, pending-reboot, or cert alerts missing:** Run `bay provision <env> --tags outbound_monitor` (`outbound_monitor` is not in `deploy.yml`).
-- **Alerts arrive twice:** Legacy `alert_webhook_url` is still set alongside an explicit recipient (`bay validate` and `bay alerts doctor` flag this).
+- **Alerts arrive twice:** Legacy `alert_webhook_url` is still set alongside an explicit recipient (`bay validate` flags this; `bay alerts doctor` checks only the explicit recipients).
 - **Muted alert still firing:** Its `--for` TTL expired, or `--tags alert_policy` was not applied to `provision.yml`/`deploy.yml`.
 - **Alerts are truncated:** Raise `alert_webhook_max_chars` within your sink's payload limit.

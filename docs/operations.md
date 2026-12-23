@@ -50,9 +50,9 @@ Run `bay deploy production -- --check --diff` before any rig change, and verify 
 Never run `apt upgrade` by hand on a Bay box. Use:
 
 ```bash
-bay host upgrade production --box eu              # safe dist-upgrade + firewall check
-bay host upgrade production --box eu --reboot     # reboot when kernel/libs require it
-bay host upgrade production --box eu -- --check   # dry run
+bay host upgrade production --box alpha              # safe dist-upgrade + firewall check
+bay host upgrade production --box alpha --reboot     # reboot when kernel/libs require it
+bay host upgrade production --box alpha -- --check   # dry run
 ```
 
 What `bay host upgrade` guarantees:
@@ -68,7 +68,7 @@ Enable `debug_agent_enabled: true` in `group_vars/all/security.yml` (`debug_agen
 
 **Security boundaries & gotchas:**
 
-- **Keep `debug_agent_docker_access: false` (the default):** Adding `debugbot` to the `docker` group makes it root-equivalent (bind-mounting `/` reads everything, including secrets). Setting `false` also actively removes stale `docker` membership via `gpasswd -d` on hosts provisioned by older Bay versions.
+- **Keep `debug_agent_docker_access: false` (the default):** Adding `debugbot` to the `docker` group makes it root-equivalent (bind-mounting `/` reads everything, including secrets). Setting `false` also actively removes any existing `docker` group membership via `gpasswd -d`.
 - **Wrappers only in sudoers:** Never add bare binaries like `/usr/bin/cat` to `debug_agent_sudoers_commands` (sudoers matches commands, not arguments). Both `bay-journal` and `bay-systemctl-ro` force `--no-pager` because `less` accepts `!sh`.
 - **Inspect vs logs:** `bay-docker-ro inspect` enforces a format allowlist that excludes `.Config.Env`/`.Config.Cmd`, but any secret an app logs to stdout/stderr is still visible via `sudo bay-docker-ro logs`. Always call wrappers via `sudo` (e.g. `sudo bay-docker-ro ps`, `sudo bay-docker-ro logs --tail 50 <name>`, `sudo bay-journal -u docker -n 100`).
 - **Optional Claude Code `PreToolUse` hook:** Copy [`files/hooks/validate-ssh.sh`](../files/hooks/validate-ssh.sh) into `.claude/hooks/` and register it on the `Bash` tool in `.claude/settings.json` to keep local agents from reaching for `root@` or chaining shell commands around `ssh`. Treat the hook as a convenience guard, not a security boundary — sshd `AllowGroups`, account privileges, and sudoers are the real boundary.

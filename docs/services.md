@@ -107,7 +107,7 @@ Build strategies (`local`, `remote`, `registry`), `build.paths` (`include`/`excl
 Key runtime contract ([`roles/git_deploy/files/webhook/app.py`](../roles/git_deploy/files/webhook/app.py)):
 
 - **Webhook URL:** `POST https://<webhook_domain>/webhook/<service>` with HMAC-SHA256 via `webhook.secret` (never bare `/webhook`).
-- **Remote builds (shipped):** `strategy: remote` builds and pushes on `build_server`, then fans out `POST /webhook/pull-image` (plus `X-Bay-Pull-Signal: 1`) over the tailnet so target boxes pull and swap via [`bay_reconcile.swap`](../src/bay_reconcile/swap.py).
+- **Remote builds:** `strategy: remote` builds and pushes on `build_server`, then fans out `POST /webhook/pull-image` (plus `X-Bay-Pull-Signal: 1`) over the tailnet so target boxes pull and swap via [`bay_reconcile.swap`](../src/bay_reconcile/swap.py).
 - **Private repos:** Use `build.token: "{{ secrets.KEY_NAME }}"` (from `repo_tokens` in `bay.fleet.toml`); `rebuild.sh` converts SSH URLs to HTTPS on the build host. Validate scopes with `bay validate --check-token-scope`.
 
 ## Config Files, Access, Env & Updates
@@ -170,7 +170,7 @@ accessories:
   | `LINKS_<TARGET>_URL` | `http://100.64.0.3:5432` | Full connection URL |
 
   - **Same-region `links:` are rejected** — same-stack containers share the `services` Docker network (`depends_on` + container DNS).
-  - **Explicit exposure required (v0.84.0+):** `links:` does **not** rewrite accessory `127.0.0.1:` ports to `0.0.0.0:`. Targets must declare `expose: tailnet` (accessories) or `ports.expose: tailnet` (services); `bay validate` rejects missing exposure. Because `expose: tailnet` bypasses Traefik (no TLS or IPAllowList), use [tailnet-ingress.md](tailnet-ingress.md) when HTTPS is needed.
+  - **Explicit exposure required:** `links:` does **not** rewrite accessory `127.0.0.1:` ports to `0.0.0.0:`. Targets must declare `expose: tailnet` (accessories) or `ports.expose: tailnet` (services); `bay validate` rejects missing exposure. Because `expose: tailnet` bypasses Traefik (no TLS or IPAllowList), use [tailnet-ingress.md](tailnet-ingress.md) when HTTPS is needed.
 
 ## Runtime & Template Gotchas
 

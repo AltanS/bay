@@ -51,8 +51,8 @@ mode = "public"                # public | tailnet | internal
                                # public   = internet, HTTPS via Let's Encrypt
                                # tailnet  = only devices on the fleet VPN (compiles to `access: vpn`)
                                # internal = no route; reachable only by containers that need it
-open   = ["/webhooks"]         # paths opened to public; bypass mode AND password
-locked = ["/admin"]            # paths locked to the tailnet
+open   = ["/webhooks"]         # paths opened to public; bypass mode AND password; a plain prefix
+locked = ["/admin"]            # paths locked to the tailnet; a plain prefix, so it also covers /administrator
 # A locked path also needs the password when [access.password] is set. An open path stays open in every environment.
 [access.limits]                # per source IP; default = fleet setting
 rate = "100/s"
@@ -61,14 +61,14 @@ concurrent = 100
 [access.password]              # HTTP basic auth on everything not in `open`; passwords are secrets PASSWORD_<USER>
 users = ["admin"]
 realm = "Staff only"
-[access.identity]              # valid in any mode; set only on requests from the tailnet, stripped on all others
+[access.identity]              # public or tailnet mode (not internal); validated, not deployed yet
 header = "X-Tailnet-Device"
 
 # ── Data ───────────────────────────────────────────────────
 [[mounts]]                     # exactly one of volume / from
 path = "/app/data"             # inside the container
 volume = "data"                # bay-managed named volume; backed up; survives recreation
-owner = "472:472"              # without it Bay does not change the owner (since 2.26.0)
+owner = "472:472"              # without it Bay does not change the owner
 [[mounts]]
 path = "/app/cache"
 volume = "cache"
@@ -78,7 +78,7 @@ path = "/etc/app/config.yaml"
 from = "deploy/config.yaml"    # file or directory beside this bay.toml, read-only; a change recreates the container
 mode = "0644"                  # default 0600
 
-[backup]                       # managed mounts with backup = true (databases follow the fleet policy)
+[backup]                       # mounts with backup = true and service database backups; not fleet [resources.*]
 keep = "30d"                   # default fleet setting
 hour = 3                       # UTC; default fleet setting
 
@@ -87,7 +87,7 @@ hour = 3                       # UTC; default fleet setting
 name = "cleanup"
 schedule = "0 2 * * *"         # UTC cron
 command = "node dist/cleanup.js"   # a string runs as /bin/sh -c; a list such as ["bin/run", "cleanup"] keeps the image ENTRYPOINT
-memory = "256m"                # default none; the job is a one-shot container <name>-job-cleanup
+memory = "256m"                # default: the main container's cap; the job is a one-shot container <name>-job-cleanup
 timeout = 600                  # seconds a run may take; default 3600
 
 # ── Extra services ─────────────────────────────────────────
@@ -96,8 +96,9 @@ timeout = 600                  # seconds a run may take; default 3600
 # Own: command, port, health, memory, replicas, zero_downtime, update, logs, access, mounts, env, secrets, needs, image/[build].
 # No `domain` and no `path` = internal. Routed services default to the project mode.
 # Password and limits are never inherited.
-# Siblings reach each other at http://<service>:<port>. Every service with a port gets <SERVICE>_URL (WEB_URL for the main
-# container) in every other service of the same environment, except services with inherit = false, which get none.
+# Containers are named <name>-<service> (<name>-<env>-<service> outside the primary env). Read the injected URLs: every
+# service with a port gets <SERVICE>_URL (WEB_URL for the main container) in every other service of the same environment,
+# except services with inherit = false, which get none.
 [services.worker]
 command = "node dist/worker.js"
 memory = "256m"

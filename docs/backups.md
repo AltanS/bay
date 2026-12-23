@@ -324,13 +324,15 @@ Safety features:
 
 `--into live` restores into the running database and always requires `--yes-stop-clients` (even if no client container runs on the host):
 
-1. **Stop clients:** Stops dependent client containers on the restore host (other containers of the project, or services bound to that database) and restarts them on completion or failure.
-2. **Check active sessions:** Queries `pg_stat_activity` (`backend_type = 'client backend'`). Any remaining external connection aborts the restore unless `--terminate-connections` is passed to run `pg_terminate_backend`.
-3. **Pre-restore backup & lock:** Takes a `pre-restore` snapshot, then holds `<backup_lock_dir>/restore-<target>.lock` (blocking `docker system prune -af`, deploys, and webhook rebuilds; locks older than 12 hours are ignored). Do not run `bay host upgrade` during a live restore, because upgrading the `nftables` or `docker` OS package restarts Docker (routine `bay provision` / `bay deploy --rig` nftables reloads are atomic via `nft -f` and do not restart Docker, but avoid mutating the host while restoring).
-4. **Restore & verify:** Runs with `PGOPTIONS=-c lock_timeout=30s` (`restore_lock_timeout`):
+1. **Lock:** Holds `<backup_lock_dir>/restore-<target>.lock` (blocking `docker system prune -af`, deploys, and webhook rebuilds; locks older than 12 hours are ignored). Do not run `bay host upgrade` during a live restore, because upgrading the `nftables` or `docker` OS package restarts Docker (routine `bay provision` / `bay deploy --rig` nftables reloads are atomic via `nft -f` and do not restart Docker, but avoid mutating the host while restoring).
+2. **Stop clients:** Stops dependent client containers on the restore host (other containers of the project, or services bound to that database).
+3. **Check active sessions:** Queries `pg_stat_activity` (`backend_type = 'client backend'`). Any remaining external connection aborts the restore unless `--terminate-connections` is passed to run `pg_terminate_backend`.
+4. **Pre-restore backup:** Takes a `pre-restore` snapshot.
+5. **Restore & verify:** Runs with `PGOPTIONS=-c lock_timeout=30s` (`restore_lock_timeout`):
    - **custom:** `pg_restore --clean --if-exists --single-transaction --exit-on-error`. Drops/recreates objects from the dump in one transaction, but objects created by *later* migrations stay behind while the migrations table reverts — verify the schema or test in scratch first.
    - **plain:** `psql` with `ON_ERROR_STOP` and `--single-transaction`. Because plain dumps have no `DROP` statements, restore into a database without the existing objects.
    - Verifies that tables exist after the restore completes.
+6. **Restart & unlock:** Starts the stopped clients and removes the lock, also when an earlier step failed.
 
 Every restic restore call runs as root with `--no-cache` so it never changes ownership in the backup user's cache.
 
@@ -356,8 +358,8 @@ Run off-peak on large databases (the repeatable-read snapshot holds back vacuum 
 ## Monitoring
 
 - **Alerts:** Failures, size warnings, freshness, and PITR alerts route through [alerting.md](alerting.md).
-- **Freshness (`bay-backup-freshness.timer`, every 6h):** Reads local `targets.json`, `<backup_status_dir>/<target>.json`, and systemd timers (no restic/S3 calls). Sends `backup.missing` or `backup.stale` (`backup_freshness_repeat_hours`, `24`h) and cleans up expired `bay-restore-test-*` containers.
-- **`bay backup status`:** Compares compiled targets against host state via [`backup-status.yml`](../backup-status.yml). Exit codes: `0` ok, `1` missing, `2` stale, `3` unreachable host, `4` `restore_failed` or `restore_unverified` (cleared by a passing `restore-test`). Supports `--json` and `--deep` (lists snapshots).
+- **Freshness (`bay-backup-freshness.timer`, every 6h):** Reads local `targets.json`, `<backup_status_dir>/<target>.json`, and systemd timers (no restic/S3 calls). Sends `backup.missing` or `backup.stale` (`backup_freshness_repeat_hours`, `24`h) and cleans up expired `bay-restore-test-*` containers and volumes.
+- **`bay backup status`:** Compares compiled targets against host state via [`backup-status.yml`](../backup-status.yml). Exit codes: `0` ok, `1` missing, `2` stale, `3` unreachable host, `4` `restore_failed` or `restore_unverified` (cleared by a passing `restore-test`). When several apply, the first in the order `1`, `2`, `3`, `4` wins. The rows can also show `new`, `no_record`, `extra` or `disabled`, which do not change the exit code. Supports `--json` and `--deep` (lists snapshots).
 - **Manual triggers & logs:** `bay backup list <target>`, `bay backup run [<target>]` (starts `bay-backup@<target>.service`), `journalctl -u bay-backup@<name>`, `systemctl list-timers 'bay-backup@*'`.
 
 ## Repository layout

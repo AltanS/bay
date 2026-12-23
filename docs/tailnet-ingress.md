@@ -9,12 +9,12 @@ Trusted HTTPS for tailnet-only services on **self-hosted Headscale** — includi
 - [Architecture](#architecture)
   - [Which routers bind the tailnet listener](#which-routers-bind-the-tailnet-listener)
   - [Tailnet-only names (`tailnet_hosts`)](#tailnet-only-names-tailnet_hosts)
-- [Routes in bay.fleet.toml (2.1)](#routes-in-bayfleettoml-21)
+- [Routes in bay.fleet.toml](#routes-in-bayfleettoml)
   - [Before the first route: the ingress box prerequisites](#before-the-first-route-the-ingress-box-prerequisites)
   - [The route keys](#the-route-keys)
   - [The verbs](#the-verbs)
   - [Add a route, in order](#add-a-route-in-order)
-  - [Before 2.1: the hand-written `tailnet_proxies` file](#before-21-the-hand-written-tailnet_proxies-file)
+  - [Migrating legacy tailnet_proxies.yml](#migrating-legacy-tailnet_proxiesyml)
 - [Who may enrol: the OIDC allowlist](#who-may-enrol-the-oidc-allowlist)
 - [`expose: host` and the missing DOCKER-USER chain](#expose-host-and-the-missing-docker-user-chain)
   - [Host-routing backends (e.g. `tailscale serve`)](#host-routing-backends-eg-tailscale-serve)
@@ -109,9 +109,9 @@ On a split host, tailnet clients resolve split-DNS names to the tailnet address 
 
 **Rollout order:** `bay up` (which deploys only the boxes it needs) and `bay deploy --tags deploy_stack` render Traefik config, recreate containers with `websecure_tailnet` labels, and restart Traefik as an explicit task (not a handler, avoiding the ~20s mid-deploy 404 window when `log_archive` flushed handlers early). Never enable `traefik_split_entrypoints` with `--tags traefik` alone on a host serving split names.
 
-## Routes in bay.fleet.toml (2.1)
+## Routes in bay.fleet.toml
 
-Since 2.1, routes live in `bay.fleet.toml` under `[tailnet.routes.<name>]` and are managed with `bay route add|ls|rm|import` and `bay show --routes` (schema: [`../src/bay_cli/schemas/bay_fleet.schema.json`](../src/bay_cli/schemas/bay_fleet.schema.json), CLI: [`../src/bay_cli/commands/route_cmd.py`](../src/bay_cli/commands/route_cmd.py)):
+Routes live in `bay.fleet.toml` under `[tailnet.routes.<name>]` and are managed with `bay route add|ls|rm|import` and `bay show --routes` (schema: [`../src/bay_cli/schemas/bay_fleet.schema.json`](../src/bay_cli/schemas/bay_fleet.schema.json), CLI: [`../src/bay_cli/commands/route_cmd.py`](../src/bay_cli/commands/route_cmd.py)):
 
 ```toml
 [tailnet]
@@ -152,14 +152,14 @@ aliases = []
 | Key | Required | Compiles to | Meaning |
 |---|---|---|---|
 | `domain` | yes | `domains[0]` | Single label under `cert_domain` |
-| `upstream` | yes | `upstream` | `http(s)://<host>:<port>` (port required; tailnet IP `100.64.0.0/10`, single label, `.tailnet.internal`, or `.ts.net`; no `localhost`/loopback) |
+| `upstream` | yes | `upstream` | `http(s)://<host>:<port>` (scheme, host and port only; port required; tailnet IP `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, single label, `.tailnet.internal`, or `.ts.net`; no `localhost`/loopback) |
 | `host` | no | `pass_host_header: false` (`upstream`) | `client` (default) or `upstream` (for `tailscale serve`) |
 | `identity` | no | `identity_inject: true` | Inject `X-Tailnet-Device` on this route |
 | `aliases` | no | `domains[1:]` | Extra hostnames served identically (no redirect) |
 | `entrypoint` | no | `entrypoint` | Custom Traefik entrypoint |
 
-**Upstream host forms:** `bay compile` accepts exactly three forms (refusing `localhost`, loopback, and any other host):
-- a tailnet IP in `100.64.0.0/10` (e.g. `100.64.0.42`);
+**Upstream host forms:** An upstream is scheme, host and port only: no user, path, query or fragment. `bay compile` accepts exactly three host forms (refusing `localhost`, loopback, and any other host):
+- a tailnet IP in `100.64.0.0/10` (e.g. `100.64.0.42`) or `fd7a:115c:a1e0::/48`;
 - a single label (e.g. `laptop`);
 - a name under `.tailnet.internal` or `.ts.net`.
 
@@ -212,7 +212,7 @@ Run from the fleet dir or pass `--fleet <path>`:
 
 **Ingress box and Headscale host:** Co-locate `ingress_box` with the Headscale control host (`access_gateway: headscale`, and when `headscale_control_region` is set, the ingress box's resolved region must equal it — `bay validate` checks this). If Headscale lives in a separate box env, deploy `--tags headscale` against that env explicitly.
 
-### Before 2.1: the hand-written `tailnet_proxies` file
+### Migrating legacy tailnet_proxies.yml
 
 Migrate legacy `group_vars/all/tailnet_proxies.yml` once (rendered dynamic config and split-DNS bytes stay identical):
 
@@ -291,7 +291,7 @@ A `502` is therefore a useful milestone when adding a route: it proves split-DNS
 
 ## The Headscale admin API is closed
 
-Traefik mounts a priority-1000 router (above the main Headscale router, and bound to `websecure_tailnet` under `traefik_split_entrypoints`) on `headscale_domain` for `/api` and `/swagger`, routed through `public-chain` and `headscale-admin-allow` (`headscale_admin_api_allowed_ips`, defaulting to `["127.0.0.1/32", "::1/128"]`). Every internet client and tailnet node — including tenant nodes — gets `403` unless listed (or `headscale_admin_api_public: true`; before 2.20.0 it used `vpn-chain`, exposing the admin API to any tailnet node holding an API key).
+Traefik mounts a priority-1000 router (above the main Headscale router, and bound to `websecure_tailnet` under `traefik_split_entrypoints`) on `headscale_domain` for `/api` and `/swagger`, routed through `public-chain` and `headscale-admin-allow` (`headscale_admin_api_allowed_ips`, defaulting to `["127.0.0.1/32", "::1/128"]`). Every internet client and tailnet node — including tenant nodes — gets `403` unless listed (or `headscale_admin_api_public: true`).
 
 **Fail-safe:** The main Headscale router excludes `!PathPrefix(/api) && !PathPrefix(/swagger)`, so if the admin router is ever dropped, `/api` and `/swagger` return `404` and never fall through publicly. Deploy stops when `headscale_admin_api_allowed_ips` is empty or holds an invalid IP/CIDR. Tailscale protocol paths remain public on the main router — pinned against Headscale `0.29.8` in [`../tests/test_headscale_admin_api.py`](../tests/test_headscale_admin_api.py) (see [`../roles/headscale/defaults/main.yml`](../roles/headscale/defaults/main.yml)).
 

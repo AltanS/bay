@@ -85,7 +85,7 @@ Top-level JSON shape (`status_version`, `framework`, `fleet`, `boxes`) lives in 
 | `boxes[].receipt` | `boxes[].error` | Meaning |
 |---|---|---|
 | object | `null` | Box reported normally. |
-| `null` | `null` | Box answered SSH and has no receipt yet (not deployed since receipts shipped). |
+| `null` | `null` | Box answered SSH and has no receipt yet (no deploy has written one). |
 | `null` | string | Box unreadable (unreachable, permission denied, invalid JSON, or Ansible failure). |
 
 ## Missing-secret check

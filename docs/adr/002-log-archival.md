@@ -28,7 +28,7 @@ Per active service with `log_retention:` set:
 
 ```
 bay-logarchive@<svc>.timer     # OnCalendar=*:*:00  (every 60s; roles/log_archive/defaults/main.yml)
-bay-logarchive@<svc>.service   # ExecStart=/opt/<stack>/bin/archive-logs.sh <svc>
+bay-logarchive@<svc>.service   # ExecStart=/opt/<stack>/bin/archive-logs.sh <svc> /opt/<stack>
 ```
 
 Script flow per tick:
@@ -39,20 +39,20 @@ Script flow per tick:
 
 A separate daily timer at **00:00 UTC** (not 04:15) rotates `live.log` into `YYYY-MM-DD.log.gz` named after the UTC date it covers, writes `.sha256` sidecars, and enforces retention (`days:` and `max_total_size:`) with an alert-before-prune step.
 
-Permissions:
-- Dirs: `0750 bay:argo-logreaders`  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
-- Files: `0640 bay:argo-logreaders`  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
-- `mode: sensitive` → dirs `0700 root:root` (enforced by `assert_sensitive`), files `0600 root:root`; `argo-logreaders` cannot read  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
-- Archiver systemd unit ([`roles/log_archive/templates/bay-logarchive@.service.j2`](../../roles/log_archive/templates/bay-logarchive@.service.j2)) runs as `root` with `UMask=0027` (so `bay_reconcile` and `rebuild.sh` can trigger flushes via `sudo -n systemctl start --no-block bay-logarchive@<svc>.service`)
-- `argo-logreaders` is a new group; `debugbot` is **not** added by default — operators must opt in explicitly per host  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
+Permissions (owner and group are `<app_user>:<log_archive_group>`; the default group is `argo-logreaders`): <!-- kept-argo -->
+- Dirs: `0750`
+- Files: `0640`
+- `mode: sensitive` → dirs `0700 root:root` (enforced by `assert_sensitive`), files `0600 root:root`; the log group cannot read them
+- Archiver systemd unit ([`roles/log_archive/templates/bay-logarchive@.service.j2`](../../roles/log_archive/templates/bay-logarchive@.service.j2)) runs as `root` with `UMask=0027`. `bay_reconcile` and `rebuild.sh` trigger flushes through `sudo -n systemctl start --no-block bay-logarchive@<svc>.service`
+- `debugbot` is **not** in the log group by default. Operators must opt in explicitly per host
 
-Container recreation sentinel: when a tick detects a new container ID for a known service name, the archiver appends a single line to `live.log` before the first line of the new container's output:
+Container recreation sentinel: the archiver tick does not write it. The hooks that replace a container write it to `live.log`: `deploy_stack` ([`log_retention_boundary_post.yml`](../../roles/deploy_stack/tasks/log_retention_boundary_post.yml)) and `rebuild.sh` after a webhook swap. Both are best effort.
 
 ```
 --- bay: container <name> recreated at <ts>, old-id <short>, new-id <short> ---
 ```
 
-This gives operators a grep-able boundary marker without a gap in the timeline.
+This gives operators a grep-able boundary marker. A recreation outside these two paths (manual `docker rm`, Watchtower) leaves no marker.
 
 ## Reasons
 
@@ -62,7 +62,7 @@ Option B writes directly into `/opt/<stack>/logs/services/<svc>/live.log` with D
 
 ### Container recreation is handled without special-casing
 
-The cursor is a timestamp, not a container ID. `docker logs --since` on the new container picks up cleanly; the archiver notices the new container ID and emits a recreation sentinel. Option C tries to solve this with a pre-recreation Ansible hook plus a steady-state `-f` tailer, but the hook only covers Ansible-driven recreations — crash-restarts bypass it.
+The cursor is a timestamp, not a container ID. `docker logs --since` on the new container picks up cleanly. The sentinel line comes from the deploy and webhook hooks, so the archive itself does not depend on it. Option C tries to solve this with a pre-recreation Ansible hook plus a steady-state `-f` tailer, but the hook only covers Ansible-driven recreations — crash-restarts bypass it.
 
 ### Idempotent and bounded in blast radius
 
@@ -78,7 +78,7 @@ If a tick fails mid-write, the cursor is not updated, and the next tick re-fetch
 
 ### Budget validated at deploy time, not runtime
 
-The sum of `max_total_size:` across all services on a host is checked at `bay validate` time against a fraction of total disk (`log_retention_budget_fraction`, default `0.30`). A misconfiguration that would sum to more than the disk fails the validate step instead of silently filling `/` at 3am.
+The sum of `max_total_size:` across all services on a host is checked at deploy time by [`roles/deploy_stack/tasks/validate.yml`](../../roles/deploy_stack/tasks/validate.yml), against `log_retention_budget_fraction` (default `0.30`) of `log_retention_disk_bytes`. A sum over that budget fails the deploy instead of silently filling `/` at 3am.
 
 ## Consequences
 
@@ -92,7 +92,7 @@ The sum of `max_total_size:` across all services on a host is checked at `bay va
 
 - **Stdout data becomes GDPR Record-of-Processing-Activities material:** enabling `log_retention:` for a service that handles personal data (access logs, emails, IDs in request paths) creates a processing activity. `bay logs --scrub <svc> --pattern <regex> --yes` provides erasure; operators must add the archive to their RoPA.
 
-- **`debugbot` is no longer a read-only SSH:** it becomes a 7-day PII dump once `log_retention` is enabled on a PII-bearing service **if** `debugbot` is added to `argo-logreaders`. Default is off.  <!-- kept-argo: unix group on hosts, kept as-is during the pre-1.0 rename -->
+- **`debugbot` is no longer a read-only SSH:** it becomes a 7-day PII dump once `log_retention` is enabled on a PII-bearing service **if** `debugbot` is added to `argo-logreaders`. Default is off. <!-- kept-argo -->
 
 - **Infra containers (`traefik`, `watchtower`, `bay-webhook`) are out of scope for v1.** They are not in `services.yml` and don't accept a `log_retention:` key. If durable Traefik logs become necessary, a follow-up milestone extends the mechanism to infra containers explicitly.
 
@@ -128,5 +128,3 @@ Why rejected unanimously by all five counsel advisors: produces **both gaps and 
 ### Rejected: external log shipping to a central aggregator (Loki, Vector, OpenObserve)
 
 Out of scope for v1. Bay is self-hosted single-operator-per-fleet infrastructure; adding a network-attached log aggregator introduces availability dependencies (what if Loki is down during an incident on its own host?) and access-control surface. Host-side archives with `grep` remain the fastest path to "what did this service log five days ago" for the target operator profile. Can be revisited as a separate milestone if the operator profile changes.
-
-<!-- All S2-S9 implementation items shipped in roles/log_archive/ and src/bay_cli/commands/ops.py. -->

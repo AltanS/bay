@@ -49,7 +49,7 @@ flowchart TB
 ### 3. `bayd` Transport & Auth Guardrails
 
 - **Bind address:** `bayd_bind_ip` defaults to `gateway_bind_ip` (the host's tailnet IP) when configured, falling back to `127.0.0.1` on `bayd_port: 9443` (never `0.0.0.0`).
-- **Auth fail-closed:** Requests missing credentials return HTTP `401`; an invalid `Authorization: Bearer <token>` or unlisted `X-Tailnet-Device` returns HTTP `403`. Keep `allow_insecure_no_auth = false` in `/etc/bay/bayd.toml`.
+- **Auth fail-closed:** Requests missing credentials, or with a non-`Bearer` `Authorization` scheme, return HTTP `401`; an invalid `Authorization: Bearer <token>` or unlisted `X-Tailnet-Device` returns HTTP `403`. Keep `allow_insecure_no_auth = false` in `/etc/bay/bayd.toml`.
 - **Declarative persistence:** Declare `bayd_enabled: true`, `bayd_require_signed_manifests: true`, `bayd_authorized_signers`, `bayd_bearer_token`, and `bayd_box_private_key_b64` in `group_vars/*/bayd.yml` (referencing lowercase keys in `group_vars/<env>/secrets.yml`) so subsequent Ansible deploys never disable `bayd` or drift credentials.
 
 ## Host & Network Hardening

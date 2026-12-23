@@ -103,7 +103,7 @@ bay --fleet <path> v3 up <env> --stream               # sign (Ed25519), seal sec
 bay --fleet <path> v3 status <env>                    # live status across boxes (also v3 top, v3 forensics)
 bay --fleet <path> v3 keys add-signer <name> --generate  # add workstation Ed25519 signer (revoke-signer to remove)
 bay dev [--write-compose]                             # local Docker Compose twin from ./bay.toml
-bay preview up <pr> --project <p> [--apply]           # ephemeral PR preview manifest (dry-run without --apply)
+bay preview up <pr> --project <p> --image <img> --domain <d> [--apply]  # PR preview (dry-run without --apply)
 bay mcp                                               # stdio JSON-RPC 2.0 MCP server (7 tools; bay_apply policy-gated)
 ```
 

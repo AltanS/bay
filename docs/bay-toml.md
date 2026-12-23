@@ -47,11 +47,11 @@ Compiled from [`bay_toml.schema.json`](../src/bay_cli/schemas/bay_toml.schema.js
 |---|---|---|---|
 | `name` | `string` (`name`) | yes | Unique project slug (lowercase letters, digits, hyphens). |
 | `fleet` | `string` (`name`) | yes | Target fleet name resolved from ~/.config/bay/fleets/<name>. |
-| `publish` | `boolean` | no | Expose project config in public metadata. |
+| `publish` | `boolean` | no | Let other projects in the same fleet depend on this project through needs. |
 | `image` | `string` (`image`) | no | Container image reference (mutually exclusive with [build]). |
 | `port` | `integer` (`port`) | no | Container listen port (required for public/tailnet access or expose). |
-| `command` | `string` (`command`) | no | Override container entrypoint command (string split like exec, or argv array). |
-| `release` | `run_command` (`run_command`) | no | Pre-swap release command run via /bin/sh -c before traffic shifts. |
+| `command` | `string` (`command`) | no | Replace the image CMD. A string only: split into words like a shell does, but no shell runs it. |
+| `release` | `run_command` (`run_command`) | no | Command run once before traffic moves. A string runs via /bin/sh -c; a list keeps the image ENTRYPOINT. |
 | `health` | `string` (`health`) | no | HTTP healthcheck path or "none" (required when access.password is set). |
 | `replicas` | `integer` (`replicas`) | no | Container replica count. |
 | `memory` | `string` (`size`) | no | Container memory cap (enforces mem_limit == memswap_limit, no container swap). |
@@ -62,16 +62,16 @@ Compiled from [`bay_toml.schema.json`](../src/bay_cli/schemas/bay_toml.schema.js
 | `zero_downtime` | `boolean` | no | Enable canary swap: start new container and pass healthcheck before stopping old. |
 | `logs` | `string` (`logs`) | no | Box-side cursor log archival retention (e.g. 30d, 12w, or "off"). |
 | `logs_max_size` | `string` (`size`) | no | Max total disk budget for archived logs. |
-| `log_rotation` | `object` (`log_rotation`) | no | Docker json-file driver rotation override, or false for daemon default. |
-| `expose` | `loopback` \| `tailnet` | no | Publish container port on box interface (tailnet/gateway, localhost, or boxes). |
+| `log_rotation` | `object` (`log_rotation`) | no | Docker json-file driver rotation override: max_size and max_file. |
+| `expose` | `loopback` \| `tailnet` | no | Publish the container port on the box: loopback or tailnet. |
 | `secrets` | `array` (`secrets`) | no | Secret env var names resolved from the fleet secrets store. |
-| `needs` | `array \| object` (`needs`) | no | Dependencies on fleet resources or other boxes' services. |
+| `needs` | `array \| object` (`needs`) | no | Dependencies on fleet resources or on projects with publish = true. |
 | `build` | `object` (`build`) | no | Source build config (mutually exclusive with image). |
 | `env` | `object` (`env`) | no | Non-secret environment variables. |
 | `fleet_secrets` | `object` (`fleet_secrets`) | no | Map container env vars to shared fleet secret keys. |
 | `access` | `object` (`access`) | yes | Access mode (public, tailnet, or internal) plus optional password/rate limits. |
 | `mounts` | `array` (`mounts`) | no | Named volumes and read-only config file mounts. |
-| `backup` | `object` (`backup`) | no | Volume or database backup schedule and retention. |
+| `backup` | `object` (`backup`) | no | Backup hour and retention for mounted volumes and service database backups (not fleet [resources.*] databases). |
 | `jobs` | array of `object` (`job`) | no | Scheduled container jobs run as systemd timers. |
 | `services` | `object` | no | Companion containers (workers, databases, sidecars) in the same project. |
 | `deploy` | `object` | yes | Per-environment target box, domain, branch, track mode, and overrides. |
@@ -107,7 +107,7 @@ Compiled from [`bay_toml.schema.json`](../src/bay_cli/schemas/bay_toml.schema.js
 | `env` | `object` (`env`) | no | Non-secret environment variables. |
 | `secrets` | `array` (`secrets`) | no | Secret env var names from the fleet secrets store. |
 | `fleet_secrets` | `object` (`fleet_secrets`) | no | Mapped shared fleet secret keys. |
-| `needs` | `array \| object` (`needs`) | no | Dependencies on fleet resources or other boxes' targets. |
+| `needs` | `array \| object` (`needs`) | no | Dependencies on fleet resources or on projects with publish = true. |
 | `backup` | `object` (`service_backup`) | no | Database backup & optional Postgres WAL PITR config. |
 
 ### `[deploy.<env>]` Keys
@@ -118,7 +118,7 @@ Compiled from [`bay_toml.schema.json`](../src/bay_cli/schemas/bay_toml.schema.js
 | `domain` | `string` (`domain`) | no | Primary domain for this environment. |
 | `aliases` | array of `string` (`domain`) | no | Additional domains served by this environment. |
 | `tailnet_hosts` | array of `string` (`domain`) | no | Extra tailnet-only hostnames routed via DNS-01 wildcard cert. |
-| `redirect` | `boolean` | no | Reserved for HTTP 308 alias redirects (currently rejected by compiler). |
+| `redirect` | `boolean` | no | HTTP 308 redirect of aliases, not deployed yet: with aliases, true or unset is blocked unless --allow-unsupported. false serves t… |
 | `branch` | `string` | no | Git branch tracked by webhook builds for this environment. |
 | `track` | `branch` \| `pin` | no | branch: pushes auto-deploy unless bay.toml changed; pin: pushes build only. |
 | `image` | `string` (`image`) | no | Per-env image override (mutually exclusive with build.args). |
@@ -134,7 +134,7 @@ Compiled from [`bay_toml.schema.json`](../src/bay_cli/schemas/bay_toml.schema.js
 | `update` | `notify` \| `auto` \| `off` | no | Per-env update policy override. |
 | `zero_downtime` | `boolean` | no | Per-env canary swap override. |
 | `logs` | `string` (`logs`) | no | Per-env log retention override. |
-| `secrets` | `array` (`secrets`) | no | Additional secret names for this environment. |
+| `secrets` | `array` (`secrets`) | no | Secret env var names for this environment. Replaces the top-level secrets list. |
 | `env` | `object` (`env`) | no | Per-env non-secret env overrides. |
 | `access` | `object` (`access`) | no | Per-env access override. |
 | `build` | `object` | no | Per-env build.args override. |
@@ -177,7 +177,7 @@ Converts legacy YAML fleets into `bay.fleet.toml` (`format = 2`), `projects/<nam
 6. `needs` uses one form per file: either `needs = [...]` lists or `[needs.<name>]` tables everywhere.
 7. `name` matches `[a-z0-9]`, `-`, starting with a letter/digit, never ending in `-<env>` for any `[deploy.<env>]`, and never changes.
 8. Main container: `<name>` in `primary_env` (default `production`), `<name>-<env>` otherwise. Service `<s>`: `<name>-<s>` or `<name>-<env>-<s>`. Service names cannot be `web`, start with `<env>-`, or start with `job-`; volume names cannot start with `<env>-`.
-9. Path lists (`open`, `locked`, `path`) start with `/` and match exact paths or segment boundaries (`/admin` matches `/admin/x`, not `/administrator`). Longest match wins.
+9. `open`, `locked` and `path` values start with `/`. Only `[services.<name>].path` matches on a segment boundary (`/api` matches `/api/x`, not `/apiary`), and a longer `path` wins. `open` and `locked` are plain prefixes: `/admin` also matches `/administrator`. `locked` ignores case (`PathRegexp((?i)^/admin)`); `open` does not.
 10. `health` is required (path or `"none"`) whenever `[access.password]` is set. Routed health paths bypass password by exact match.
 11. `port` is required when `access.mode` is `public` or `tailnet`, when a service sets `path`/`domain`/`expose`, or when `health` is probed.
 12. At least one `[deploy.<env>]` table is required (`[a-z0-9]` names only).
@@ -253,7 +253,7 @@ Routing and access:
 - `locked` paths also need the password when `[access.password]` is set.
 - An `open` path stays open in every environment, unless that environment overrides
   `access.open`.
-- `[access.identity]` is valid in `public` mode *(validated, not deployed yet — rejected by `detect_unsupported` until implemented)*.
+- `[access.identity]` is valid in `public` mode and in `tailnet` mode, and rejected in `internal` mode *(validated, not deployed yet — rejected by `detect_unsupported` until implemented)*.
 - Bay sets the identity header only on requests that arrive from the tailnet. It strips
   the header on all others *(planned behavior for `[access.identity]`; today `X-Tailnet-Device` is injected only on opted-in `[tailnet.routes]` with `identity = true`, see [tailnet-ingress.md](tailnet-ingress.md))*.
 - An alias redirect is HTTP 308 and keeps the path and the query *(validated, not deployed yet — currently aliases are served directly instead of redirected)*.
@@ -324,8 +324,8 @@ mode = "public"                # public | tailnet | internal
                                # public   = internet, HTTPS via Let's Encrypt
                                # tailnet  = only devices on the fleet VPN (compiles to `access: vpn`)
                                # internal = no route; reachable only by containers that need it
-open   = ["/webhooks"]         # paths opened to public; bypass mode AND password
-locked = ["/admin"]            # paths locked to the tailnet
+open   = ["/webhooks"]         # paths opened to public; bypass mode AND password; a plain prefix
+locked = ["/admin"]            # paths locked to the tailnet; a plain prefix, so it also covers /administrator
 # A locked path also needs the password when [access.password] is set. An open path stays open in every environment.
 [access.limits]                # per source IP; default = fleet setting
 rate = "100/s"
@@ -334,14 +334,14 @@ concurrent = 100
 [access.password]              # HTTP basic auth on everything not in `open`; passwords are secrets PASSWORD_<USER>
 users = ["admin"]
 realm = "Staff only"
-[access.identity]              # valid in any mode; set only on requests from the tailnet, stripped on all others
+[access.identity]              # public or tailnet mode (not internal); validated, not deployed yet
 header = "X-Tailnet-Device"
 
 # ── Data ───────────────────────────────────────────────────
 [[mounts]]                     # exactly one of volume / from
 path = "/app/data"             # inside the container
 volume = "data"                # bay-managed named volume; backed up; survives recreation
-owner = "472:472"              # without it Bay does not change the owner (since 2.26.0)
+owner = "472:472"              # without it Bay does not change the owner
 [[mounts]]
 path = "/app/cache"
 volume = "cache"
@@ -351,7 +351,7 @@ path = "/etc/app/config.yaml"
 from = "deploy/config.yaml"    # file or directory beside this bay.toml, read-only; a change recreates the container
 mode = "0644"                  # default 0600
 
-[backup]                       # managed mounts with backup = true (databases follow the fleet policy)
+[backup]                       # mounts with backup = true and service database backups; not fleet [resources.*]
 keep = "30d"                   # default fleet setting
 hour = 3                       # UTC; default fleet setting
 
@@ -360,7 +360,7 @@ hour = 3                       # UTC; default fleet setting
 name = "cleanup"
 schedule = "0 2 * * *"         # UTC cron
 command = "node dist/cleanup.js"   # a string runs as /bin/sh -c; a list such as ["bin/run", "cleanup"] keeps the image ENTRYPOINT
-memory = "256m"                # default none; the job is a one-shot container <name>-job-cleanup
+memory = "256m"                # default: the main container's cap; the job is a one-shot container <name>-job-cleanup
 timeout = 600                  # seconds a run may take; default 3600
 
 # ── Extra services ─────────────────────────────────────────
@@ -369,8 +369,9 @@ timeout = 600                  # seconds a run may take; default 3600
 # Own: command, port, health, memory, replicas, zero_downtime, update, logs, access, mounts, env, secrets, needs, image/[build].
 # No `domain` and no `path` = internal. Routed services default to the project mode.
 # Password and limits are never inherited.
-# Siblings reach each other at http://<service>:<port>. Every service with a port gets <SERVICE>_URL (WEB_URL for the main
-# container) in every other service of the same environment, except services with inherit = false, which get none.
+# Containers are named <name>-<service> (<name>-<env>-<service> outside the primary env). Read the injected URLs: every
+# service with a port gets <SERVICE>_URL (WEB_URL for the main container) in every other service of the same environment,
+# except services with inherit = false, which get none.
 [services.worker]
 command = "node dist/worker.js"
 memory = "256m"
@@ -414,7 +415,7 @@ Non-obvious invariants beyond the schema table above:
 
 - **Runtime limits & DNS:** `memory` sets both `mem_limit` and `memswap_limit` (swap off). `shm_size` sets `/dev/shm` (Docker defaults to 64 MiB; raise it for Postgres parallel queries hitting SQLSTATE 53100). `cpus` (`0.01`–`64`) is refused at deploy/webhook time if it exceeds box `nproc`. `dns` takes 1–3 IPv4/IPv6 addresses (no names) to bypass box split DNS.
 - **Logs & secrets:** `logs_max_size` (top-level only, default `"1g"`) requires `logs` archival enabled (project or fleet defaults) and a box `log_retention_disk_bytes` budget. `secrets` resolve from `group_vars/<box env>/secrets.yml`; two deploy envs on one box env share values.
-- **`needs`:** New Postgres databases and database users are created before containers start when Postgres is already running (password changes run after). Cross-box shared resources and `needs.postgres` on internal containers are `(validated, not deployed yet)`.
+- **`needs`:** New Postgres databases and database users are created before containers start when Postgres is already running (password changes run after). Cross-box shared resources and `needs.postgres` on internal containers are `(validated, not deployed yet)`. A project with `publish = true` can be a need of another project in the same fleet; its URL arrives as `<NAME>_URL`.
 - **`[build]`:** `repo` is valid only for in-fleet apps (`projects/<name>/bay.toml`); app repos use their `origin` (or `bay.lock` `repo`), and embedded tokens/passwords in URLs are rejected in favor of `repo_tokens` in `bay.fleet.toml`. `watch` / `ignore` and narrower `context` skip rebuilds by tagging the previous image (`<image>:<commit12>`), except changes to `bay.toml` or mounted `from` files always reach the config-only/hold guards ([build-pipeline.md](build-pipeline.md)).
 - **`[[mounts]]`:** `from` paths resolve relative to `bay.toml` (falling back with a note to `files/<name>/<from>` in the fleet), or `fleet:<path>` for `files/<path>`. On `mode`, the compiler checks only the world-read bit (`0o004`), mapping world-readable modes to `public` (`0644`/`0755`) and others to `private` (`0640`/`0750`, [`src/bay_cli/compiler.py`](../src/bay_cli/compiler.py)). `bay toml move <name> --to repo|fleet` moves `bay.toml` and its `from` files while preserving adopted names ([plan.md](plan.md#bay-toml-move)). Config-only pushes tag `<image>:<commit12>` without building or recreating; `bay show` marks the env `behind` until `bay up`.
 
@@ -425,11 +426,11 @@ Non-obvious invariants beyond the schema table above:
 ### `[services.<name>]`
 
 - `path = "/api"` shares the main domain on a segment boundary (case-sensitive, unlike `vpn_routes`, and outranks the main router); `path = "/"` and trailing-slash collisions fail validation.
-- Unsupported `(validated, not deployed yet)` keys (full list in [`detect_unsupported`](../src/bay_cli/bay_toml.py)): `access.mode = "internal"` with `[build]`, `health != "/"`, `replicas != 1`, or `zero_downtime = true`; internal `[services.<name>]` with inline `build`, inherited project build, `health != "/"`, `replicas > 1`, or `zero_downtime = true`; `[access.identity]`; `access.open` alongside `[access.password]`; `needs.postgres.extensions`; `build.memory` differing from fleet; `deploy.<env>.aliases` with `redirect = true`.
+- Unsupported `(validated, not deployed yet)` keys (full list in [`detect_unsupported`](../src/bay_cli/bay_toml.py)): `access.mode = "internal"` with `[build]`, `health != "/"`, `replicas != 1`, or `zero_downtime = true`; internal `[services.<name>]` with inline `build`, inherited project build, `health != "/"`, `replicas != 1`, or `zero_downtime = true`; `needs.postgres` on an internal container; `[access.identity]`; `access.open` alongside `[access.password]`; `needs.postgres.extensions`; `build.memory` differing from fleet; `deploy.<env>.aliases` unless `redirect = false` (an omitted `redirect` counts as `true`). `health = "none"` is accepted on internal containers.
 
 #### `backup`: a database backup of an internal service
 
-`[services.<name>.backup]` enables `pg_dump` backups (`method = "pg_dump"`, optional `databases`, `hour`, `keep`, `format` `custom`/`plain`, `max_age_hours`) on an internal service (no `path`, `domain`, or `egress`). Setting `pitr = "<N>d"` (`1`–`35`, with `pitr_base_hour`, `pitr_owner`, `pitr_user`) adds WAL spool volume `<project>-walspool` at `/bay-wal` and restarts Postgres once (requires `bay approve`); see [backups.md](backups.md#project-databases-pg_dump).
+`[services.<name>.backup]` enables `pg_dump` backups (`method = "pg_dump"`, optional `databases`, `hour`, `keep`, `format` `custom`/`plain`, `max_age_hours`) on an internal service (no `path`, `domain`, or `egress`). Setting `pitr = "<N>d"` (`1`–`35`, with `pitr_base_hour`, `pitr_owner`, `pitr_user`) adds WAL spool volume `<project>-walspool` (`<project>-<env>-walspool` outside the primary environment) at `/bay-wal` and restarts Postgres once (requires `bay approve`); see [backups.md](backups.md#project-databases-pg_dump).
 
 #### `egress`: a service that reaches the public internet only
 
@@ -454,4 +455,4 @@ Non-obvious invariants beyond the schema table above:
 
 ## What lives in the fleet, never in bay.toml
 
-Box addresses/SSH, secret values, `[resources.*]`, `[webhook]`, `alert_recipients`, CrowdSec/Traefik/Headscale settings, orphan/prune/log-rotation caps, and `[tailnet.routes.<name>]` (`ingress_box`, `cert_domain`, `upstream`, `host`, `identity`, managed via `bay route add|ls|rm|import` and compiled to `tailnet_proxies:` — see [tailnet-ingress.md](tailnet-ingress.md#routes-in-bayfleettoml-21) and [layout-scenarios.md](layout-scenarios.md)).
+Box addresses/SSH, secret values, `[resources.*]`, `[webhook]`, `alert_recipients`, CrowdSec/Traefik/Headscale settings, orphan/prune/log-rotation caps, and `[tailnet.routes.<name>]` (`ingress_box`, `cert_domain`, `upstream`, `host`, `identity`, managed via `bay route add|ls|rm|import` and compiled to `tailnet_proxies:` — see [tailnet-ingress.md](tailnet-ingress.md#routes-in-bayfleettoml) and [layout-scenarios.md](layout-scenarios.md)).
