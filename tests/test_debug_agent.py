@@ -49,12 +49,14 @@ def _script(tmp_path: Path, name: str, **overrides) -> Path:
     return path
 
 
-def _run(script: Path, *args: str) -> subprocess.CompletedProcess:
+def _run(script: Path, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["bash", str(script), *args],
         capture_output=True,
         text=True,
         check=False,
+        cwd=cwd,
+        timeout=20,  # a wrapper that follows a file must fail, not hang
     )
 
 
@@ -117,7 +119,7 @@ def readlog(tmp_path):
     # The box script runs Debian paths; point them at this host's tools so the
     # test also runs on NixOS. Assert first, so a template change cannot make
     # the swap a silent no-op.
-    tools = host_tools(tmp_path / "tools", "cat", "tail", "head", "grep", "ls")
+    tools = host_tools(tmp_path / "tools", "cat", "tail", "head", "grep", "wc", "ls")
     body = script.read_text()
     for debian, here in (('exec "/usr/bin/$op"', f'exec "{tools}/$op"'),
                          ("exec /bin/ls ", f"exec {tools}/ls ")):
@@ -178,6 +180,164 @@ def test_readlog_allows_a_tail_count(readlog):
     result = _run(script, "tail", "-n", "1", str(logs / "app.log"))
     assert result.returncode == 0
     assert result.stdout == "hello\n"
+
+
+# The wrapper once validated only its LAST argument, so any earlier bare
+# argument reached the tool as a second file, opened as root and unchecked.
+
+_OUTSIDE = "<outside>"
+_INSIDE = "<inside>"
+
+
+def _fill(args: list[str], logs: Path, outside: Path) -> list[str]:
+    paths = {_OUTSIDE: str(outside), _INSIDE: str(logs / "app.log")}
+    return [paths.get(a, a) for a in args]
+
+
+def _assert_refused(result: subprocess.CompletedProcess) -> None:
+    assert result.returncode != 0, result.stdout
+    assert result.stdout == ""
+    # Refused by the wrapper itself, not by a tool that already ran as root.
+    assert result.stderr.startswith("bay-readlog: "), result.stderr
+
+
+@pytest.mark.parametrize("args", [
+    ["cat", _OUTSIDE, _INSIDE],
+    ["head", _OUTSIDE, _INSIDE],
+    ["tail", _OUTSIDE, _INSIDE],
+    ["wc", _OUTSIDE, _INSIDE],
+    ["grep", _OUTSIDE, _INSIDE, _INSIDE],
+    ["ls", _OUTSIDE, _INSIDE],
+    ["grep", "top", _OUTSIDE, _INSIDE],
+    ["grep", "-i", "top", _OUTSIDE, _INSIDE],
+    ["grep", "-A", "2", "top", _OUTSIDE, _INSIDE],
+    ["grep", "-e", "top", _OUTSIDE, _INSIDE],
+    ["grep", _OUTSIDE, "-e", "top", _INSIDE],
+    ["grep", "--", "top", _OUTSIDE, _INSIDE],
+    ["head", "-n", "1", _OUTSIDE, _INSIDE],
+    ["tail", "-n", "1", _OUTSIDE, _INSIDE],
+    ["tail", "-n1", _OUTSIDE, _INSIDE],
+    ["tail", _OUTSIDE, "-n", "1", _INSIDE],
+    ["cat", "--", _OUTSIDE, _INSIDE],
+    ["cat", _OUTSIDE, "--", _INSIDE],
+    ["tail", "-n", "1", "--", _OUTSIDE, _INSIDE],
+], ids=" ".join)
+def test_readlog_refuses_a_second_path(readlog, args):
+    script, logs, outside = readlog
+    _assert_refused(_run(script, *_fill(args, logs, outside)))
+
+
+@pytest.mark.parametrize("op", ["cat", "head", "tail", "wc", "ls"])
+def test_readlog_takes_one_path_even_when_both_are_allowed(readlog, op):
+    script, logs, _ = readlog
+    log = str(logs / "app.log")
+    _assert_refused(_run(script, op, log, log))
+
+
+@pytest.mark.parametrize("args", [
+    ["cat", "-n", "7", _INSIDE],
+    ["cat", "-A", "7", _INSIDE],
+    ["wc", "-c", "7", _INSIDE],
+    ["wc", "--lines", "7", _INSIDE],
+    ["wc", "--bytes", "7", _INSIDE],
+    ["head", "-q", "7", _INSIDE],
+    ["grep", "-c", "top", "7", _INSIDE],
+    ["grep", "-n", "top", "7", _INSIDE],
+], ids=" ".join)
+def test_readlog_refuses_a_number_that_the_tool_reads_as_a_file(readlog, tmp_path, args):
+    """`-n` takes a count in tail but not in cat, so there `7` is a file name.
+
+    The caller owns the working directory, so `7` can be a link to any file.
+    """
+    script, logs, outside = readlog
+    cwd = tmp_path / "home"
+    cwd.mkdir()
+    (cwd / "7").symlink_to(outside)
+    _assert_refused(_run(script, *_fill(args, logs, outside), cwd=cwd))
+
+
+@pytest.mark.parametrize("args", [
+    ["tail", "-n", _OUTSIDE, _INSIDE],
+    ["head", "-c", _OUTSIDE, _INSIDE],
+    ["tail", "-n", "1x", _INSIDE],
+    ["tail", "--lines=1x", _INSIDE],
+    ["tail", "-n", "", _INSIDE],
+    ["tail", "-n", "--", _INSIDE],
+    ["grep", "-A", _OUTSIDE, "top", _INSIDE],
+    ["tail", "-n", _INSIDE],
+    ["grep", "-e", _INSIDE],
+    ["grep", _INSIDE],
+    ["grep", "-c", _INSIDE],
+], ids=" ".join)
+def test_readlog_refuses_a_bad_or_missing_flag_value(readlog, args):
+    script, logs, outside = readlog
+    _assert_refused(_run(script, *_fill(args, logs, outside)))
+
+
+@pytest.mark.parametrize("args", [
+    # tail -F opens the path again by name, after the check.
+    ["tail", "-F", _INSIDE],
+    ["cat", "-e", "top", _INSIDE],
+    ["grep", "-r", "top", _INSIDE],
+    ["grep", "--file=/etc/shadow", "top", _INSIDE],
+    ["wc", "--files0-from=/etc/shadow", _INSIDE],
+], ids=" ".join)
+def test_readlog_checks_flags_per_operation(readlog, args):
+    script, logs, outside = readlog
+    _assert_refused(_run(script, *_fill(args, logs, outside)))
+
+
+@pytest.mark.parametrize(("args", "want"), [
+    (["cat"], "one\ntwo -x\nthree\ntwo\n"),
+    (["cat", "--"], "one\ntwo -x\nthree\ntwo\n"),
+    (["head", "-n", "1"], "one\n"),
+    (["head", "-c", "3"], "one"),
+    (["tail", "-n", "1"], "two\n"),
+    (["tail", "-n1"], "two\n"),
+    (["tail", "--lines=1"], "two\n"),
+    (["tail", "--lines", "1"], "two\n"),
+    (["tail", "-n", "1", "--"], "two\n"),
+    (["grep", "three"], "three\n"),
+    (["grep", "-i", "THREE"], "three\n"),
+    (["grep", "-n", "three"], "3:three\n"),
+    (["grep", "-c", "two"], "2\n"),
+    (["grep", "two", "-c"], "2\n"),
+    (["grep", "-A", "2", "one"], "one\ntwo -x\nthree\n"),
+    (["grep", "-A", "1", "-B", "1", "three"], "two -x\nthree\ntwo\n"),
+    (["grep", "--max-count", "1", "two"], "two -x\n"),
+    (["grep", "--color=never", "-E", "one|three"], "one\nthree\n"),
+    (["grep", "-e", "three"], "three\n"),
+    # A pattern that starts with a dash needs -e or --, as in plain grep.
+    (["grep", "-e", "-x"], "two -x\n"),
+    (["grep", "--", "-x"], "two -x\n"),
+    (["grep", "-c", "--", "-x"], "1\n"),
+    (["grep", "three", "--"], "three\n"),
+    # A pattern is only text, also when it looks like a path or a number.
+    (["grep", "-c", "/etc/shadow"], "0\n"),
+    (["grep", "-c", "7"], "0\n"),
+], ids=lambda v: " ".join(v) if isinstance(v, list) else "")
+def test_readlog_serves_the_documented_calls(readlog, args, want):
+    script, logs, _ = readlog
+    log = logs / "lines.log"
+    log.write_text("one\ntwo -x\nthree\ntwo\n")
+    result = _run(script, *args, str(log))
+    assert result.stderr == ""
+    assert result.stdout == want
+
+
+@pytest.mark.parametrize("flag", ["-l", "--lines"])
+def test_readlog_counts_lines(readlog, flag):
+    script, logs, _ = readlog
+    result = _run(script, "wc", flag, str(logs / "app.log"))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split()[0] == "1"
+
+
+def test_readlog_lists_an_allowlisted_directory(readlog):
+    script, logs, _ = readlog
+    result = _run(script, "ls", str(logs))
+    assert result.returncode == 0, result.stderr
+    assert "app.log" in result.stdout
 
 
 # ── bay-docker-ro ────────────────────────────────────────────────────────

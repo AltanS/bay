@@ -8,10 +8,14 @@
 #   bay-readlog cat   <file>
 #   bay-readlog tail  -n 200 <file>
 #   bay-readlog grep  -i pattern <file>
+#   bay-readlog grep  -e -pattern <file>
 #   bay-readlog ls    <dir>
 #
-# The path operand is always the LAST argument. It is resolved with
-# `realpath -e`, so a symlink that points out of the allowlist is refused.
+# One call reads ONE path, and it is always the LAST argument. It is resolved
+# with `realpath -e`, so a symlink that points out of the allowlist is refused.
+# Every earlier argument must be a flag of that operation, the count of such a
+# flag, or the one grep pattern. Nothing else may reach the tool: it would open
+# any further operand as root, without a check.
 set -euo pipefail
 
 PAGER=cat
@@ -47,33 +51,83 @@ case "$op" in
   *) die "operation not permitted: $op" ;;
 esac
 
-# Last argument is the path operand; everything before it must be a safe flag
-# or a plain (non-flag) value such as a grep pattern or a -n count.
-args=( "$@" )
-last_index=$(( $# - 1 ))
-path=${args[$last_index]}
-unset 'args[last_index]'
+is_count() {
+  case "$1" in
+    ''|*[!0123456789]*) return 1 ;;
+  esac
+}
 
-for arg in ${args[@]+"${args[@]}"}; do
-  case "$arg" in
-    -*)
-      flag=${arg%%=*}
-      case "$flag" in
-        -n|-c|-i|-l|-E|-F|-A|-B|-C|-q|-s|-w|-x|--lines|--bytes|--ignore-case|\
-        --color|--color=never|--extended-regexp|--fixed-strings|--words|--max-count)
-          ;;
-        *)
-          # -n200 / -c50 style short flags with an inline count.
-          if [[ "$flag" =~ ^-[nc][0-9]+$ ]]; then
-            continue
-          fi
-          die "flag not permitted: $arg"
-          ;;
-      esac
+pattern=
+have_pattern=no
+set_pattern() {
+  [ "$have_pattern" = no ] || die "grep takes one pattern and one path, refused: $1"
+  pattern=$1
+  have_pattern=yes
+}
+
+# `opts` holds only what this loop has checked, and the tool gets nothing else.
+#
+# Flags are listed per operation because the same flag can take a value in one
+# tool and none in another. `tail -n 7` is a count, but in `cat -n 7` the 7 is a
+# FILE, relative to a directory that the caller controls.
+opts=()
+flags_ended=no
+while [ "$#" -gt 1 ]; do
+  arg=$1
+  shift
+
+  if [ "$flags_ended" = yes ] || [[ "$arg" != -* ]]; then
+    [ "$op" = grep ] || die "only one path per call, refused: $arg"
+    set_pattern "$arg"
+    continue
+  fi
+
+  if [ "$arg" = -- ]; then
+    flags_ended=yes
+    continue
+  fi
+
+  case "$op:$arg" in
+    # Flags without a value.
+    cat:-[nsAE]|head:-q|tail:-q|ls:-[lA]|\
+    wc:-[clw]|wc:--bytes|wc:--lines|wc:--words|\
+    grep:-[ncilEFqswx]|grep:--ignore-case|grep:--extended-regexp|grep:--fixed-strings|\
+    grep:--color|grep:--color=always|grep:--color=auto|grep:--color=never)
+      opts+=( "$arg" )
       ;;
-    *) ;;
+    # Flags with a count in the next argument.
+    head:-[nc]|head:--lines|head:--bytes|\
+    tail:-[nc]|tail:--lines|tail:--bytes|\
+    grep:-[ABC]|grep:--max-count)
+      [ "$#" -gt 1 ] || die "$arg needs a value before the path"
+      is_count "$1" || die "$arg takes digits only, refused: $1"
+      opts+=( "$arg" "$1" )
+      shift
+      ;;
+    # Flags with a count in the same argument: --lines=50, -n50.
+    head:--lines=*|head:--bytes=*|tail:--lines=*|tail:--bytes=*|grep:--max-count=*)
+      is_count "${arg#*=}" || die "${arg%%=*} takes digits only, refused: $arg"
+      opts+=( "$arg" )
+      ;;
+    head:-[nc]*|tail:-[nc]*)
+      is_count "${arg:2}" || die "flag not permitted: $arg"
+      opts+=( "$arg" )
+      ;;
+    grep:-e)
+      [ "$#" -gt 1 ] || die "-e needs a pattern before the path"
+      set_pattern "$1"
+      shift
+      ;;
+    *) die "flag not permitted for $op: $arg" ;;
   esac
 done
+path=$1
+
+if [ "$op" = grep ]; then
+  [ "$have_pattern" = yes ] || die "grep needs a pattern before the path"
+  # -e binds the pattern, so grep cannot read it as a flag or as a file.
+  opts+=( -e "$pattern" )
+fi
 
 case "$path" in
   -*) die "path operand looks like a flag: $path" ;;
@@ -110,4 +164,4 @@ fi
 
 [ -f "$real" ] || die "not a regular file: $real"
 
-exec "/usr/bin/$op" ${args[@]+"${args[@]}"} -- "$real"
+exec "/usr/bin/$op" ${opts[@]+"${opts[@]}"} -- "$real"

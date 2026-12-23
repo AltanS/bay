@@ -20,13 +20,52 @@ early as possible, before any test module can import `bay_cli` (and
 transitively `typer.rich_utils`). This makes `CliRunner` help output
 plain text everywhere — locally and in CI alike — so help-text assertions
 stop depending on the invoking environment.
+
+No test may reach the operator's real home folder. The CLI writes fleets and
+``skills.json`` below ``$XDG_CONFIG_HOME/bay`` and skill files into the agent
+harness folders, and ``XDG_CONFIG_HOME`` and the harness variables win over
+``HOME``. So ``HOME`` points at a temp folder and those variables are deleted,
+twice: at import (for session fixtures, subprocesses and ``monkeypatch.undo()``)
+and before each test (so no state goes from one test to the next).
+``XDG_CONFIG_HOME`` is deleted, not set, because a fixture that overrides only
+``HOME`` expects ``$HOME/.config``.
 """
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
+import tempfile
 
 os.environ.setdefault("_TYPER_FORCE_DISABLE_TERMINAL", "1")
+
+# The harness names are those of bay_cli.agent_skill.HARNESSES, spelled out so that
+# nothing imports bay_cli here. tests/test_home_isolation.py fails when one is missing.
+_HOST_ENV = (
+    "XDG_CONFIG_HOME",
+    "BAY_FLEET",
+    "BAY_FLEET_NAME",
+    "AGENTS_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CURSOR_CONFIG_DIR",
+    "GEMINI_CLI_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "WINDSURF_CONFIG_DIR",
+)
+
+# Pin the uv cache before HOME moves, so `uv` in a test does not start with an empty one.
+os.environ.setdefault(
+    "UV_CACHE_DIR",
+    os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "uv"),
+)
+_SESSION_HOME = tempfile.mkdtemp(prefix="bay-test-home-")
+atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
+os.environ["HOME"] = _SESSION_HOME
+for _name in _HOST_ENV:
+    os.environ.pop(_name, None)
 
 
 import pytest  # noqa: E402
@@ -38,6 +77,14 @@ def _reset_console_modes() -> None:
     output.set_json_mode(False)
     output.set_yes_mode(False)
     output._message_buffer.clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_home(tmp_path_factory, monkeypatch):
+    """Each test starts with its own empty ``HOME`` and none of the host variables."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    for name in _HOST_ENV:
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(autouse=True)

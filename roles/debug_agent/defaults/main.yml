@@ -53,6 +53,7 @@ debug_agent_readable_paths:
 debug_agent_sudoers: true
 debug_agent_sudoers_commands:
   # File inspection — path-validated wrapper (cat/head/tail/grep/wc/ls)
+  # One path per call; it refuses any other file operand.
   - /usr/local/bin/bay-readlog *
   # Journal + unit state — pager forced off, verbs allowlisted
   - /usr/local/bin/bay-journal
