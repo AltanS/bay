@@ -36,7 +36,7 @@ export UV_TOOL_DIR="$WORK_DIR/uv-tools"
 export UV_TOOL_BIN_DIR="$WORK_DIR/bin"
 export HOME="$WORK_DIR/home"
 mkdir -p "$HOME"
-unset BAY_FLEET BAY_FLEET_NAME
+unset XDG_CONFIG_HOME BAY_FLEET BAY_FLEET_NAME
 
 section "Install"
 

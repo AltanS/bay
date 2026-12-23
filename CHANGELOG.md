@@ -8,7 +8,7 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
-## [Unreleased]
+## [3.5.0] - 2026-12-23
 
 ### Added
 - **A new Bay website and glossary (`website/`, `docs/glossary.md`, `scripts/build_docs_site.py`).** Adds the landing page, `/how-it-works/`, `/compare/`, `/docs/`, `/glossary/` (feeding `bay://glossary` in `bay mcp`), 50 custom icons, three animated architecture graphics, light/dark themes, and build-time link/asset checks while keeping `llms.txt`, `llms-full.txt`, raw markdown, and JSON Schema publishing; `.github/workflows/docs.yml` reads the Pages URL via `actions/configure-pages`.
