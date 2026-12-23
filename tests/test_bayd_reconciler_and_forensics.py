@@ -513,7 +513,8 @@ def test_sign_manifest_roundtrip_on_reconciler_plan(tmp_path: Path) -> None:
     out = reconciler.plan(manifest)
     assert out["ok"] is True
     assert out["is_noop"] is True
-    assert out["verified_signer"] == "k1"
+    # The fallback key does not prove the claimed name "k1", so it is not reported.
+    assert out["verified_signer"] == "default"
 
 
 def test_config_loads_authorized_signers_from_toml_and_json(tmp_path: Path) -> None:

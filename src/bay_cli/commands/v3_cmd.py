@@ -11,7 +11,7 @@ import os
 import sys
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 import typer
 
@@ -85,6 +85,14 @@ def _emit_json(payload: dict[str, Any]) -> None:
     typer.echo(json.dumps(payload, indent=2, sort_keys=True, default=str))
 
 
+def _warn_bayd_down(boxes: dict[str, Any]) -> None:
+    """Name each box that answered over SSH because its bayd is down (P1-51)."""
+    for name, answer in boxes.items():
+        if answer.get("bayd_reachable") is False:
+            detail = f": {answer['bayd_error']}" if answer.get("bayd_error") else ""
+            console.warning(f"{name}: bayd does not answer, this status came over SSH{detail}")
+
+
 def _emit_ndjson_event(event: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(event, sort_keys=True, default=str) + "\n")
     sys.stdout.flush()
@@ -133,13 +141,24 @@ def v3_plan(
         )
         for reason in pol.get("reasons", ()):
             console.warning(reason)
-        for action in result.get("next_actions", ()):
-            console.info(f"Next: {' '.join(action['argv'])}")
+        for text in result.get("warnings", ()):
+            console.warning(text)
+        if result.get("apply_refusals"):
+            console.error(f"`bay v3 up {env}` refuses this plan, see the warnings above")
+        else:
+            for action in result.get("next_actions", ()):
+                console.info(f"Next: {' '.join(action['argv'])}")
 
     if not result["ok"]:
         raise typer.Exit(code=1)
     if result["policy_evaluation"]["requires_human_approval"]:
         raise typer.Exit(code=10)
+
+
+def _failed_plans(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The boxes whose plan stopped an apply."""
+    boxes = (result.get("plan") or {}).get("boxes") or {}
+    return {name: answer for name, answer in boxes.items() if not answer.get("ok")}
 
 
 @v3_app.command("up")
@@ -189,8 +208,18 @@ def v3_up(
             console.error(str(result.get("error", "refused by policy")))
             for action in result.get("next_actions", ()):
                 console.info(f"Approve: {' '.join(action['argv'])}")
+        elif result.get("refused"):
+            console.error("Apply refused, nothing was changed")
+            for text in result.get("refusals", ()):
+                console.error(text)
+            for action in result.get("next_actions", ()):
+                console.info(f"Next: {' '.join(action['argv'])}")
         else:
             console.header(f"Bay v3 Apply — {result['fleet_name']} ({env})")
+            if result.get("error"):
+                console.error(str(result["error"]))
+            for bname, bres in _failed_plans(result).items():
+                console.error(f"{bname}: {bres.get('error', 'plan failed')}")
             for bname, bres in result.get("boxes", {}).items():
                 if bres.get("ok"):
                     console.success(f"{bname}: applied (changed={bres.get('changed', False)})")
@@ -238,6 +267,7 @@ def v3_status(
                 ver = bst.get("bayd_version") or "ssh-bridge"
                 cnt = len(bst.get("containers") or {})
                 console.success(f"{bname}: bayd={ver} containers={cnt}")
+        _warn_bayd_down(result["boxes"])
     if not result["ok"]:
         raise typer.Exit(code=1)
 
@@ -284,6 +314,7 @@ def v3_top(
                 f"{len(metrics)} series",
             )
         console.console.print(table)
+        _warn_bayd_down(result["boxes"])
     if not result["ok"]:
         raise typer.Exit(code=1)
 
@@ -353,6 +384,8 @@ def v3_forensics(
                     f"[{item.get('box')}] {item.get('bundle_id')} "
                     f"{item.get('container_name')}: {item.get('reason')}"
                 )
+            for bname, message in (result.get("errors") or {}).items():
+                console.error(f"{bname}: {message}")
     if not result.get("ok"):
         raise typer.Exit(code=1)
 
@@ -382,7 +415,12 @@ def v3_keys_init(
     if console.want_json(as_json):
         _emit_json(result)
     else:
-        console.success(f"Public keys written to {result['public_keys_path']}")
+        for text in result["warnings"]:
+            console.warning(text)
+        if result["changed"]:
+            console.success(f"Public keys written to {result['public_keys_path']}")
+        else:
+            console.info(f"No new keys, {result['public_keys_path']} is unchanged")
         console.info(f"Private keys stored in {result['private_keys_dir']} (mode 0600)")
         console.info(f"Signing key ID: {result['signing_key_id']}")
         console.info(f"Boxes: {', '.join(result['boxes']) or '(none)'}")
@@ -395,7 +433,10 @@ def v3_keys_rotate(
     fleet: _FleetOpt = None,
     secret_name: Annotated[
         str | None,
-        typer.Option("--secret-name", help="Rotate a named secret with DualWindowRotation."),
+        typer.Option(
+            "--secret-name",
+            help="Not supported here: change a named secret with `bay vault edit`.",
+        ),
     ] = None,
     window_seconds: Annotated[
         int,
@@ -403,7 +444,7 @@ def v3_keys_rotate(
     ] = 3600,
     as_json: _JsonOpt = False,
 ) -> None:
-    """Rotate a box's X25519 keypair or a named secret with dual-window overlap."""
+    """Rotate a box's X25519 keypair."""
     from bay_cli.v3_control import rotate_box_secret
 
     fleet_dir = _resolve_fleet_dir(ctx, fleet)
@@ -415,8 +456,13 @@ def v3_keys_rotate(
     )
     if console.want_json(as_json):
         _emit_json(result)
-    else:
+    elif result["ok"]:
         console.success(f"Rotated {result['mode']} for box {box}")
+    else:
+        console.error(result["error"])
+        console.info(result["hint"])
+    if not result["ok"]:
+        raise typer.Exit(code=1)
 
 
 @keys_app.command("add-signer")
@@ -630,6 +676,15 @@ def dev_cmd(
 # ── bay preview up / down ───────────────────────────────────────────────────
 
 
+def _refuse_preview(payload: dict[str, Any], reason: str, as_json: bool) -> NoReturn:
+    """Stop a preview command that would change other apps on the box."""
+    if console.want_json(as_json):
+        _emit_json({**payload, "ok": False, "refused": True, "error": reason})
+    else:
+        console.error(f"Refused, nothing was changed: {reason}")
+    raise typer.Exit(code=1)
+
+
 @preview_app.command("up")
 def preview_up(
     ctx: typer.Context,
@@ -651,7 +706,7 @@ def preview_up(
     as_json: _JsonOpt = False,
 ) -> None:
     """Build (and optionally apply) an isolated ephemeral PR preview manifest."""
-    from bay_cli.v3_dev import build_preview_manifest, preview_domain
+    from bay_cli.v3_dev import build_preview_manifest, is_preview_box, preview_domain
 
     fleet_dir = _resolve_fleet_dir(ctx, fleet)
     manifest = build_preview_manifest(
@@ -673,17 +728,37 @@ def preview_up(
         "manifest": manifest.to_dict(),
     }
     if apply_live:
-        from bay_cli.v3_control import default_box_client, load_fleet_doc
+        from bay_cli.v3_control import containers_left_out, default_box_client, load_fleet_doc
 
         fdoc = load_fleet_doc(fleet_dir)
         box_cfg = (fdoc.get("boxes") or {}).get(manifest.box_name, {})
+        if not is_preview_box(box_cfg):
+            found = f"env = {box_cfg['env']!r}" if box_cfg.get("env") else "no env in this fleet"
+            _refuse_preview(
+                payload,
+                f"box {manifest.box_name} has {found}; --apply sends a preview only to a box "
+                'with env = "preview"',
+                as_json,
+            )
         client = default_box_client(manifest.box_name, box_cfg)
+        # bayd takes a manifest as the full box, and this one has one preview in it.
+        if others := containers_left_out(client, manifest):
+            _refuse_preview(
+                payload,
+                f"box {manifest.box_name} also runs {', '.join(others)}. This preview would "
+                "replace their routes, jobs and rollback state",
+                as_json,
+            )
         apply_res = client.apply(manifest)
         payload["apply"] = apply_res
         payload["ok"] = bool(apply_res.get("ok", False))
+        if not payload["ok"]:
+            payload["error"] = str(apply_res.get("error") or "the apply failed")
 
     if console.want_json(as_json):
         _emit_json(payload)
+    elif not payload["ok"]:
+        console.error(f"{manifest.box_name}: {payload['error']}")
     else:
         console.success(
             f"Preview manifest ready: https://{payload['domain']} -> box {manifest.box_name} "
@@ -704,11 +779,11 @@ def preview_down(
     env: Annotated[str, typer.Option("--env", help="Target environment name.")] = "preview",
     apply_live: Annotated[
         bool,
-        typer.Option("--apply", help="Push teardown manifest directly to bayd."),
+        typer.Option("--apply", help="Refused: Bay has no safe teardown of one preview yet."),
     ] = False,
     as_json: _JsonOpt = False,
 ) -> None:
-    """Build (and optionally apply) a teardown manifest for an ephemeral PR preview."""
+    """Build the teardown manifest of an ephemeral PR preview, without applying it."""
     from bay_cli.v3_dev import preview_targets_for_teardown, teardown_preview_manifest
 
     fleet_dir = _resolve_fleet_dir(ctx, fleet)
@@ -727,14 +802,15 @@ def preview_down(
         "manifest": manifest.to_dict(),
     }
     if apply_live:
-        from bay_cli.v3_control import default_box_client, load_fleet_doc
-
-        fdoc = load_fleet_doc(fleet_dir)
-        box_cfg = (fdoc.get("boxes") or {}).get(manifest.box_name, {})
-        client = default_box_client(manifest.box_name, box_cfg)
-        apply_res = client.apply(manifest, remove_orphans=True)
-        payload["apply"] = apply_res
-        payload["ok"] = bool(apply_res.get("ok", False))
+        # The manifest is empty, and bayd takes it as the full box: an apply would
+        # remove every managed container. bayd has no call that removes only one.
+        _refuse_preview(
+            payload,
+            "a safe teardown is not available yet, because this apply would remove every "
+            f"container on box {manifest.box_name}. Remove {targets['container']} by hand on "
+            f"the box (database {targets['database']})",
+            as_json,
+        )
 
     if console.want_json(as_json):
         _emit_json(payload)
@@ -742,8 +818,6 @@ def preview_down(
         console.success(
             f"Teardown manifest ready for {targets['container']} (DB {targets['database']})"
         )
-    if not payload["ok"]:
-        raise typer.Exit(code=1)
 
 
 # ── bay mcp ─────────────────────────────────────────────────────────────────
@@ -757,12 +831,12 @@ class McpModeOption(StrEnum):
     deploy = "deploy"
 
 
-def _named_fleet(ctx: typer.Context, fleet: Path | None) -> Path | None:
+def _named_fleet(ctx: typer.Context, fleet: str | None) -> str | Path | None:
     """``--fleet`` as the operator wrote it, after ``mcp`` or before it."""
     if fleet is not None:
         return fleet
     root_fleet = getattr(ctx.find_root().obj, "fleet", None)
-    return root_fleet if isinstance(root_fleet, Path) else None
+    return root_fleet if isinstance(root_fleet, (str, Path)) else None
 
 
 def mcp_cmd(
@@ -778,7 +852,7 @@ def mcp_cmd(
         ),
     ] = None,
     fleet: Annotated[
-        Path | None,
+        str | None,
         typer.Option(
             "--fleet",
             help=(
@@ -860,7 +934,7 @@ def _serve_mcp(pinned: Path | str | None, mode: McpModeOption, log_file: Path | 
         os._exit(0)
 
 
-def _print_mcp_config(harness: str, fleet: Path | None, mode: McpModeOption) -> None:
+def _print_mcp_config(harness: str, fleet: str | Path | None, mode: McpModeOption) -> None:
     """The snippet on stdout, where to put it on stderr."""
     from bay_cli.mcp.config import registered_fleets
     from bay_cli.mcp.server import CLIENT_FORMATS, render_client_config
@@ -873,8 +947,10 @@ def _print_mcp_config(harness: str, fleet: Path | None, mode: McpModeOption) -> 
     fleet_arg = None
     if fleet is not None:
         # A client starts the server in its own folder, so a relative path would break.
-        registered = str(fleet) in registered_fleets()
-        fleet_arg = str(fleet) if registered else str(fleet.expanduser().resolve())
+        raw = str(fleet)
+        explicit_path = "/" in raw or raw.startswith(("~", "."))
+        registered = (not explicit_path) and raw in registered_fleets()
+        fleet_arg = raw if registered else str(Path(raw).expanduser().resolve())
     typer.echo(render_client_config(harness, fleet=fleet_arg, mode=mode.value), nl=False)
     client = CLIENT_FORMATS[harness]
     typer.echo(f"# {client.label}: put this in {client.path}", err=True)

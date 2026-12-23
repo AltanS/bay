@@ -13,7 +13,9 @@ path (``engine = "ansible"``) to the v3 ``bayd`` host daemon
    against the target box's running ``bayd`` to prove every existing v2
    container adopts with ``NoOp`` (zero restarts).
 4. :func:`cutover_box` gates on zero-restart verification (refusing cutover on
-   any drift unless ``allow_recreate=True``), applies the signed
+   any drift unless ``allow_recreate=True``, on a managed container that the
+   manifest leaves out unless ``allow_unmanaged=True``, and always when no
+   container is checked), applies the signed
    :class:`bay_spec.models.HostManifest`, verifies the v2-compatible deploy
    receipt at ``/var/lib/bay/receipts/<env>.json``, and atomically records
    ``engine = "bayd"`` in ``bay.v3.state.json``.
@@ -28,11 +30,12 @@ import hashlib
 import http.client
 import json
 import os
+import time
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,6 +43,7 @@ from typing import Any
 
 from bay_cli import compat
 from bay_cli.utils.atomic import atomic_write_text
+from bay_cli.v3_client import DEFAULT_APPLY_TIMEOUT, is_connect_failure, open_bayd_url
 from bay_spec.compiler import compile_box_manifest
 from bay_spec.models import HostManifest
 from bay_spec.secrets import generate_box_keypair
@@ -62,11 +66,26 @@ _INFRA_HINTS = ("infra", "headscale", "gateway", "control", "core", "bastion", "
 
 
 class BaydClientError(RuntimeError):
-    """Raised when an HTTP call to ``bayd`` fails or returns an error status."""
+    """Raised when an HTTP call to ``bayd`` fails or returns an error status.
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    ``connect_failed`` means that the request never reached the box.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        connect_failed: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.connect_failed = connect_failed
+
+    @property
+    def outcome_unknown(self) -> bool:
+        """The box may have done the work: it got the request, but gave no readable answer."""
+        return not self.connect_failed and (self.status_code is None or self.status_code < 400)
 
 
 def _now_rfc3339() -> str:
@@ -111,7 +130,7 @@ def _http_request_json(
 
     req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_bayd_url(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             status = int(resp.status)
     except urllib.error.HTTPError as exc:
@@ -129,9 +148,9 @@ def _http_request_json(
         ) from exc
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
         reason = getattr(exc, "reason", None) or str(exc)
-        raise BaydClientError(
-            f"unable to reach bayd at {url}: {reason}",
-        ) from exc
+        connect_failed = is_connect_failure(exc)
+        what = "unable to reach bayd at" if connect_failed else "no complete answer from bayd at"
+        raise BaydClientError(f"{what} {url}: {reason}", connect_failed=connect_failed) from exc
 
     try:
         parsed = json.loads(raw) if raw.strip() else {}
@@ -435,6 +454,22 @@ def _load_fleet_toml(fleet_root: Path) -> dict[str, Any]:
     return dict(parsed)
 
 
+def _require_known_box(fleet_root: Path, box_name: str) -> dict[str, Any]:
+    """The fleet document, once ``box_name`` is in its ``[boxes]``. Raises ValueError if not.
+
+    Every step that writes for a box calls this first. A typo must not leave an
+    entry in ``bay.v3.state.json`` or a key for a box that does not exist.
+    """
+    fleet_doc = _load_fleet_toml(fleet_root)
+    raw_boxes = fleet_doc.get("boxes")
+    known = sorted(str(k) for k in raw_boxes) if isinstance(raw_boxes, Mapping) else []
+    if box_name not in known:
+        raise ValueError(
+            f"box {box_name!r} not found in {FLEET_FILE} (known: {', '.join(known) or 'none'})"
+        )
+    return fleet_doc
+
+
 def _box_rollout_rank(box_name: str, box_cfg: Mapping[str, Any]) -> tuple[int, str]:
     lower = box_name.lower()
     box_env = str(box_cfg.get("env") or "").lower()
@@ -684,13 +719,14 @@ def prepare_box_migration(
     generate_keys: bool = True,
     endpoint: str | None = None,
 ) -> dict[str, Any]:
-    """Generate/reuse Ed25519 fleet signing & X25519 box keys and emit role vars."""
+    """Generate/reuse Ed25519 fleet signing & X25519 box keys and emit role vars.
+
+    A published public key is never replaced. The boxes already trust it, and a
+    second workstation has no private keys only because they are not in git.
+    ``warnings`` says which private key is missing here.
+    """
     fleet_root = Path(fleet_dir)
-    fleet_doc = _load_fleet_toml(fleet_root)
-    raw_boxes = fleet_doc.get("boxes")
-    if isinstance(raw_boxes, Mapping) and raw_boxes and box_name not in raw_boxes:
-        known = ", ".join(sorted(str(k) for k in raw_boxes))
-        raise ValueError(f"box {box_name!r} not found in {FLEET_FILE} (known: {known})")
+    _require_known_box(fleet_root, box_name)
 
     priv_dir = keys_private_dir(fleet_root)
     pub_path = keys_public_path(fleet_root)
@@ -714,6 +750,11 @@ def prepare_box_migration(
     signing_priv_path = priv_dir / SIGNING_KEY_FILENAME
     box_priv_dir = priv_dir / "boxes"
     box_priv_path = box_priv_dir / f"{box_name}.x25519.key"
+    # `bay v3 keys init` and `keys rotate` keep the same key under another name.
+    v3_box_priv_path = priv_dir / f"box-{box_name}.key"
+    if not box_priv_path.is_file() and v3_box_priv_path.is_file():
+        box_priv_path = v3_box_priv_path
+    warnings: list[str] = []
 
     if generate_keys:
         gitignore_updated = _ensure_fleet_gitignore_entry(fleet_root, f"{KEYS_PRIVATE_DIR}/")
@@ -721,7 +762,14 @@ def prepare_box_migration(
         box_priv_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(box_priv_dir, 0o700)
 
-        if not signing_pub or not signing_priv_path.is_file():
+        if signing_pub:
+            if _load_signing_private_key(fleet_root) is None:
+                warnings.append(
+                    f"{KEYS_PUBLIC_FILE} has a fleet signing key, but its private key is not on "
+                    f"this machine. The published key stays. Copy {KEYS_PRIVATE_DIR}/ from the "
+                    "machine that has it, or add this machine with `bay v3 keys add-signer`."
+                )
+        else:
             signing_pub, signing_priv = generate_signing_keypair()
             signing_key_id = _key_fingerprint(signing_pub)
             atomic_write_text(
@@ -742,7 +790,16 @@ def prepare_box_migration(
             )
             signing_key_created = True
 
-        if not box_pub or not box_priv_path.is_file():
+        if box_pub:
+            if not box_priv_path.is_file():
+                warnings.append(
+                    f"{KEYS_PUBLIC_FILE} has a key for box {box_name!r}, but its private key is "
+                    f"not on this machine. The published key stays. Copy {KEYS_PRIVATE_DIR}/ from "
+                    "the machine that has it."
+                )
+        else:
+            # A new key goes to its own file, never over a `box-<name>.key`.
+            box_priv_path = box_priv_dir / f"{box_name}.x25519.key"
             box_pub, box_priv = generate_box_keypair()
             now = _now_rfc3339()
             atomic_write_text(
@@ -768,18 +825,19 @@ def prepare_box_migration(
             }
             box_key_created = True
 
-        pub_payload = {
-            "schema_version": KEYS_SCHEMA_VERSION,
-            "signing_key_id": signing_key_id,
-            "signing_public_key_b64": signing_pub,
-            "authorized_signers": dict(sorted(authorized_signers.items())),
-            "boxes": box_entries,
-        }
-        atomic_write_text(
-            pub_path,
-            json.dumps(pub_payload, indent=2, sort_keys=True) + "\n",
-            mode=0o644,
-        )
+        if signing_key_created or box_key_created:
+            pub_payload = {
+                "schema_version": KEYS_SCHEMA_VERSION,
+                "signing_key_id": signing_key_id,
+                "signing_public_key_b64": signing_pub,
+                "authorized_signers": dict(sorted(authorized_signers.items())),
+                "boxes": box_entries,
+            }
+            atomic_write_text(
+                pub_path,
+                json.dumps(pub_payload, indent=2, sort_keys=True) + "\n",
+                mode=0o644,
+            )
 
     target_endpoint = endpoint or "http://127.0.0.1:9443"
     role_vars: dict[str, Any] = {
@@ -824,6 +882,7 @@ def prepare_box_migration(
         "signing_key_created": signing_key_created,
         "box_key_created": box_key_created,
         "ansible_role_vars": role_vars,
+        "warnings": warnings,
         "next_steps": next_steps,
     }
 
@@ -836,8 +895,14 @@ def verify_zero_restart_adoption(
     device: str | None = None,
     client: Any | None = None,
     timeout: float = 15.0,
+    allow_unmanaged: bool = False,
 ) -> BoxAdoptionReport:
-    """Call ``POST /v1/adopt`` (read-only) and classify NoOp vs would-recreate."""
+    """Call ``POST /v1/adopt`` (read-only) and classify NoOp vs would-recreate.
+
+    Safe means that at least one container was checked, none would restart, and
+    the manifest leaves out no managed container. ``allow_unmanaged`` accepts the
+    containers in ``unmanaged_or_orphaned`` after the operator checked that list.
+    """
     normalized_url = _normalize_url(bayd_url)
     try:
         resp = _call_bayd(
@@ -877,9 +942,81 @@ def verify_zero_restart_adoption(
         zero_restart_adopted=adopted,
         would_recreate=recreate,
         unmanaged_or_orphaned=orphaned,
-        safe_for_zero_downtime_cutover=ok and len(recreate) == 0,
+        safe_for_zero_downtime_cutover=(
+            ok and bool(adopted) and not recreate and (allow_unmanaged or not orphaned)
+        ),
         error=err,
     )
+
+
+def cutover_block_reason(
+    adoption: BoxAdoptionReport,
+    *,
+    allow_recreate: bool = False,
+    allow_unmanaged: bool = False,
+) -> str | None:
+    """Why this adoption report blocks the cutover, or None when nothing does.
+
+    No flag accepts a report with zero containers: it proves nothing, and the
+    cutover would store an empty manifest for a box that runs services.
+    """
+    if not adoption.ok:
+        return adoption.error or "adoption verification failed"
+    if not adoption.zero_restart_adopted and not adoption.would_recreate:
+        left_out = ", ".join(adoption.unmanaged_or_orphaned)
+        return (
+            "refusing cutover: the manifest has no containers, so nothing was checked"
+            + (f" (the box runs {left_out})" if left_out else "")
+            + "; pass the full manifest with --manifest"
+        )
+    if adoption.unmanaged_or_orphaned and not allow_unmanaged:
+        return (
+            f"refusing cutover: the manifest leaves out {len(adoption.unmanaged_or_orphaned)} "
+            f"managed container(s) on the box ({', '.join(adoption.unmanaged_or_orphaned)}); "
+            "pass the full manifest with --manifest, or check the list and pass --allow-unmanaged"
+        )
+    if adoption.would_recreate and not allow_recreate:
+        drifted = ", ".join(str(i.get("name") or "unknown") for i in adoption.would_recreate)
+        return (
+            f"refusing cutover: {len(adoption.would_recreate)} container(s) would "
+            f"restart/recreate ({drifted}); reconcile drift or pass --allow-recreate"
+        )
+    return None
+
+
+#: Access keys that a v3 route cannot enforce. Dropping one would open the route.
+_UNENFORCED_ACCESS_KEYS = ("password", "open", "locked", "limits", "identity")
+
+
+def _route_domain_and_access(
+    name: str, doc: Mapping[str, Any], svc: Mapping[str, Any], env: str
+) -> tuple[str, str]:
+    """The route of one project as ``(domain, access)``. An empty domain means no route.
+
+    The env block merges into the base block key by key, as v2 does. A mode or
+    key that v3 cannot enforce raises ValueError, it never becomes ``public``.
+    """
+    domain = str(svc.get("domain") or "")
+    if not domain:
+        return "", "tailnet"
+    base = svc.get("access", doc.get("access"))
+    access: dict[str, Any] = dict(base) if isinstance(base, Mapping) else {}
+    deploy = doc.get("deploy")
+    env_block = deploy.get(env) if isinstance(deploy, Mapping) else None
+    env_access = env_block.get("access") if isinstance(env_block, Mapping) else None
+    if isinstance(env_access, Mapping):
+        access.update(env_access)
+    mode = access.get("mode")
+    if mode == "internal":
+        return "", "tailnet"
+    if mode not in ("public", "tailnet", "vpn"):
+        raise ValueError(
+            f"{name}: access mode {mode!r} has no v3 route; use public, tailnet or internal"
+        )
+    unenforced = [key for key in _UNENFORCED_ACCESS_KEYS if access.get(key)]
+    if unenforced:
+        raise ValueError(f"{name}: v3 routes cannot enforce access.{', access.'.join(unenforced)}")
+    return domain, str(mode)
 
 
 def load_or_compile_manifest(
@@ -891,11 +1028,11 @@ def load_or_compile_manifest(
 ) -> HostManifest:
     """Load an explicit ``HostManifest`` JSON file or compile one from the fleet."""
     fleet_root = Path(fleet_dir)
+    fleet_doc = _require_known_box(fleet_root, box_name)
     if manifest_path is not None:
         mpath = Path(manifest_path)
         return HostManifest.from_json(mpath.read_text(encoding="utf-8"))
 
-    fleet_doc = _load_fleet_toml(fleet_root)
     fleet_name = str(fleet_doc.get("name") or fleet_root.name)
     raw_boxes = fleet_doc.get("boxes")
     boxes_map: dict[str, Mapping[str, Any]] = (
@@ -939,13 +1076,16 @@ def load_or_compile_manifest(
                     pass
             svc = pdoc.get("service") if isinstance(pdoc.get("service"), Mapping) else pdoc
             if isinstance(svc, Mapping) and svc.get("image"):
+                name = str(svc.get("name") or pdir.name)
+                domain, access = _route_domain_and_access(name, pdoc, svc, target_env)
                 projects.append(
                     {
-                        "name": str(svc.get("name") or pdir.name),
+                        "name": name,
                         "image": str(svc["image"]),
                         "box": box_name,
                         "port": int(svc.get("port") or 8080),
-                        "domain": str(svc.get("domain") or ""),
+                        "domain": domain,
+                        "access": access,
                     }
                 )
 
@@ -961,21 +1101,89 @@ def load_or_compile_manifest(
     )
 
 
+def _is_receipt_of(
+    receipt: object, manifest: HostManifest, before: Mapping[str, Any] | None
+) -> bool:
+    """True when ``receipt`` is the one that the apply of ``manifest`` wrote.
+
+    A receipt with a ``manifest_id`` is compared by that ID. The bayd on the
+    boxes today reports none. ``adoption_status.manifest_id`` is no proof: the
+    adoption check that runs before the apply writes it. So the receipt must be
+    newer than ``before`` (the receipt from just before the apply) and must list
+    the same containers with the same images and config hashes. Only bayd writes
+    a receipt without ``framework_commit``, so a v2 deploy never matches.
+    """
+    if not isinstance(receipt, Mapping):
+        return False
+    if receipt.get("manifest_id"):
+        return bool(receipt["manifest_id"] == manifest.manifest_id)
+    rows = receipt.get("containers")
+    if not isinstance(rows, list) or not receipt.get("deployed_at"):
+        return False
+    if before is not None and receipt["deployed_at"] == before.get("deployed_at"):
+        return False
+    ran = sorted(
+        (str(r.get("name")), str(r.get("image_ref")), str(r.get("config_hash")))
+        for r in rows
+        if isinstance(r, Mapping)
+    )
+    return (
+        ran == sorted((c.name, c.image, c.config_hash) for c in manifest.containers)
+        and receipt.get("framework_commit") is None
+        and (receipt.get("fleet_commit") or "") == manifest.fleet_commit
+        and receipt.get("env") == (manifest.env or "production")
+    )
+
+
+def _wait_for_receipt(
+    read_receipt: Callable[[], Any],
+    manifest: HostManifest,
+    before: Mapping[str, Any] | None,
+    *,
+    confirm_timeout: float,
+    poll_interval: float,
+) -> Mapping[str, Any] | None:
+    """Poll until the box shows the receipt of ``manifest``, or None at the time limit."""
+    deadline = time.monotonic() + confirm_timeout
+    while True:
+        try:
+            receipt = read_receipt()
+        except BaydClientError:
+            receipt = None  # the box is busy or restarts bayd: ask again
+        if isinstance(receipt, Mapping) and _is_receipt_of(receipt, manifest, before):
+            return receipt
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(poll_interval, remaining))
+
+
 def cutover_box(
     fleet_dir: str | Path,
     box_name: str,
     endpoint: str,
     *,
     allow_recreate: bool = False,
+    allow_unmanaged: bool = False,
     client: Any | None = None,
     manifest: HostManifest | None = None,
     token: str | None = None,
     device: str | None = None,
     timeout: float = 30.0,
+    apply_timeout: float = DEFAULT_APPLY_TIMEOUT,
+    confirm_timeout: float = DEFAULT_APPLY_TIMEOUT,
+    poll_interval: float = 5.0,
 ) -> MigrationResult:
-    """Verify zero-restart adoption, apply signed manifest, verify receipt, switch to bayd."""
+    """Verify zero-restart adoption, apply signed manifest, verify receipt, switch to bayd.
+
+    The apply is sent once. When its answer does not arrive in ``apply_timeout``,
+    the box can still be at work, so the receipt is read for up to
+    ``confirm_timeout`` more seconds. Without proof the engine is not recorded.
+    """
     fleet_root = Path(fleet_dir)
     normalized_url = _normalize_url(endpoint)
+    _require_known_box(fleet_root, box_name)
+    load_v3_state(fleet_root)  # an unreadable state file must stop this before the apply
 
     active_manifest = (
         manifest
@@ -998,9 +1206,11 @@ def cutover_box(
         device=device,
         client=client,
         timeout=timeout,
+        allow_unmanaged=allow_unmanaged,
     )
+    target_env = active_manifest.env or "production"
 
-    if not adoption.ok:
+    def refused(reason: str, **extra: Any) -> MigrationResult:
         return MigrationResult(
             ok=False,
             box_name=box_name,
@@ -1009,27 +1219,37 @@ def cutover_box(
             migrated_at=None,
             manifest_id=active_manifest.manifest_id,
             adoption_report=adoption,
-            refused_reason=adoption.error or "adoption verification failed",
+            refused_reason=reason,
+            **extra,
         )
 
-    if not adoption.safe_for_zero_downtime_cutover and not allow_recreate:
-        drifted = ", ".join(
-            str(item.get("name") or "unknown") for item in adoption.would_recreate
+    def read_receipt() -> Any:
+        status = _call_bayd(
+            normalized_url,
+            "GET",
+            f"/v1/status?{urllib.parse.urlencode({'env': target_env})}",
+            None,
+            token=token,
+            device=device,
+            client=client,
+            timeout=timeout,
         )
-        return MigrationResult(
-            ok=False,
-            box_name=box_name,
-            endpoint=normalized_url,
-            engine=box_engine(fleet_root, box_name),
-            migrated_at=None,
-            manifest_id=active_manifest.manifest_id,
-            adoption_report=adoption,
-            refused_reason=(
-                f"refusing cutover: {len(adoption.would_recreate)} container(s) would "
-                f"restart/recreate ({drifted}); reconcile drift or pass allow_recreate=True"
-            ),
-        )
+        return status.get("receipt")
 
+    blocked = cutover_block_reason(
+        adoption, allow_recreate=allow_recreate, allow_unmanaged=allow_unmanaged
+    )
+    if blocked is not None:
+        return refused(blocked)
+
+    # The receipt from before the apply, to tell an old one from the new one.
+    try:
+        before = read_receipt()
+    except BaydClientError as exc:
+        return refused(f"cannot read /v1/status, so nothing was applied: {exc}")
+
+    warnings: list[str] = []
+    apply_resp: dict[str, Any] | None = None
     try:
         apply_resp = _call_bayd(
             normalized_url,
@@ -1039,69 +1259,51 @@ def cutover_box(
             token=token,
             device=device,
             client=client,
-            timeout=timeout,
+            timeout=max(timeout, apply_timeout),
         )
     except BaydClientError as exc:
-        return MigrationResult(
-            ok=False,
-            box_name=box_name,
-            endpoint=normalized_url,
-            engine=box_engine(fleet_root, box_name),
-            migrated_at=None,
-            manifest_id=active_manifest.manifest_id,
-            adoption_report=adoption,
-            refused_reason=f"apply failed: {exc}",
+        if not exc.outcome_unknown:
+            return refused(f"apply failed: {exc}")
+        receipt = _wait_for_receipt(
+            read_receipt,
+            active_manifest,
+            before if isinstance(before, Mapping) else None,
+            confirm_timeout=confirm_timeout,
+            poll_interval=poll_interval,
         )
+        if receipt is None:
+            return refused(
+                f"the result of the apply is unknown ({exc}). The box may still be working, "
+                f"and {STATE_FILE} was not changed. Check the box with "
+                f"`bay v3 status {target_env} --box {box_name}` before you do anything else"
+            )
+        if receipt.get("result") != "ok":
+            return refused(f"apply failed on the box, its receipt says so ({exc})")
+        warnings.append(f"no answer to the apply ({exc}); the receipt on the box confirms it")
 
-    if not apply_resp.get("ok"):
-        return MigrationResult(
-            ok=False,
-            box_name=box_name,
-            endpoint=normalized_url,
-            engine=box_engine(fleet_root, box_name),
-            migrated_at=None,
-            manifest_id=active_manifest.manifest_id,
-            adoption_report=adoption,
+    if apply_resp is not None and not apply_resp.get("ok"):
+        return refused(
+            str(apply_resp.get("error") or "bayd /v1/apply returned ok=false"),
             apply_result=apply_resp,
-            refused_reason=str(apply_resp.get("error") or "bayd /v1/apply returned ok=false"),
         )
 
     # Verify v2-compatible receipt via GET /v1/status?env=<env>
-    target_env = active_manifest.env or "production"
     receipt_verified = False
     receipt_path_str = (
-        str(apply_resp["receipt_path"]) if apply_resp.get("receipt_path") else None
+        str(apply_resp["receipt_path"])
+        if apply_resp is not None and apply_resp.get("receipt_path")
+        else None
     )
-    warnings: list[str] = []
     try:
-        status_q = urllib.parse.urlencode({"env": target_env})
-        status_resp = _call_bayd(
-            normalized_url,
-            "GET",
-            f"/v1/status?{status_q}",
-            None,
-            token=token,
-            device=device,
-            client=client,
-            timeout=timeout,
-        )
-        receipt_verified = _is_valid_v2_receipt(status_resp.get("receipt"), target_env)
+        receipt_verified = _is_valid_v2_receipt(read_receipt(), target_env)
     except BaydClientError as exc:
         warnings.append(f"could not inspect receipt via /v1/status: {exc}")
 
     if not receipt_verified:
-        return MigrationResult(
-            ok=False,
-            box_name=box_name,
-            endpoint=normalized_url,
-            engine=box_engine(fleet_root, box_name),
-            migrated_at=None,
-            manifest_id=active_manifest.manifest_id,
-            adoption_report=adoption,
+        return refused(
+            "v2-compatible deploy receipt verification failed after apply",
             apply_result=apply_resp,
-            receipt_verified=False,
             receipt_path=receipt_path_str,
-            refused_reason="v2-compatible deploy receipt verification failed after apply",
             warnings=tuple(warnings),
         )
 
@@ -1120,7 +1322,8 @@ def cutover_box(
         "migrated_at": migrated_at,
         "manifest_id": active_manifest.manifest_id,
         "zero_restart_adopted": list(adoption.zero_restart_adopted),
-        "allow_recreate_used": bool(allow_recreate and not adoption.safe_for_zero_downtime_cutover),
+        "allow_recreate_used": bool(allow_recreate and adoption.would_recreate),
+        "unmanaged_accepted": list(adoption.unmanaged_or_orphaned),
         "rollback_history": prev_history,
     }
     written_state = save_v3_state(fleet_root, state)
@@ -1147,8 +1350,12 @@ def rollback_box_to_v2(
     *,
     reason: str = "",
 ) -> dict[str, Any]:
-    """Revert ``box_name`` back to ``engine = "ansible"`` and verify v2 artifacts."""
+    """Revert ``box_name`` back to ``engine = "ansible"`` and verify v2 artifacts.
+
+    Raises ValueError for a box that is not in ``bay.fleet.toml``, before it writes.
+    """
     fleet_root = Path(fleet_dir)
+    _require_known_box(fleet_root, box_name)
     state = load_v3_state(fleet_root)
     existing = state["boxes"].get(box_name)
     existing_map = existing if isinstance(existing, Mapping) else {}

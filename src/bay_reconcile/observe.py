@@ -7,8 +7,10 @@ Ansible filters exactly — parity oracle: ``tests/test_port_drift.py``.
 """
 from __future__ import annotations
 
+import ipaddress
+import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from .models import ContainerState
 
@@ -27,6 +29,66 @@ LEGACY_HASH_LABEL = "com.argo.config-hash"  # kept-argo: dual-read
 LEGACY_MANAGED_LABEL = "argo.managed"  # kept-argo: dual-read
 
 
+#: ``[<ip>:]<host>:<container>[/<proto>]``. An IPv6 address needs brackets,
+#: because its colons cannot be told from the ones between the ports.
+_PORT_SPEC = re.compile(
+    r"(?:(?:\[(?P<v6>[^\[\]]+)\]|(?P<ip>[^:\[\]]*)):)?"
+    r"(?P<host>\d+(?:-\d+)?)?:"
+    r"(?P<ctr>\d+(?:-\d+)?)(?P<proto>/(?:tcp|udp|sctp))?",
+    re.IGNORECASE,
+)
+
+
+class PortSpec(NamedTuple):
+    """One published port. ``host_ip`` is "" for every interface."""
+
+    host_ip: str
+    host_port: str
+    container_port: str  # with its protocol, e.g. "5432/tcp"
+
+    @property
+    def binding(self) -> str:
+        """'<ip>:<host_port>', the form :func:`port_binding_tuple` gives for a live container."""
+        return f"{self.host_ip or '0.0.0.0'}:{self.host_port}"
+
+
+def _ip(address: str) -> str:
+    """An IPv6 address in its short form, so two spellings compare equal; others as they are."""
+    if ":" not in address:
+        return address
+    try:
+        return ipaddress.IPv6Address(address.strip("[]")).compressed
+    except ValueError:
+        return address
+
+
+def parse_port_spec(spec: object) -> PortSpec:
+    """A compose-style port spec -> its parts. Raises ValueError when it does not parse.
+
+    "5432:5432"            -> ("", "5432", "5432/tcp")
+    "127.0.0.1:53:53/udp"  -> ("127.0.0.1", "53", "53/udp")
+    "[::1]:80:80"          -> ("::1", "80", "80/tcp")
+
+    A spec that does not parse used to be dropped, so the container came up
+    without the port and nobody was told.
+    """
+    text = str(spec).strip()
+    match = _PORT_SPEC.fullmatch(text)
+    if match is None:
+        raise ValueError(
+            f"port {text!r} is not [<ip>:]<host port>:<container port>[/tcp|udp|sctp]"
+            " (put an IPv6 address in brackets, such as [::1]:80:80)"
+        )
+    host_ip = match["ip"] or ""
+    if match["v6"]:
+        try:
+            host_ip = ipaddress.IPv6Address(match["v6"]).compressed
+        except ValueError as exc:
+            raise ValueError(f"port {text!r}: {match['v6']!r} is not an IPv6 address") from exc
+    proto = (match["proto"] or "/tcp").lower()
+    return PortSpec(host_ip, match["host"] or "", f"{match['ctr']}{proto}")
+
+
 def port_binding_tuple(entry: Mapping[str, Any]) -> str:
     """A docker PortBindings entry -> '<ip>:<port>'.
 
@@ -35,7 +97,7 @@ def port_binding_tuple(entry: Mapping[str, Any]) -> str:
     """
     if not isinstance(entry, Mapping):
         return ""
-    host_ip = str(entry.get("HostIp") or "").strip() or "0.0.0.0"
+    host_ip = _ip(str(entry.get("HostIp") or "").strip()) or "0.0.0.0"
     host_port = str(entry.get("HostPort") or "").strip()
     return f"{host_ip}:{host_port}"
 
@@ -46,23 +108,32 @@ def port_spec_tuple(spec: object) -> str:
     "5432:5432"            -> "0.0.0.0:5432"
     "127.0.0.1:5432:5432"  -> "127.0.0.1:5432"
     "100.64.0.1:5432:5432" -> "100.64.0.1:5432"
+    "[::1]:5432:5432"      -> "::1:5432"
+
+    Raises ValueError for anything else, like :func:`parse_port_spec`.
     """
     if spec is None:
         return ""
     s = str(spec).strip()
     if not s:
         return ""
-    parts = s.split(":")
-    if len(parts) == 1:
-        return f"0.0.0.0:{parts[0]}"
-    if len(parts) == 2:
-        return f"0.0.0.0:{parts[0]}"
-    return f"{parts[0]}:{parts[1]}"
+    if ":" not in s:
+        return f"0.0.0.0:{s}"
+    return parse_port_spec(s).binding
+
+
+def parse_port_specs(ports: Sequence[object]) -> tuple[PortSpec, ...]:
+    """Every published port of a container once, in order. An empty entry is no port.
+
+    Raises ValueError for the first entry that does not parse.
+    """
+    parsed = (parse_port_spec(p) for p in ports if p is not None and str(p).strip())
+    return tuple(dict.fromkeys(parsed))
 
 
 def desired_port_tuples(ports: Sequence[str]) -> tuple[str, ...]:
     """Normalized, sorted host-binding tuples for a spec's desired ports."""
-    return tuple(sorted(t for t in (port_spec_tuple(p) for p in ports) if t))
+    return tuple(sorted(p.binding for p in parse_port_specs(ports)))
 
 
 def volume_tuple(spec: object) -> str:
@@ -167,6 +238,7 @@ def parse_state(
         shm_size=_int_or_none(host_config.get("ShmSize")),
         dns=_dns_tuple(host_config),
         networks=_networks(attrs.get("NetworkSettings")),
+        stack=str(labels.get(STACK_LABEL) or "") or None,
     )
 
 

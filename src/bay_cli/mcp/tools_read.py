@@ -6,6 +6,7 @@ always through :func:`bayd_only_client`, because the default client goes on to S
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import stat
 import tempfile
@@ -49,8 +50,8 @@ from bay_cli.mcp.registry import (
     ToolOutput,
     ToolSpec,
 )
-from bay_cli.mcp.runner import BAY_COMMAND, bay_args, run_bay_cli, strip_ansi
-from bay_cli.mcp.scrub import is_sensitive_key
+from bay_cli.mcp.runner import BAY_COMMAND, bay_args, run_bay_cli
+from bay_cli.mcp.scrub import is_sensitive_key, leading_key_end, strip_ansi
 
 if TYPE_CHECKING:
     from bay_cli.v3_client import BaydClient
@@ -73,6 +74,11 @@ STATUS_FACETS: Final = ("receipts", "v3", "health", "builds", "backups", "gatewa
 MAX_CHECK_BYTES: Final = 1024 * 1024
 MAX_TAIL: Final = 5000
 _DEFAULT_TAIL: Final = 200
+#: Lines to ask for on top of ``tail``. A box cuts its log anywhere, and when the cut is
+#: inside a secret, the key that gives it away is in the lines before.
+_TAIL_MARGIN: Final = 200
+#: What ``bayd`` keeps in a crash bundle, unless the box says otherwise.
+_BUNDLE_LINES: Final = 200
 _CLI_SECONDS: Final = 120.0
 #: The facets of one ``bay_status`` run side by side, so this is also its longest answer.
 _FACET_SECONDS: Final = 50.0
@@ -777,13 +783,41 @@ def _v3_plan(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutput:
 # ── bay_logs, bay_forensics ─────────────────────────────────────────────────
 
 
-def _clean_lines(text: str, ctx: ToolContext) -> list[str]:
-    """Log text as scrubbed lines. Colour codes go first: one can hide a key."""
-    lines = ctx.scrubber.scrub_text(strip_ansi(text)).splitlines()
-    return [
+#: A line that can belong to a value whose key is above it: indented, a list item, a
+#: closing bracket, a quoted string alone, or a quoted key.
+_INSIDE_RE: Final = re.compile(
+    r"\s|-(?:\s|$)|[}\]]|([\"'])(?:(?!\1).)*(?:\1?,?\s*$|\1\s*:)|$"
+)
+#: ``bayd`` puts one marker for many lines of a secret, so then a count says nothing.
+_REDACTED_BY_BOX_RE: Final = re.compile(r"\[REDACTED(?!_EMAIL)")
+_CUT_NOTE: Final = (
+    "The first lines are left out: they can be the inside of a secret whose name is above "
+    "the cut. Ask for a larger tail."
+)
+
+
+def _without_cut_value(text: str, asked: int) -> tuple[str, bool]:
+    """``text`` from its first line that is surely not the inside of a cut value, and
+    whether lines are gone. ``asked`` is the number of lines the box was asked for: with
+    fewer, the log is complete and its first line is a real first line."""
+    lines = text.splitlines()
+    if len(lines) < asked and not _REDACTED_BY_BOX_RE.search(text):
+        return text, False
+    lines = text[leading_key_end(text) :].splitlines()
+    start = next((i for i, line in enumerate(lines) if not _INSIDE_RE.match(line)), len(lines))
+    kept = "\n".join(lines[start:])
+    return kept, len(kept) < len(text.rstrip("\r\n"))
+
+
+def _clean_lines(text: str, asked: int, ctx: ToolContext) -> tuple[list[str], bool]:
+    """The end of a log as scrubbed lines, and whether the first ones were left out."""
+    text, cut = _without_cut_value(strip_ansi(text), asked)
+    lines = ctx.scrubber.scrub_text(text).splitlines()
+    clean = [
         line if len(line) <= _LOG_LINE_CHARS else line[:_LOG_LINE_CHARS] + "…[line cut]"
         for line in lines
     ]
+    return clean, cut
 
 
 def _newest_lines(lines: Sequence[str], max_chars: int) -> list[str]:
@@ -809,14 +843,15 @@ def _logs(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutput:
         )
     fleet_dir = ctx.config.resolve_fleet(args.get("fleet"))
     targets = _target_boxes(fleet_dir, env, box)
+    asked = min(MAX_TAIL, tail + _TAIL_MARGIN)
     with _bay_errors():
         answer = direct_logs(
             fleet_dir,
             env,
             service,
             box=box,
-            tail=tail,
-            scrub=True,
+            tail=asked,
+            scrub=True,  # the box also redacts emails, which this server does not
             client_factory=bayd_only_client,
         )
     boxes: dict[str, dict[str, Any]] = {}
@@ -824,9 +859,13 @@ def _logs(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutput:
         if not found.get("ok"):
             boxes[name] = {"ok": False, "error": found.get("error", "no logs")}
             continue
-        lines = _clean_lines(str(found.get("logs") or ""), ctx)
+        boxes[name] = {"ok": True}
+        lines, cut = _clean_lines(str(found.get("logs") or ""), asked, ctx)
+        if cut and len(lines) < tail:
+            boxes[name]["note"] = _CUT_NOTE
+        lines = lines[-tail:]
         shown = _newest_lines(lines, _LOG_CHARS // max(1, len(targets)))
-        boxes[name] = {"ok": True, "lines": shown}
+        boxes[name]["lines"] = shown
         if len(shown) < len(lines):
             boxes[name]["omitted_older_lines"] = len(lines) - len(shown)
     payload = {
@@ -867,7 +906,7 @@ def _forensics(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutput:
         payload.update({key: answer[key] for key in ("box", "error") if key in answer})
         bundle = answer.get("forensic")
         if isinstance(bundle, dict):
-            lines = _clean_lines(str(bundle.get("log_tail") or ""), ctx)
+            lines, _ = _clean_lines(str(bundle.get("log_tail") or ""), _BUNDLE_LINES, ctx)
             tail = "\n".join(_newest_lines(lines, _LOG_CHARS))
             payload["forensic"] = {**bundle, "log_tail": tail}
     return ToolOutput(ctx.scrubber.scrub_payload(payload), is_error=failed)

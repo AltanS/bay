@@ -33,7 +33,9 @@ DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
 DEFAULT_REDIS_IMAGE = "redis:7-alpine"
 DEFAULT_PREVIEW_TTL_HOURS = 72
 
-_SAFE_YAML_SCALAR_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
+#: A text that YAML reads as text without quotes. It starts with a letter or a
+#: slash: `1.10`, `1e3`, `1:30` and `.5` would become numbers.
+_SAFE_YAML_SCALAR_RE = re.compile(r"^[A-Za-z/][A-Za-z0-9._/@:+-]*$")
 _YAML_RESERVED = frozenset(
     {"true", "false", "null", "yes", "no", "on", "off", "~", "y", "n"}
 )
@@ -51,8 +53,7 @@ def _yaml_scalar(value: Any) -> str:
         text
         and text.lower() not in _YAML_RESERVED
         and _SAFE_YAML_SCALAR_RE.match(text)
-        and not text.startswith("-")
-        and not text.isdigit()
+        and not text.endswith(":")
     ):
         return text
     escaped = (
@@ -60,6 +61,7 @@ def _yaml_scalar(value: Any) -> str:
         .replace('"', '\\"')
         .replace("\n", "\\n")
         .replace("\t", "\\t")
+        .replace("$", "$$")  # docker compose replaces $NAME, and $$ is a plain $
     )
     return f'"{escaped}"'
 
@@ -437,9 +439,21 @@ def preview_container_name(project: str, pr_number: int) -> str:
     return f"{project}-pr-{pr_number}"
 
 
+_DOMAIN_RE = re.compile(
+    r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$", re.IGNORECASE
+)
+
+
 def preview_domain(pr_number: int, base_domain: str) -> str:
-    """Return ``pr-<n>.preview.<base_domain>``."""
+    """Return ``pr-<n>.preview.<base_domain>``. Raise when it is not a domain name.
+
+    The domain goes into a Traefik rule, where a backtick would end the host name.
+    """
     cleaned_domain = base_domain.strip().lstrip(".")
+    if not _DOMAIN_RE.fullmatch(cleaned_domain):
+        raise BayError(
+            f"{base_domain!r} is not a domain name", code=ErrorCode.VALIDATION_ERROR
+        )
     return f"pr-{pr_number}.preview.{cleaned_domain}"
 
 
@@ -448,6 +462,11 @@ def preview_db_name(project: str, pr_number: int) -> str:
     suffix = f"_pr_{pr_number}"
     prefix = _sanitize_ident(project)[: max(1, 63 - len(suffix))]
     return f"{prefix}{suffix}"
+
+
+def is_preview_box(box_cfg: Mapping[str, Any]) -> bool:
+    """True for a box of the ``preview`` environment, the only one that takes a live preview."""
+    return str(box_cfg.get("env") or "") == "preview"
 
 
 def _resolve_preview_context(
@@ -468,13 +487,16 @@ def _resolve_preview_context(
         if isinstance(raw_boxes, Mapping):
             boxes = {str(k): dict(v) for k, v in raw_boxes.items() if isinstance(v, Mapping)}
         if not resolved_box:
-            # Prefer a dedicated preview/staging box if one exists, else default_box
-            for bname, bcfg in sorted(boxes.items()):
-                if str(bcfg.get("env") or "") == "preview":
-                    resolved_box = bname
-                    break
+            # Never fall back to default_box: it is a production box.
+            resolved_box = next(
+                (name for name, cfg in sorted(boxes.items()) if is_preview_box(cfg)), ""
+            )
             if not resolved_box:
-                resolved_box = str(fdoc.get("default_box") or (next(iter(boxes), "preview-box")))
+                raise BayError(
+                    'no box in bay.fleet.toml has env = "preview"',
+                    code=ErrorCode.NOT_FOUND,
+                    hint="Name the box with --box <name>.",
+                )
     elif not resolved_box:
         resolved_box = "preview-box"
 

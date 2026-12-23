@@ -25,7 +25,7 @@ import pytest
 
 from bay_cli import plan as planmod
 from bay_cli.context import package_root
-from bay_cli.mcp import tools_read
+from bay_cli.mcp import tools_deploy, tools_read
 from bay_cli.mcp.config import MCP_MODES, McpConfig, McpMode, capture_runtime_env_secrets
 from bay_cli.mcp.knowledge import default_store
 from bay_cli.mcp.operations import OperationManager, fleet_ops_dir, set_operation_manager
@@ -41,8 +41,9 @@ from bay_spec.secrets import generate_box_keypair
 KNOWLEDGE_TOOLS = {"bay_context", "bay_docs_search", "bay_docs_read", "bay_check"}
 READ_TOOLS = {
     "bay_status", "bay_plan", "bay_v3_plan", "bay_logs", "bay_forensics", "bay_op_status",
+    "bay_op_cancel",
 }  # fmt: skip
-DEPLOY_TOOLS = {"bay_up", "bay_rollback", "bay_deploy", "bay_restart", "bay_op_cancel"}
+DEPLOY_TOOLS = {"bay_up", "bay_rollback", "bay_deploy", "bay_restart"}
 ALL_TOOLS = KNOWLEDGE_TOOLS | READ_TOOLS | DEPLOY_TOOLS
 TOOLS_BY_MODE: dict[McpMode, set[str]] = {
     "knowledge": KNOWLEDGE_TOOLS,
@@ -103,7 +104,7 @@ FAKE_BAY = """\
 import json, os, sys
 with open(os.environ["FAKE_CALLS"], "a") as calls:
     calls.write(json.dumps(sys.argv[1:]) + "\\n")
-sys.stderr.write(os.environ.get("FAKE_STDERR", ""))
+sys.stderr.write(os.environ.get("FAKE_STDERR", "Infrastructure unchanged\\n"))
 print(os.environ.get("FAKE_STDOUT", "{}"))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
@@ -234,6 +235,7 @@ def world(tmp_path: Path, bayd: Bayd, monkeypatch: pytest.MonkeyPatch) -> World:
             super().__init__(args, *rest, **options)
 
     monkeypatch.setattr(tools_read, "run_bay_cli", read_run)
+    monkeypatch.setattr(tools_deploy, "_cached_infra_choice", lambda _fleet: False)
     monkeypatch.setattr(subprocess, "Popen", Recorder)
     return made
 
@@ -326,7 +328,7 @@ def input_schemas() -> dict[str, dict[str, Any]]:
 # ── which tools there are ───────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(("mode", "count"), [("knowledge", 4), ("read-only", 10), ("deploy", 15)])
+@pytest.mark.parametrize(("mode", "count"), [("knowledge", 4), ("read-only", 11), ("deploy", 15)])
 def test_each_mode_lists_exactly_its_tools(mode: McpMode, count: int):
     listed = [tool["name"] for tool in rpc(server(mode), "tools/list")["result"]["tools"]]
     assert len(listed) == count
@@ -337,7 +339,9 @@ def test_the_default_is_read_only_and_only_deploy_mode_has_tools_that_change_thi
     assert McpConfig().mode == "read-only"
     for mode in MCP_MODES:
         for tool in rpc(server(mode), "tools/list")["result"]["tools"]:
-            changes = tool["name"] in DEPLOY_TOOLS
+            # In read-only mode it stops only what changes nothing.
+            cancels = tool["name"] == "bay_op_cancel" and mode == "deploy"
+            changes = tool["name"] in DEPLOY_TOOLS or cancels
             assert tool["annotations"]["readOnlyHint"] is not changes
             assert tool["annotations"]["destructiveHint"] is changes
 
@@ -570,8 +574,10 @@ def test_a_v3_plan_sends_no_secret_to_a_box_without_a_key(world: World):
     keys.write_text(json.dumps({"boxes": {"web-1": {"public_key_b64": generate_box_keypair()[0]}}}))
     world.bayd.answers["/v1/plan"] = {"ok": True, "actions": [], "summary": {}}
     result = call(server(), "bay_v3_plan", **plan)
-    ((path, _, body),) = world.bayd.requests
+    # Only the plan has a body. The other request can only be the read of the live routes.
+    ((path, body),) = [(path, body) for path, _, body in world.bayd.requests if body]
     assert result["isError"] is False and path == "/v1/plan"
+    assert {p for p, _, b in world.bayd.requests if not b} <= {"/v1/traefik/config"}
     assert "ciphertext" in body and PLAIN not in body + json.dumps(result)
 
 
@@ -1150,7 +1156,7 @@ def session(tmp_path: Path, bayd: Bayd) -> Iterator[Callable[[str], Session]]:
         one.process.wait()
 
 
-@pytest.mark.parametrize(("mode", "count"), [("read-only", 10), ("deploy", 15)])
+@pytest.mark.parametrize(("mode", "count"), [("read-only", 11), ("deploy", 15)])
 def test_a_client_can_work_with_the_real_process(
     mode: McpMode,
     count: int,

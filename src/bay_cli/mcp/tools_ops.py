@@ -5,13 +5,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
+from bay_cli.mcp.config import mode_allows
 from bay_cli.mcp.operations import (
     MAX_LOG_LINES,
     MAX_WAIT_SECONDS,
     get_operation_manager,
 )
+from bay_cli.mcp.protocol import MUTATION_DISABLED, McpToolError
 from bay_cli.mcp.registry import (
-    MUTATING_ANNOTATIONS,
     READ_ONLY_ANNOTATIONS,
     McpRegistry,
     ToolContext,
@@ -96,11 +97,21 @@ def _op_status(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutput:
 
 
 def _op_cancel(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutput:
-    snapshot = get_operation_manager().cancel(
-        args["operation_id"],
-        force=args.get("force", False),
-        ctx=ctx,
-        fleet_dir=_fleet_dir(args, ctx),
+    manager = get_operation_manager()
+    operation_id, fleet_dir = args["operation_id"], _fleet_dir(args, ctx)
+    if not mode_allows(ctx.config.mode, "deploy"):
+        # An operation whose command file is damaged counts as one that changes something.
+        target = manager.get_status(operation_id, max_lines=1, ctx=ctx, fleet_dir=fleet_dir)
+        if target.mutating:
+            raise McpToolError(
+                MUTATION_DISABLED,
+                f"{operation_id} changes a box or the fleet, and this server runs in "
+                f"{ctx.config.mode} mode",
+                hint="Only a server in deploy mode, or the operator, can stop it.",
+                data={"required_mode": "deploy", "mode": ctx.config.mode},
+            )
+    snapshot = manager.cancel(
+        operation_id, force=args.get("force", False), ctx=ctx, fleet_dir=fleet_dir
     )
     return ToolOutput(snapshot.payload())
 
@@ -128,11 +139,13 @@ def register(registry: McpRegistry) -> None:
             description=(
                 "Stop a running operation as Ctrl-C does. Bay then puts the fleet back, which "
                 "can take longer than this call; ask bay_op_status for the end. A deploy that "
-                "already reached the box can stay half done."
+                "already reached the box can stay half done. In read-only mode it stops only "
+                "operations that change nothing."
             ),
             input_schema=_CANCEL_SCHEMA,
             handler=_op_cancel,
-            min_mode="deploy",
-            annotations=MUTATING_ANNOTATIONS,
+            min_mode="read-only",
+            # True for a read-only session. The server says "destructive" in deploy mode.
+            annotations=READ_ONLY_ANNOTATIONS,
         )
     )

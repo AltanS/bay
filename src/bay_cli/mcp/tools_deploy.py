@@ -15,6 +15,7 @@ import json
 import re
 import shlex
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -23,6 +24,7 @@ from bay_cli.mcp.config import validate_safe_ident
 from bay_cli.mcp.operations import (
     DEFAULT_WAIT_SECONDS,
     MAX_WAIT_SECONDS,
+    OperationSnapshot,
     get_operation_manager,
 )
 from bay_cli.mcp.protocol import (
@@ -45,6 +47,9 @@ PLAN_ID_RE: Final = re.compile(r"[0-9a-f]{12}")
 #: One Ansible tag, or several with commas. No space, and never a leading dash.
 _TAGS_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_,-]*")
 _MAX_NAMES: Final = 50
+#: After this a check run says too little about the box. It is also how long ``bay deploy``
+#: keeps its choice about the infrastructure roles.
+MAX_CHECK_AGE_SECONDS: Final = 60 * 60
 #: ``--to`` value for "the pin before this one", which ``bay rollback`` does without ``--to``.
 _PREVIOUS: Final = "previous"
 
@@ -136,8 +141,8 @@ _DEPLOY_SCHEMA: Final = _schema(
     },
     check_operation_id={
         "type": "string",
-        "description": "Required with check_only=false: a check run that succeeded, with the "
-        "same arguments and fleet commit.",
+        "description": "Required with check_only=false: a check run of the last 60 minutes "
+        "that succeeded, with the same arguments and fleet commit.",
     },
 )
 _RESTART_SCHEMA: Final = _schema(
@@ -347,10 +352,64 @@ def _needs_check(message: str, reason: str, **data: Any) -> McpToolError:
     )
 
 
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _require_fresh(check: OperationSnapshot) -> None:
+    """Raise when the check run started too long ago, or at a time that makes no sense."""
+    try:
+        age = (_now() - datetime.fromisoformat(check.started_at)).total_seconds()
+    except (TypeError, ValueError):  # no date, or one without a time zone
+        age = -1.0
+    if not 0 <= age <= MAX_CHECK_AGE_SECONDS:
+        raise _needs_check(
+            f"the check run {check.operation_id} is older than "
+            f"{MAX_CHECK_AGE_SECONDS // 60} minutes",
+            PLAN_STALE,
+        )
+
+
+def _cached_infra_choice(fleet_dir: Path) -> bool | None:
+    """What ``bay deploy`` would decide about the infrastructure roles without asking a box.
+    None: it would ask, so the answer is open."""
+    from bay_cli.commands.ops import _consumer_ref, _read_rig_cache
+    from bay_cli.context import cache_dir_for, package_root
+    from bay_cli.paths import read_installed_version
+
+    version = read_installed_version(package_root()) or "unknown"
+    return _read_rig_cache(
+        cache_dir_for(fleet_dir), version=version, consumer_ref=_consumer_ref(fleet_dir)
+    )
+
+
+def _checked_infra_choice(check: OperationSnapshot, fleet_dir: Path) -> bool:
+    """Whether the live run includes the infrastructure roles: as its check run did.
+
+    ``bay deploy`` decides that for itself, each time. "Yes" can be passed on as ``--rig``.
+    There is no flag for "no", so then the live run may start only while ``bay`` still has
+    that answer in its cache.
+    """
+    if check.infra_roles is None:
+        raise _needs_check(
+            f"the check run {check.operation_id} does not say whether it included the "
+            "infrastructure roles",
+            CHECK_REQUIRED,
+        )
+    if not check.infra_roles and _cached_infra_choice(fleet_dir) is not False:
+        raise _needs_check(
+            "the check run left out the infrastructure roles, and a live run could now "
+            "include them",
+            PLAN_STALE,
+        )
+    return check.infra_roles
+
+
 def _require_check(
     check_id: str | None, fleet_dir: Path, request: Mapping[str, Any], ctx: ToolContext
-) -> None:
-    """Raise unless ``check_id`` is a good check run of exactly this ``request``."""
+) -> OperationSnapshot:
+    """The check run ``check_id``. Raises unless it is a good one of exactly this
+    ``request``."""
     if request["fleet_head_sha"] is None:
         raise McpToolError(
             POLICY_REFUSED,
@@ -376,7 +435,8 @@ def _require_check(
             check_status=check.status,
         )
     if stored.get("deploy_fingerprint") == deploy_fingerprint(fleet_dir, request):
-        return
+        _require_fresh(check)
+        return check
     changed = [name for name, value in request.items() if stored.get(name) != value]
     if changed == ["fleet_head_sha"]:
         raise _needs_check("the fleet has another commit than in the check run", PLAN_STALE)
@@ -438,7 +498,9 @@ def _deploy(args: Mapping[str, Any], ctx: ToolContext) -> dict[str, Any]:
     # Everything but a plain `false` is a check run.
     check_only = args.get("check_only", True) is not False
     if not check_only:
-        _require_check(args.get("check_operation_id"), fleet_dir, request, ctx)
+        check = _require_check(args.get("check_operation_id"), fleet_dir, request, ctx)
+        if playbook == "deploy" and not rig and not tags:
+            rig = _checked_infra_choice(check, fleet_dir)
         _require_no_pull(fleet_dir)
 
     # Ansible's own option, so it stands after the env, where bay hands arguments on.
@@ -592,7 +654,8 @@ def register(registry: McpRegistry) -> None:
                 "Run Bay's Ansible playbooks on the boxes of an env, for the rig and the base "
                 "system. For an app change use bay_plan and bay_up. By default a check run that "
                 "changes nothing. A live run (check_only=false) needs the check_operation_id of "
-                "a check run that succeeded, with the same arguments and fleet commit."
+                "a check run of the last 60 minutes that succeeded, with the same arguments and "
+                "fleet commit. infra_roles in the result says whether the rig is part of it."
             ),
             input_schema=_DEPLOY_SCHEMA,
             handler=_deploy,

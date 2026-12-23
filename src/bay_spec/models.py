@@ -66,6 +66,11 @@ def _int_tuple(raw: object) -> tuple[int, ...]:
     raise ValueError(f"expected list or tuple of ints, got {type(raw).__name__}")
 
 
+def _int_tuple_or(raw: object, default: tuple[int, ...]) -> tuple[int, ...]:
+    """``default`` only when ``raw`` is absent (None); an explicit empty list stays empty."""
+    return default if raw is None else _int_tuple(raw)
+
+
 def _str_dict(raw: object) -> dict[str, str]:
     if raw is None:
         return {}
@@ -397,7 +402,7 @@ class TraefikRouteSpec:
             service_name=str(data.get("service_name") or ""),
             backends=backends,
             access=access,
-            entrypoints=_str_tuple(data.get("entrypoints")) or ("websecure",),
+            entrypoints=_str_tuple_or(data.get("entrypoints"), ("websecure",)),
             middlewares=_str_tuple(data.get("middlewares")),
             tls_certresolver=(
                 str(data["tls_certresolver"])
@@ -449,7 +454,8 @@ class EgressRuleSpec:
             source_ip=str(data.get("source_ip") or ""),
             allow_cidrs=_str_tuple(data.get("allow_cidrs")),
             allow_domains=_str_tuple(data.get("allow_domains")),
-            allow_ports=_int_tuple(data.get("allow_ports")) or (443,),
+            # [] closes every port. The default would open 443 against the operator's word.
+            allow_ports=_int_tuple_or(data.get("allow_ports"), (443,)),
             protocol=str(data.get("protocol") or "tcp"),
             default_policy=default_policy,
         )

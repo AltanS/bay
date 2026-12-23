@@ -9,8 +9,9 @@ forensics, and zero-restart v2 adoption verification.
 from __future__ import annotations
 
 import json
+import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,10 +26,14 @@ from bay_reconcile.images import (
     resolved_image,
 )
 from bay_reconcile.models import (
+    CanarySwap,
     ContainerSpec,
     ContainerState,
+    Create,
+    ExecutionReport,
     NoOp,
     ReconcilerConfig,
+    Recreate,
     action_target,
 )
 from bay_reconcile.planner import describe, plan
@@ -50,11 +55,23 @@ from bay_spec.signing import verify_manifest_any
 from bay_spec.traefik import compile_traefik_dynamic_config
 
 from .config import BaydConfig
-from .forensics import ForensicBundle, capture_forensics
+from .forensics import (
+    ForensicBundle,
+    capture_forensics,
+    is_sensitive_key,
+    raw_exit_status,
+    scrub_logs,
+)
 from .state import StateStore, atomic_write_bytes
 from .telemetry import TelemetryRegistry
 
 BAYD_VERSION = "3.0.0"
+
+_SETTLE_POLL_SECONDS = 0.5
+#: Docker does not start a container again after exit code 0 under these policies, so
+#: that exit is the normal end of a one-shot container.
+_ONE_SHOT_POLICIES = frozenset({"", "no", "on-failure"})
+_MAX_ENV_FILE_BYTES = 1024 * 1024
 
 StreamCallback = Callable[[dict[str, Any]], None]
 
@@ -64,6 +81,14 @@ class SignatureVerificationError(PermissionError):
 
 
 ManifestVerificationError = SignatureVerificationError
+
+
+class ManifestRefusedError(RuntimeError):
+    """The manifest is authentic, but this host must not apply it (HTTP 409)."""
+
+    def __init__(self, message: str, **details: str) -> None:
+        super().__init__(message)
+        self.details = details
 
 
 class HostHooks(Protocol):
@@ -95,8 +120,32 @@ def _now_rfc3339() -> str:
 
 
 def _emit(stream_cb: StreamCallback | None, event: str, **fields: Any) -> None:
-    if stream_cb is not None:
+    """Send one progress event. A reader that went away must not stop an apply half way."""
+    if stream_cb is None:
+        return
+    try:
         stream_cb({"event": event, "timestamp": _now_rfc3339(), **fields})
+    except OSError:
+        pass
+
+
+def _env_file_values(path: Path) -> list[str]:
+    """The values in one ``KEY=VALUE`` file. A file that cannot be read has none."""
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_ENV_FILE_BYTES:
+            return []
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    values: list[str] = []
+    for line in text.splitlines():
+        key, sep, value = line.strip().partition("=")
+        if not sep or key.startswith("#"):
+            continue
+        bare = value.strip().strip("\"'")
+        # The v2 role writes ``$`` as ``$$`` for Docker Compose.
+        values += [value, bare, bare.replace("$$", "$")]
+    return values
 
 
 class HostReconciler:
@@ -151,6 +200,89 @@ class HostReconciler:
             )
         return verified_signer
 
+    def check_manifest(
+        self,
+        manifest: HostManifest,
+        *,
+        will_apply: bool = False,
+        remove_orphans: bool = False,
+    ) -> str:
+        """Refuse a manifest that this host must not use. Returns the verified signer.
+
+        Every box of a fleet accepts the same signers, so a good signature does not say
+        for which box the manifest is. With one tunnel open, the manifests of all boxes
+        can reach one bayd. Reads the config only: no Docker call, no file.
+        """
+        signer = self._verify_signature(manifest)
+        own_box = self.config.box_name
+        if own_box and manifest.box_name and manifest.box_name != own_box:
+            raise ManifestRefusedError(
+                f"manifest {manifest.manifest_id!r} is for box {manifest.box_name!r}, "
+                f"but this bayd runs on box {own_box!r}; nothing was changed",
+                manifest_box=manifest.box_name,
+                box=own_box,
+            )
+        if will_apply and remove_orphans and not manifest.containers:
+            raise ManifestRefusedError(
+                f"manifest {manifest.manifest_id!r} lists no containers and asks to remove "
+                "orphans, which would remove every managed container on this box; "
+                "nothing was changed"
+            )
+        if manifest.env != self.config.env:
+            # Not an error: the role writes "prod" when deploy_env is unset, so a refusal
+            # could lock out a box that works today.
+            print(
+                f"bayd: warning: manifest {manifest.manifest_id!r} is for env "
+                f"{manifest.env!r}, but this bayd is configured for {self.config.env!r}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return signer
+
+    def known_secret_values(
+        self,
+        *,
+        container: str = "",
+        manifest: HostManifest | None = None,
+    ) -> tuple[str, ...]:
+        """Env values this box knows, so that logs and errors can be scrubbed literally.
+
+        They come from the env files on disk, from the env files of ``manifest`` (default:
+        the current one), and from the secret-like keys of the running ``container``. The
+        last source covers a container that a v2 deploy made. Never raises.
+        """
+        values: list[str] = []
+        try:
+            if manifest is None:
+                stored = self.state.load().current_manifest
+                manifest = HostManifest.from_dict(stored) if stored else None
+            if manifest is not None:
+                for env_spec in manifest.env_files:
+                    values += _env_file_values(
+                        _resolve_target_path(env_spec.path, self.config.env_dir)
+                    )
+                for env_map in self._resolve_env_files(manifest).values():
+                    values += env_map.values()
+        except Exception:  # noqa: BLE001 - a bad key must not stop the scrub of the rest
+            pass
+        try:
+            for path in self.config.env_dir.glob("*.env"):
+                values += _env_file_values(path)
+        except OSError:
+            pass
+        if container:
+            try:
+                running_env = self.docker_client.inspect(container).env or {}
+            except Exception:  # noqa: BLE001 - only an extra source
+                running_env = {}
+            values += [str(v) for k, v in running_env.items() if is_sensitive_key(k)]
+        return tuple({v for v in values if v})
+
+    def error_text(self, exc: BaseException, *, secrets: Iterable[str] | None = None) -> str:
+        """``<type>: <message>`` with the secrets of this box removed."""
+        known = self.known_secret_values() if secrets is None else secrets
+        return scrub_logs(f"{type(exc).__name__}: {exc}", extra_secrets=known)
+
     def _resolve_env_files(self, manifest: HostManifest) -> dict[str, dict[str, str]]:
         """Decrypt per-box encrypted env payloads (or read plaintext) in memory only."""
         expected_box = self.config.box_name or manifest.box_name
@@ -187,13 +319,21 @@ class HostReconciler:
         """Attach decrypted env values onto runtime specs without altering config_hash."""
         if not resolved_envs:
             return tuple(containers)
+        names = {spec.name for spec in containers}
         out: list[ContainerSpec] = []
         for spec in containers:
             env_values = resolved_envs.get(spec.name)
             if env_values is None:
-                # Match replica names like "<service>-1" back to "<service>"
+                # Replicas are "<service>-1", "<service>-2" and so on, with no container
+                # named "<service>". Any other name that ends in a number is a service of
+                # its own, and it must not get the secrets of "<service>".
                 base_name, sep, suffix = spec.name.rpartition("-")
-                if sep and suffix.isdigit():
+                if (
+                    sep
+                    and suffix.isdigit()
+                    and base_name not in names
+                    and f"{base_name}-1" in names
+                ):
                     env_values = resolved_envs.get(base_name)
             if env_values and not spec.env:
                 out.append(replace(spec, env=dict(env_values)))
@@ -343,7 +483,7 @@ class HostReconciler:
     ) -> dict[str, Any]:
         """Verify signature, validate secrets in memory, and compute live reconcile plan."""
         started = time.monotonic()
-        verified_signer = self._verify_signature(manifest)
+        verified_signer = self.check_manifest(manifest)
         resolved_envs = self._resolve_env_files(manifest)
         desired = self._merge_runtime_env(manifest.containers, resolved_envs)
 
@@ -383,7 +523,19 @@ class HostReconciler:
 
     def _run_hooks(self, manifest: HostManifest) -> dict[str, Any]:
         if self.host_hooks is None:
-            return {}
+            # Not an error, or each manifest with a job would fail. It must be said, though:
+            # nothing on this box runs these entries because of this apply.
+            unsupported = {
+                "jobs": len(manifest.jobs),
+                "backups": len(manifest.backups),
+                "egress": len(manifest.egress_rules),
+                "log_archives": len(manifest.log_archives),
+            }
+            return {
+                name: {"supported": False, "skipped": count}
+                for name, count in unsupported.items()
+                if count
+            }
         hook_results: dict[str, Any] = {}
         hook_calls: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
             ("jobs", lambda: self.host_hooks.sync_jobs(manifest.jobs)),  # type: ignore[union-attr]
@@ -410,6 +562,69 @@ class HostReconciler:
                 }
         return hook_results
 
+    def _crash_reason(self, spec: ContainerSpec) -> tuple[str, bool]:
+        """Why ``spec`` counts as crashed (``""``: it does not), and if that is final."""
+        try:
+            state = self.docker_client.inspect(spec.name)
+        except Exception:  # noqa: BLE001 - no answer is not a crash; the receipt reads again
+            return "", False
+        if not state.exists:
+            return "the container is gone", True
+        if state.restart_count > 0:
+            return f"it restarted {state.restart_count} time(s) and is {state.status}", True
+        if state.status in ("restarting", "dead"):
+            return f"it is {state.status}", True
+        if state.status == "exited":
+            exit_code, oom_killed = raw_exit_status(self.docker_client, spec.name)
+            if exit_code == 0 and spec.restart_policy.partition(":")[0] in _ONE_SHOT_POLICIES:
+                return "", True
+            code = "unknown" if exit_code is None else exit_code
+            return f"it exited (code {code}{', out of memory' if oom_killed else ''})", True
+        return "", state.health == "healthy"
+
+    def _settle(self, report: ExecutionReport) -> ExecutionReport:
+        """Mark each changed container that does not stay up as failed.
+
+        ``done`` only says that Docker accepted the start. A process that ends one second
+        later would otherwise give a good receipt and become the rollback target.
+        """
+        pending: dict[str, ContainerSpec] = {
+            result.action.spec.name: result.action.spec
+            for result in report.results
+            if result.status == "done"
+            and isinstance(result.action, Create | Recreate | CanarySwap)
+        }
+        crashed: dict[str, str] = {}
+        deadline = time.monotonic() + self.config.apply_settle_seconds
+        while pending:
+            for name, spec in list(pending.items()):
+                reason, final = self._crash_reason(spec)
+                if reason:
+                    crashed[name] = reason
+                if final:
+                    del pending[name]
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if pending:
+                time.sleep(min(_SETTLE_POLL_SECONDS, left))
+        if not crashed:
+            return report
+        return replace(
+            report,
+            results=tuple(
+                replace(
+                    result,
+                    status="failed",
+                    detail=f"{result.detail}, but it did not stay up: "
+                    f"{crashed[action_target(result.action)]}",
+                )
+                if result.status == "done" and action_target(result.action) in crashed
+                else result
+                for result in report.results
+            ),
+        )
+
     def apply(
         self,
         manifest: HostManifest,
@@ -418,157 +633,192 @@ class HostReconciler:
         remove_orphans: bool = False,
     ) -> dict[str, Any]:
         """Apply ``manifest`` atomically under the host lock with forensics & v2 receipt."""
-        started = time.monotonic()
         with self.state.host_lock():
-            _emit(stream_cb, "verify", manifest_id=manifest.manifest_id)
-            verified_signer = self._verify_signature(manifest)
-
-            _emit(stream_cb, "secrets", count=len(manifest.env_files))
-            resolved_envs = self._resolve_env_files(manifest)
-            desired = self._merge_runtime_env(manifest.containers, resolved_envs)
-
-            _emit(
-                stream_cb,
-                "files",
-                env_files=len(manifest.env_files),
-                config_files=len(manifest.config_files),
-            )
-            written_env = self._write_env_files(manifest.env_files, resolved_envs)
-            written_cfg = self._write_config_files(manifest.config_files)
-
-            _emit(stream_cb, "plan", containers=len(desired))
-            observed = self.docker_client.observe(self.config.managed_label)
-            the_plan = plan(desired, observed, remove_orphans=remove_orphans)
-
-            log_flush_names = frozenset(
-                (la.container or la.service)
-                for la in manifest.log_archives
-                if la.flush_on_recreate
-            )
-            exec_cfg: ReconcilerConfig = replace(
-                self.config.reconciler_config,
-                log_flush=self.config.reconciler_config.log_flush | log_flush_names,
+            return self._apply_locked(
+                manifest, stream_cb=stream_cb, remove_orphans=remove_orphans
             )
 
-            _emit(stream_cb, "execute", summary=the_plan.summary())
-            report = execute(the_plan, self.docker_client, config=exec_cfg)
+    def _apply_locked(
+        self,
+        manifest: HostManifest,
+        *,
+        stream_cb: StreamCallback | None = None,
+        remove_orphans: bool = False,
+    ) -> dict[str, Any]:
+        """The body of :meth:`apply`. The caller holds the host lock, which must not nest."""
+        started = time.monotonic()
+        _emit(stream_cb, "verify", manifest_id=manifest.manifest_id)
+        verified_signer = self.check_manifest(
+            manifest, will_apply=True, remove_orphans=remove_orphans
+        )
 
-            # Capture crash forensics for any failed container action
-            secret_values = [
-                val for env_map in resolved_envs.values() for val in env_map.values() if val
-            ]
-            forensic_bundles: list[ForensicBundle] = []
-            for failed_res in report.failed:
-                cname = action_target(failed_res.action)
-                bundle = capture_forensics(
-                    self.docker_client,
-                    cname,
-                    failed_res.detail,
-                    manifest.fleet_commit,
-                    log_lines=self.config.max_log_lines,
-                    forensics_dir=self.config.forensics_dir,
-                    extra_secrets=secret_values,
-                )
-                forensic_bundles.append(bundle)
-            if forensic_bundles:
-                self.telemetry.record_forensic(len(forensic_bundles))
+        _emit(stream_cb, "secrets", count=len(manifest.env_files))
+        resolved_envs = self._resolve_env_files(manifest)
+        desired = self._merge_runtime_env(manifest.containers, resolved_envs)
 
-            # Update Traefik dynamic config in memory
-            _emit(stream_cb, "traefik", routes=len(manifest.traefik_routes))
-            traefik_cfg = compile_traefik_dynamic_config(manifest.traefik_routes)
-            self._traefik_config = traefik_cfg
+        _emit(
+            stream_cb,
+            "files",
+            env_files=len(manifest.env_files),
+            config_files=len(manifest.config_files),
+        )
+        # Read before the env files are replaced: the log of an old container can hold
+        # the value that this apply rotates away.
+        secret_values = {
+            *self.known_secret_values(),
+            *(value for env_map in resolved_envs.values() for value in env_map.values()),
+        }
+        written_env = self._write_env_files(manifest.env_files, resolved_envs)
+        written_cfg = self._write_config_files(manifest.config_files)
 
-            # Invoke pluggable host hooks (systemd timers, backups, nftables egress)
-            _emit(stream_cb, "hooks")
-            hook_results = self._run_hooks(manifest)
-            hooks_ok = all(bool(v.get("ok", True)) for v in hook_results.values())
+        _emit(stream_cb, "plan", containers=len(desired))
+        observed = self.docker_client.observe(self.config.managed_label)
+        the_plan = plan(desired, observed, remove_orphans=remove_orphans)
 
-            # Observe final state and write v2-compatible deploy receipt
-            _emit(stream_cb, "receipt")
-            final_observed, state_after = self._state_after(desired)
-            self.telemetry.update_container_states(final_observed)
+        log_flush_names = frozenset(
+            (la.container or la.service)
+            for la in manifest.log_archives
+            if la.flush_on_recreate
+        )
+        exec_cfg: ReconcilerConfig = replace(
+            self.config.reconciler_config,
+            log_flush=self.config.reconciler_config.log_flush | log_flush_names,
+        )
 
-            overall_ok = report.ok and hooks_ok
-            report_dict: dict[str, Any] = {
-                "plan": the_plan.summary(),
-                **report.to_dict(),
-                "state": state_after,
-            }
-            target_env = manifest.env or self.config.env
-            target_box = manifest.box_name or self.config.box_name or "unknown"
-            meta: dict[str, Any] = {
-                "env": target_env,
-                "box": target_box,
-                "framework_version": manifest.bay_version,
-                "framework_commit": None,
-                "fleet_commit": manifest.fleet_commit or None,
-                "fleet_dirty": False,
-                "reconcile_rc": 0 if overall_ok else 1,
-            }
-            bundle_for_receipt: dict[str, Any] = {
-                "containers": [container_spec_to_dict(c) for c in manifest.containers],
-            }
-            receipt = build_receipt(
-                meta=meta,
-                bundle=bundle_for_receipt,
-                report=report_dict,
+        _emit(stream_cb, "execute", summary=the_plan.summary())
+        executed = execute(the_plan, self.docker_client, config=exec_cfg)
+        _emit(stream_cb, "settle")
+        report = self._settle(executed)
+
+        # Capture crash forensics for any failed container action
+        forensic_bundles: list[ForensicBundle] = []
+        for failed_res in report.failed:
+            cname = action_target(failed_res.action)
+            bundle = capture_forensics(
+                self.docker_client,
+                cname,
+                failed_res.detail,
+                manifest.fleet_commit,
+                log_lines=self.config.max_log_lines,
+                forensics_dir=self.config.forensics_dir,
+                extra_secrets=secret_values,
+                # Set by the executor for a canary, which it removed again.
+                diagnostics=getattr(failed_res, "diagnostics", None),
             )
-            r_path = receipt_path(target_env, self.config.receipts_dir)
-            write_receipt(receipt, r_path)
+            forensic_bundles.append(bundle)
+        if forensic_bundles:
+            self.telemetry.record_forensic(len(forensic_bundles))
 
-            duration_s = round(time.monotonic() - started, 6)
-            changed = bool(report_dict.get("changed", False))
-            self.telemetry.record_reconcile(
-                ok=overall_ok,
-                duration_seconds=duration_s,
-                changed=changed,
+        # Update Traefik dynamic config in memory
+        _emit(stream_cb, "traefik", routes=len(manifest.traefik_routes))
+        traefik_cfg = compile_traefik_dynamic_config(manifest.traefik_routes)
+        self._traefik_config = traefik_cfg
+
+        # Invoke pluggable host hooks (systemd timers, backups, nftables egress)
+        _emit(stream_cb, "hooks")
+        hook_results = self._run_hooks(manifest)
+        hooks_ok = all(bool(v.get("ok", True)) for v in hook_results.values())
+        warnings = [
+            f"{name}: {result['skipped']} entries skipped, this bayd does not run them"
+            for name, result in hook_results.items()
+            if result.get("supported") is False
+        ]
+
+        # Observe final state and write v2-compatible deploy receipt
+        _emit(stream_cb, "receipt")
+        final_observed, state_after = self._state_after(desired)
+        self.telemetry.update_container_states(final_observed)
+
+        overall_ok = report.ok and hooks_ok
+        report_dict: dict[str, Any] = {
+            "plan": the_plan.summary(),
+            **report.to_dict(),
+            # A container that crashed after its start was still changed.
+            "changed": executed.to_dict()["changed"],
+            "results": [
+                {
+                    "kind": type(res.action).__name__,
+                    "name": action_target(res.action),
+                    "status": res.status,
+                    "detail": scrub_logs(res.detail, extra_secrets=secret_values),
+                }
+                for res in report.results
+            ],
+            "state": state_after,
+        }
+        target_env = manifest.env or self.config.env
+        target_box = manifest.box_name or self.config.box_name or "unknown"
+        meta: dict[str, Any] = {
+            "env": target_env,
+            "box": target_box,
+            "framework_version": manifest.bay_version,
+            "framework_commit": None,
+            "fleet_commit": manifest.fleet_commit or None,
+            "fleet_dirty": False,
+            "reconcile_rc": 0 if overall_ok else 1,
+        }
+        bundle_for_receipt: dict[str, Any] = {
+            "containers": [container_spec_to_dict(c) for c in manifest.containers],
+        }
+        receipt = build_receipt(
+            meta=meta,
+            bundle=bundle_for_receipt,
+            report=report_dict,
+        )
+        r_path = receipt_path(target_env, self.config.receipts_dir)
+        write_receipt(receipt, r_path)
+
+        duration_s = round(time.monotonic() - started, 6)
+        changed = bool(report_dict.get("changed", False))
+        self.telemetry.record_reconcile(
+            ok=overall_ok,
+            duration_seconds=duration_s,
+            changed=changed,
+        )
+
+        # Persist daemon state (keeping the last good manifest for instant rollback)
+        with self.state.update() as st:
+            st.record_applied(manifest.to_dict(), ok=overall_ok)
+            st.traefik_config = traefik_cfg
+            st.applied_history.append(
+                {
+                    "manifest_id": manifest.manifest_id,
+                    "fleet_commit": manifest.fleet_commit,
+                    "verified_signer": verified_signer,
+                    "applied_at": _now_rfc3339(),
+                    "ok": overall_ok,
+                    "changed": changed,
+                    "duration_seconds": duration_s,
+                    "failed_containers": [
+                        action_target(r.action) for r in report.failed
+                    ],
+                    "forensic_ids": [b.bundle_id for b in forensic_bundles],
+                }
             )
 
-            # Persist daemon state (keeping previous manifest for instant rollback)
-            manifest_dict = manifest.to_dict()
-            with self.state.update() as st:
-                if st.current_manifest is not None:
-                    st.previous_manifest = st.current_manifest
-                st.current_manifest = manifest_dict
-                st.traefik_config = traefik_cfg
-                st.applied_history.append(
-                    {
-                        "manifest_id": manifest.manifest_id,
-                        "fleet_commit": manifest.fleet_commit,
-                        "verified_signer": verified_signer,
-                        "applied_at": _now_rfc3339(),
-                        "ok": overall_ok,
-                        "changed": changed,
-                        "duration_seconds": duration_s,
-                        "failed_containers": [
-                            action_target(r.action) for r in report.failed
-                        ],
-                        "forensic_ids": [b.bundle_id for b in forensic_bundles],
-                    }
-                )
-
-            result: dict[str, Any] = {
-                "ok": overall_ok,
-                "changed": changed,
-                "manifest_id": manifest.manifest_id,
-                "fleet_commit": manifest.fleet_commit,
-                "verified_signer": verified_signer,
-                "plan": the_plan.summary(),
-                "results": report_dict["results"],
-                "written_env_files": written_env,
-                "written_config_files": written_cfg,
-                "traefik_routes_count": len(manifest.traefik_routes),
-                "hooks": hook_results,
-                "forensics": [b.to_dict() for b in forensic_bundles],
-                "receipt_path": str(r_path),
-                "duration_seconds": duration_s,
-            }
-            _emit(stream_cb, "complete", ok=overall_ok, changed=changed)
-            return result
+        result: dict[str, Any] = {
+            "ok": overall_ok,
+            "changed": changed,
+            "manifest_id": manifest.manifest_id,
+            "fleet_commit": manifest.fleet_commit,
+            "verified_signer": verified_signer,
+            "plan": the_plan.summary(),
+            "results": report_dict["results"],
+            "written_env_files": written_env,
+            "written_config_files": written_cfg,
+            "traefik_routes_count": len(manifest.traefik_routes),
+            "hooks": hook_results,
+            "warnings": warnings,
+            "forensics": [b.to_dict() for b in forensic_bundles],
+            "receipt_path": str(r_path),
+            "duration_seconds": duration_s,
+        }
+        _emit(stream_cb, "complete", ok=overall_ok, changed=changed)
+        return result
 
     def adopt_v2(self, manifest: HostManifest) -> dict[str, Any]:
         """Non-destructive v2 adoption verifier: reports exact NoOp vs would-recreate diff."""
-        verified_signer = self._verify_signature(manifest)
+        verified_signer = self.check_manifest(manifest)
         resolved_envs = self._resolve_env_files(manifest)
         desired = self._merge_runtime_env(manifest.containers, resolved_envs)
 
@@ -623,15 +873,17 @@ class HostReconciler:
         return report
 
     def rollback(self, *, stream_cb: StreamCallback | None = None) -> dict[str, Any]:
-        """Re-apply the stored ``previous_manifest`` cleanly."""
-        st = self.state.load()
-        if not st.previous_manifest:
-            return {
-                "ok": False,
-                "error": "no previous manifest available for rollback",
-            }
-        prev = HostManifest.from_dict(st.previous_manifest)
-        result = self.apply(prev, stream_cb=stream_cb)
+        """Apply the last good manifest before the current one again."""
+        with self.state.host_lock():
+            # Read under the lock: an apply that runs now can change the target.
+            target = self.state.load().previous_manifest
+            if not target:
+                return {
+                    "ok": False,
+                    "error": "no previous manifest available for rollback",
+                }
+            prev = HostManifest.from_dict(target)
+            result = self._apply_locked(prev, stream_cb=stream_cb)
         return {
             **result,
             "rolled_back_to": prev.manifest_id,

@@ -38,7 +38,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -128,6 +128,10 @@ def build_receipt(
         name = str(result.get("name", ""))
         kind = str(result.get("kind", ""))
         if not name or kind not in _ACTIONS:
+            continue
+        if kind == "Remove" and result.get("status") == "skipped":
+            # Kept, because another change of the pass failed. It is still on
+            # the box, so the receipt must not say that it was removed.
             continue
         actions[name] = _ACTIONS[kind]
         if result.get("status") == "failed":
@@ -286,10 +290,23 @@ def _receipt_lock(path: Path) -> Iterator[None]:
     Serializes ``write_receipt`` (full deploys) and ``stamp_main`` (webhook
     rebuilds) on the same env so concurrent read-modify-write passes never lose
     stamps or race on ``.prev.json``.
+
+    Different users take this lock: bayd as root, the deploy and the webhook as
+    the app user. The umask takes the group's write bit from the mode at the
+    create, so the file is set to 0664 afterwards. When it is another user's
+    file with an older mode, a read-only open is enough: ``flock`` needs no
+    write access. The file is never deleted and made again, because two
+    processes would then hold two different locks.
     """
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.stem}.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o664)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o664)
+    except PermissionError:
+        fd = os.open(lock_path, os.O_RDONLY)
+    else:
+        with suppress(OSError):  # EPERM: only the owner may change the mode
+            os.fchmod(fd, 0o664)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:

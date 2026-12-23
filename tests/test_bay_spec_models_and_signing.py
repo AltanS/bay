@@ -278,11 +278,12 @@ def test_verify_manifest_any_multisigner_revocation_and_legacy_fallback() -> Non
     bob_alias_kid = sign_manifest(base, bob_priv, key_id="different-hint")
     assert verify_manifest_any(bob_alias_kid, signers) == (True, "bob-workstation")
 
-    # Legacy fallback key when signer is not in authorized_signers
+    # Legacy fallback key when signer is not in authorized_signers: the claimed name is
+    # not reported, because nothing proves it
     legacy_with_kid = sign_manifest(base, legacy_priv, key_id="fleet-legacy")
     assert verify_manifest_any(legacy_with_kid, signers, fallback_public_key_b64=legacy_pub) == (
         True,
-        "fleet-legacy",
+        "default",
     )
     legacy_without_kid = sign_manifest(base, legacy_priv, key_id="")
     assert verify_manifest_any(legacy_without_kid, {}, fallback_public_key_b64=legacy_pub) == (

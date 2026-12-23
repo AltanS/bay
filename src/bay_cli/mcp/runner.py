@@ -45,7 +45,7 @@ from bay_cli.mcp.protocol import (
     VALIDATION_ERROR,
     McpToolError,
 )
-from bay_cli.mcp.scrub import SecretScrubber
+from bay_cli.mcp.scrub import SecretScrubber, strip_ansi
 
 BAY_COMMAND: Final[tuple[str, ...]] = (sys.executable, "-P", "-m", "bay_cli")
 
@@ -79,10 +79,12 @@ _MAX_CAPTURE_BYTES: Final = 16 * 1024 * 1024
 _MAX_LINE_BYTES: Final = 256 * 1024
 _LINE_CUT: Final = b" [line truncated]"
 
-_ANSI_RE: Final = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
-)
+#: Instead of output that could not be scrubbed. The exit code is still the real one.
+SCRUB_FAILED: Final = "[output dropped: the scrubber failed]"
+
 _PLAY_RE: Final = re.compile(r"PLAY \[")
+#: How ``bay deploy`` says which choice it made about the infrastructure roles.
+_INFRA_RE: Final = re.compile(r"\bInfrastructure (?:(?P<runs>changes detected)|unchanged)\b")
 
 OperationStatus = Literal["running", "succeeded", "warning", "failed", "cancelled", "crashed"]
 
@@ -156,10 +158,20 @@ def child_env() -> dict[str, str]:
 # ── child output ────────────────────────────────────────────────────────────
 
 
-def strip_ansi(text: str) -> str:
-    """``text`` without colour codes. A code right before a key would hide it from the
-    scrubber, so this comes first."""
-    return _ANSI_RE.sub("", text)
+def _scrub_text(scrubber: SecretScrubber, text: str) -> str:
+    """Never raises, and never returns text that was not scrubbed."""
+    try:
+        return scrubber.scrub_text(text)
+    except Exception:  # noqa: BLE001 - the command ran, and its outcome must not get lost
+        return SCRUB_FAILED
+
+
+def _scrub_payload(scrubber: SecretScrubber, document: Any) -> Any:
+    """As :func:`_scrub_text`, for a JSON document."""
+    try:
+        return scrubber.scrub_payload(document)
+    except Exception:  # noqa: BLE001 - as above
+        return SCRUB_FAILED
 
 
 def parse_json_document(text: str) -> dict[str, Any] | list[Any] | None:
@@ -225,12 +237,17 @@ class _LogPump(threading.Thread):
         self._fd = fd
         self._scrubber = scrubber.stream()
         self.saw_play = False
+        #: Whether ``bay deploy`` included the infrastructure roles. None: it did not say.
+        self.infra_roles: bool | None = None
         self.start()
 
     def run(self) -> None:
         for raw in _iter_lines(self._stream):
             line = strip_ansi(raw.decode("utf-8", errors="replace").rstrip("\r"))
             self.saw_play = self.saw_play or _PLAY_RE.match(line) is not None
+            if self.infra_roles is None and not self.saw_play:
+                choice = _INFRA_RE.search(line)
+                self.infra_roles = None if choice is None else choice["runs"] is not None
             try:
                 clean = self._scrubber.feed(line + "\n")
             except Exception:  # noqa: BLE001 - never write a line that was not scrubbed
@@ -338,9 +355,9 @@ def run_bay_cli(
     document = parse_json_document(raw) if expect_json else None
     result = CliRunResult(
         exit_code=process.returncode,
-        payload=clean.scrub_payload(document),
-        stdout=clean.scrub_text(strip_ansi(raw)),
-        stderr=clean.scrub_text(strip_ansi(err.text())),
+        payload=_scrub_payload(clean, document),
+        stdout=_scrub_text(clean, raw),
+        stderr=_scrub_text(clean, err.text()),
         timed_out=timed_out,
     )
     if result.ok and expect_json and document is None:
@@ -629,9 +646,10 @@ def _run_command(
     if capture is not None:
         raw = capture.text()
         document = parse_json_document(raw)
-        text = scrubber.scrub_text(strip_ansi(raw))
-        if document is not None:
-            text = json.dumps(scrubber.scrub_payload(document))
+        if document is None:
+            text = _scrub_text(scrubber, raw)
+        else:
+            text = json.dumps(_scrub_payload(scrubber, document))
         with contextlib.suppress(OSError):
             write_private(files.stdout, text)
     outcome = _outcome(
@@ -643,8 +661,8 @@ def _run_command(
         saw_play=pump.saw_play,
     )
     if outcome["error"]:
-        outcome["error"] = scrubber.scrub_text(outcome["error"])
-    return outcome
+        outcome["error"] = _scrub_text(scrubber, outcome["error"])
+    return {**outcome, "infra_roles": pump.infra_roles}
 
 
 def run_operation(op_dir: Path, op_id: str) -> int:

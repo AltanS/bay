@@ -55,6 +55,9 @@ from bay_cli.mcp.runner import (
     write_json,
 )
 
+#: Running read-only operations per fleet. Each one is a detached process, so without a
+#: limit an agent that starts them in a loop fills the machine.
+MAX_RUNNING_READS: Final = 4
 #: Below the 60 seconds after which some clients give up on a tool call.
 MAX_WAIT_SECONDS: Final = 45.0
 DEFAULT_WAIT_SECONDS: Final = 25.0
@@ -180,6 +183,8 @@ class OperationSnapshot:
     exit_code: int | None = None
     #: None: nobody can tell, so look at the box before you act.
     box_touched: bool | None = None
+    #: Whether `bay deploy` chose to run the infrastructure roles. None: it did not say.
+    infra_roles: bool | None = None
     receipt_unpushed: bool = False
     finished_at: str | None = None
     cancel_requested: bool = False
@@ -222,6 +227,7 @@ class OperationSnapshot:
             "error": self.error,
             "note": self.note,
             "cancel_requested": self.cancel_requested or None,
+            "infra_roles": self.infra_roles,
             "metadata": dict(self.metadata) if self.metadata else None,
         }
         if self.log is not None:
@@ -433,6 +439,7 @@ def _snapshot(
         fleet=fleet_display_name(Path(fleet_dir)) if fleet_dir else None,
         exit_code=done.get("exit_code"),
         box_touched=done.get("box_touched"),
+        infra_roles=done.get("infra_roles"),
         receipt_unpushed=bool(done.get("receipt_unpushed")),
         finished_at=finished_at,
         cancel_requested="cancel_requested_at" in meta,
@@ -523,11 +530,8 @@ class OperationManager:
             "metadata": to_jsonable(dict(metadata or {})),
             "created_at": now_iso(),
         }
-        if mutating:
-            with self._mutation_slot(directory, root):
-                ctx.raise_if_cancelled()
-                self._launch(files, spec, ctx)
-        else:
+        with self._start_slot(directory, root, mutating=mutating):
+            ctx.raise_if_cancelled()
             self._launch(files, spec, ctx)
 
         progress = _ProgressReporter(files.log, ctx)
@@ -579,13 +583,17 @@ class OperationManager:
                 _remove(files)
 
     @contextlib.contextmanager
-    def _mutation_slot(self, directory: Path, root: Path | None) -> Iterator[None]:
-        """Let one change per fleet start, also when several servers try at once.
+    def _start_slot(
+        self, directory: Path, root: Path | None, *, mutating: bool
+    ) -> Iterator[None]:
+        """Let one change and a few reads per fleet run, also when several servers start
+        some at once.
 
-        The slot is held until the new runner has its lock. From then on that lock
-        makes the next check here fail.
+        The slot is held until the new runner has its lock. From then on that lock makes
+        the next check here count it. Reads and changes do not wait for each other.
         """
-        slot = take_lock(directory / ".start.lock", seconds=_START_SECONDS)
+        name = ".start.lock" if mutating else ".start-read.lock"
+        slot = take_lock(directory / name, seconds=_START_SECONDS)
         if slot is None:
             raise McpToolError(
                 POLICY_REFUSED,
@@ -594,11 +602,30 @@ class OperationManager:
                 data={"reason": "fleet_busy"},
             )
         try:
-            self._refuse_when_busy(directory, root)
+            if mutating:
+                self._refuse_when_busy(directory, root)
+            else:
+                self._refuse_too_many_reads(directory)
             yield
         finally:
             fcntl.flock(slot, fcntl.LOCK_UN)
             os.close(slot)
+
+    @staticmethod
+    def _refuse_too_many_reads(directory: Path) -> None:
+        """Counts files and not what this server started: operations outlive their server."""
+        running = [
+            files.operation_id
+            for files in _operations(directory)
+            if (read_json(files.cmd) or {}).get("mutating") is False and _is_running(files)
+        ]
+        if len(running) >= MAX_RUNNING_READS:
+            raise McpToolError(
+                POLICY_REFUSED,
+                f"busy: {len(running)} read-only operations already run on this fleet",
+                hint="Wait for one with bay_op_status, or stop one with bay_op_cancel.",
+                data={"reason": "fleet_busy", "operation_ids": running},
+            )
 
     @staticmethod
     def _refuse_when_busy(directory: Path, root: Path | None) -> None:

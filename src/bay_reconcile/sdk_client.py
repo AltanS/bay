@@ -29,6 +29,7 @@ from .observe import (
 from .observe import (
     MANAGED_LABEL,
     STACK_LABEL,
+    parse_port_specs,
     parse_state,
 )
 
@@ -37,28 +38,18 @@ from .observe import (
 _FINISHED = frozenset({"created", "exited", "dead", "removing"})
 
 
-def _ctr_port_key(ctr: str) -> str:
-    """Container-port key for the docker SDK ``ports`` mapping.
-
-    Preserve an explicit protocol suffix (e.g. ``3478/udp``); default bare
-    ports to ``/tcp``. Without this, ``3478/udp`` became ``3478/udp/tcp`` and
-    Docker rejected it with "unknown protocol".
-    """
-    return ctr if "/" in ctr else f"{ctr}/tcp"
-
-
 def _ports_to_sdk(ports: Sequence[str]) -> dict[str, object]:
-    """'<ip>:<host>:<ctr>[/proto]' / '<host>:<ctr>[/proto]' -> docker SDK ``ports`` mapping."""
-    out: dict[str, object] = {}
-    for raw in ports:
-        parts = str(raw).split(":")
-        if len(parts) == 3:
-            ip, host, ctr = parts
-            out[_ctr_port_key(ctr)] = (ip, host)
-        elif len(parts) == 2:
-            host, ctr = parts
-            out[_ctr_port_key(ctr)] = host
-    return out
+    """'[<ip>:]<host>:<ctr>[/proto]' entries -> docker SDK ``ports`` mapping.
+
+    The key keeps an explicit protocol (``3478/udp``) and is ``/tcp`` without
+    one. A container port with several bindings maps to a list; with one, to
+    the plain value. Raises ValueError for an entry that does not parse.
+    """
+    bindings: dict[str, list[object]] = {}
+    for port in parse_port_specs(ports):
+        binding = (port.host_ip, port.host_port) if port.host_ip else port.host_port
+        bindings.setdefault(port.container_port, []).append(binding)
+    return {key: found[0] if len(found) == 1 else found for key, found in bindings.items()}
 
 
 class SdkDockerClient:
@@ -106,10 +97,18 @@ class SdkDockerClient:
     def observe(self, managed_label: str) -> dict[str, ContainerState]:
         out: dict[str, ContainerState] = {}
         local_ids: dict[str, str | None] = {}
-        for ctr in self._c.containers.list(all=True):
-            reference = (ctr.attrs.get("Config") or {}).get("Image")
+        # The SDK inspects each listed container. A one-shot (a job, a release)
+        # can end in between, and its NotFound must not stop the deploy. Only
+        # that error is skipped: any other one would give a partial view, and
+        # the planner would create what it does not see.
+        for ctr in self._c.containers.list(all=True, ignore_removed=True):
+            try:
+                attrs = ctr.attrs
+            except docker.errors.NotFound:
+                continue
+            reference = (attrs.get("Config") or {}).get("Image")
             state = parse_state(
-                ctr.attrs,
+                attrs,
                 managed_label=managed_label,
                 hash_label=_HASH_LABEL,
                 local_image_id=self._local_image_id(reference, local_ids),
@@ -210,7 +209,31 @@ class SdkDockerClient:
         if spec.wires_networks:
             self._create_wired(spec, kwargs)
             return
-        self._c.containers.run(**kwargs)
+        try:
+            self._c.containers.run(**kwargs)
+        except Exception as exc:
+            self._discard_unstarted(str(kwargs["name"]), spec.config_hash, exc)
+            raise
+
+    def _discard_unstarted(self, name: str, config_hash: str, error: Exception) -> None:
+        """Remove what a failed ``containers.run`` left: created, but not started.
+
+        The SDK creates first and starts second, so a start that fails (a port
+        in use, a bad mount) leaves a container with the new config hash.
+
+        ``run`` does not say which of the two failed, so this must not touch a
+        container that was there before. Docker's 409 is a name conflict: the
+        name belongs to another container. Otherwise only one that never ran
+        and carries this very config hash goes; a live one is ``running``.
+        """
+        if getattr(error, "status_code", None) == 409:
+            return
+        try:
+            ctr = self._c.containers.get(name)
+            if ctr.status == "created" and (ctr.labels or {}).get(_HASH_LABEL) == config_hash:
+                ctr.remove(force=True)
+        except Exception:  # noqa: BLE001 - never mask the start error; the planner recreates it
+            pass
 
     def _create_wired(self, spec: ContainerSpec, kwargs: dict[str, Any]) -> None:
         """Create, attach every network (fixed addresses where pinned), then start.

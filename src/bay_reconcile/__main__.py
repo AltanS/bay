@@ -24,7 +24,12 @@ def reconcile(
 ) -> tuple[int, dict[str, object]]:
     """Observe -> plan -> (execute). Returns (exit_code, json-able report)."""
     observed = client.observe(bundle.managed_label)
-    the_plan = plan(bundle.containers, observed, remove_orphans=bundle.remove_orphans)
+    the_plan = plan(
+        bundle.containers,
+        observed,
+        remove_orphans=bundle.remove_orphans,
+        stack=bundle.stack,
+    )
 
     if plan_only:
         # `containers` is what `bay plan --remote` turns into steps: one entry

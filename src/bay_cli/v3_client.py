@@ -12,6 +12,7 @@ Ansible completely.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import shlex
@@ -21,6 +22,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,7 +40,11 @@ DEFAULT_APPLY_TIMEOUT = 180.0
 
 
 class BaydClientError(BayError):
-    """Structured transport or API error returned by ``bayd`` or SSH bridge."""
+    """Structured transport or API error returned by ``bayd`` or SSH bridge.
+
+    ``connect_failed`` means that no connection was made, so the box did not get
+    the request. It is the only state in which a mutating call may be sent again.
+    """
 
     def __init__(
         self,
@@ -50,6 +56,7 @@ class BaydClientError(BayError):
         payload: dict[str, Any] | None = None,
         hint: str | None = None,
         timed_out: bool = False,
+        connect_failed: bool = False,
     ) -> None:
         super().__init__(message, code=ErrorCode.REMOTE_ERROR, hint=hint)
         self.status_code = status_code
@@ -57,6 +64,7 @@ class BaydClientError(BayError):
         self.box_name = box_name
         self.payload = payload
         self.timed_out = timed_out
+        self.connect_failed = connect_failed
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -101,6 +109,84 @@ def _normalize_base_url(base_url: str) -> str:
     if "://" not in url:
         url = f"http://{url}"
     return url
+
+
+class ConnectPhaseError(OSError):
+    """The TCP connect failed (refused, unresolved, unreachable or timed out).
+
+    ``urllib`` wraps a failed connect and a failed send in the same ``URLError``,
+    so the connection classes below mark the first one. ``__cause__`` is the
+    original error.
+    """
+
+
+class _MarkConnectErrors:
+    """Mixin for ``http.client`` connections: a failed ``connect`` is marked."""
+
+    def connect(self) -> None:
+        try:
+            super().connect()  # type: ignore[misc]
+        except ssl.SSLError:
+            # The host did answer. A bad certificate is no reason to take another way in.
+            raise
+        except OSError as exc:
+            raise ConnectPhaseError(str(exc)) from exc
+
+
+class _HTTPConnection(_MarkConnectErrors, http.client.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_MarkConnectErrors, http.client.HTTPSConnection):
+    pass
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPConnection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext | None) -> None:
+        super().__init__(context=context)
+        self._bay_context = context
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPSConnection, req, context=self._bay_context)
+
+
+def open_bayd_url(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    ssl_context: ssl.SSLContext | None = None,
+) -> Any:
+    """``urllib.request.urlopen``, but :func:`is_connect_failure` can read its errors."""
+    opener = urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(ssl_context))
+    return opener.open(req, timeout=timeout)
+
+
+def is_connect_failure(exc: BaseException) -> bool:
+    """True only when the request of :func:`open_bayd_url` never left this machine."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, ConnectPhaseError)
+
+
+#: Calls that change the box. When their answer is lost, the result is unknown.
+_MUTATING_PATHS = ("/v1/apply", "/v1/rollback")
+
+
+def _unknown_result_note(path: str) -> str:
+    """What to do after a mutating call lost its answer. Empty for a read-only call."""
+    if path not in _MUTATING_PATHS:
+        return ""
+    note = (
+        "; the result is unknown and the box may still be working. "
+        "Check it with `bay v3 status` first"
+    )
+    if path == "/v1/rollback":
+        return f"{note}. Do not repeat the rollback: a second one goes back to the bad manifest"
+    return note
 
 
 class BaydClient:
@@ -156,8 +242,8 @@ class BaydClient:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         effective_timeout = self.timeout if timeout is None else timeout
         try:
-            return urllib.request.urlopen(
-                req, timeout=effective_timeout, context=self.ssl_context
+            return open_bayd_url(
+                req, timeout=effective_timeout, ssl_context=self.ssl_context
             )
         except urllib.error.HTTPError as exc:
             raw_err = exc.read()
@@ -180,27 +266,37 @@ class BaydClient:
                 box_name=self.box_name,
                 payload=payload,
             ) from exc
-        except TimeoutError as exc:
-            raise BaydClientError(
-                f"bayd {method} {path} timed out after {effective_timeout:g}s at {self.base_url}",
-                status_code=None,
-                endpoint=path,
-                box_name=self.box_name,
-                hint="Inspect live box state via `bay v3 status` before retrying.",
-                timed_out=True,
-            ) from exc
-        except (urllib.error.URLError, OSError) as exc:
-            is_timeout = isinstance(exc, urllib.error.URLError) and isinstance(
-                exc.reason, TimeoutError
+        except (OSError, http.client.HTTPException) as exc:
+            raise self._transport_error(method, path, exc, timeout=effective_timeout) from exc
+
+    def _transport_error(
+        self, method: str, path: str, exc: Exception, *, timeout: float
+    ) -> BaydClientError:
+        """Say whether the request never reached the box, or only its answer is missing."""
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        connect_failed = is_connect_failure(exc)
+        cause = reason.__cause__ if isinstance(reason, ConnectPhaseError) else reason
+        timed_out = isinstance(cause, TimeoutError)
+        if connect_failed:
+            message = f"bayd {method} {path} unreachable at {self.base_url}: {reason}"
+            hint = "Check Tailnet connectivity, bayd service health, or fall back to SSH bridge."
+        else:
+            what = (
+                f"timed out after {timeout:g}s at {self.base_url}"
+                if timed_out
+                else f"got no complete answer from {self.base_url}: {reason}"
             )
-            raise BaydClientError(
-                f"bayd {method} {path} unreachable at {self.base_url}: {exc}",
-                status_code=None,
-                endpoint=path,
-                box_name=self.box_name,
-                hint="Check Tailnet connectivity, bayd service health, or fall back to SSH bridge.",
-                timed_out=is_timeout,
-            ) from exc
+            message = f"bayd {method} {path} {what}{_unknown_result_note(path)}"
+            hint = "Inspect live box state via `bay v3 status` before retrying."
+        return BaydClientError(
+            message,
+            status_code=None,
+            endpoint=path,
+            box_name=self.box_name,
+            hint=hint,
+            timed_out=timed_out,
+            connect_failed=connect_failed,
+        )
 
     def _request_json(
         self,
@@ -225,14 +321,9 @@ class BaydClient:
                 timeout=timeout,
             ) as resp:
                 raw = resp.read()
-        except TimeoutError as exc:
-            raise BaydClientError(
-                f"bayd {method} {path} timed out reading response from {self.base_url}",
-                status_code=None,
-                endpoint=path,
-                box_name=self.box_name,
-                hint="Inspect live box state via `bay v3 status` before retrying.",
-                timed_out=True,
+        except (OSError, http.client.HTTPException) as exc:
+            raise self._transport_error(
+                method, path, exc, timeout=self.timeout if timeout is None else timeout
             ) from exc
         try:
             parsed = json.loads(raw.decode("utf-8"))
@@ -295,63 +386,66 @@ class BaydClient:
 
         encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
         final_result: dict[str, Any] | None = None
-        try:
-            with self._open(
-                "POST",
-                "/v1/apply",
-                body=encoded,
-                extra_headers={"Accept": "application/x-ndjson"},
-                timeout=self.apply_timeout,
-            ) as resp:
-                while True:
+        with self._open(
+            "POST",
+            "/v1/apply",
+            body=encoded,
+            extra_headers={"Accept": "application/x-ndjson"},
+            timeout=self.apply_timeout,
+        ) as resp:
+            while True:
+                # Only the read is guarded: an error of ``stream_cb`` is the caller's own.
+                try:
                     raw_line = resp.readline()
-                    if not raw_line:
-                        break
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except ValueError as exc:
-                        raise BaydClientError(
-                            f"bayd streaming /v1/apply returned invalid NDJSON: {line[:120]}",
-                            endpoint="/v1/apply",
-                            box_name=self.box_name,
-                        ) from exc
-                    if not isinstance(event, dict):
-                        continue
-                    stream_cb(event)
-                    ev_type = event.get("event")
-                    if ev_type == "error":
-                        raise BaydClientError(
-                            f"bayd streaming apply error: {event.get('error', 'unknown error')}",
-                            endpoint="/v1/apply",
-                            box_name=self.box_name,
-                            payload=event,
-                        )
-                    if ev_type == "result" and isinstance(event.get("data"), dict):
-                        final_result = dict(event["data"])
-        except TimeoutError as exc:
-            raise BaydClientError(
-                f"bayd POST /v1/apply stream timed out at {self.base_url}",
-                status_code=None,
-                endpoint="/v1/apply",
-                box_name=self.box_name,
-                hint="Inspect live box state via `bay v3 status` before retrying.",
-                timed_out=True,
-            ) from exc
+                except (OSError, http.client.HTTPException) as exc:
+                    raise self._transport_error(
+                        "POST", "/v1/apply", exc, timeout=self.apply_timeout
+                    ) from exc
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError as exc:
+                    raise BaydClientError(
+                        f"bayd streaming /v1/apply returned invalid NDJSON: {line[:120]}",
+                        endpoint="/v1/apply",
+                        box_name=self.box_name,
+                    ) from exc
+                if not isinstance(event, dict):
+                    continue
+                stream_cb(event)
+                ev_type = event.get("event")
+                if ev_type == "error":
+                    raise BaydClientError(
+                        f"bayd streaming apply error: {event.get('error', 'unknown error')}",
+                        endpoint="/v1/apply",
+                        box_name=self.box_name,
+                        payload=event,
+                    )
+                if ev_type == "result" and isinstance(event.get("data"), dict):
+                    final_result = dict(event["data"])
 
         if final_result is None:
             raise BaydClientError(
-                "bayd streaming /v1/apply closed without a final result event",
+                "bayd streaming /v1/apply closed without a final result event"
+                f"{_unknown_result_note('/v1/apply')}",
                 endpoint="/v1/apply",
                 box_name=self.box_name,
             )
         return final_result
 
     def rollback(self) -> dict[str, Any]:
-        """Call ``POST /v1/rollback``."""
-        return self._request_json("POST", "/v1/rollback", json_body={})
+        """Call ``POST /v1/rollback``. It is an apply on the box, so it gets the apply limit.
+
+        Never retried here: a second rollback goes back to the manifest that the
+        first one replaced.
+        """
+        return self._request_json(
+            "POST", "/v1/rollback", json_body={}, timeout=self.apply_timeout
+        )
 
     def adopt(self, manifest: HostManifest | Mapping[str, Any]) -> dict[str, Any]:
         """Call ``POST /v1/adopt`` to verify zero-restart v2 -> v3 adoption."""
@@ -389,6 +483,19 @@ class BaydClient:
         return data.decode("utf-8", errors="replace")
 
 
+def _replica_base(name: str, names: set[str]) -> str | None:
+    """``web`` for the replica ``web-2``, or None when ``name`` is a service of its own.
+
+    ``bayd`` uses the same rule. It is a replica only when no container has the
+    base name and ``<base>-1`` is in the same manifest. A service called
+    ``api-2`` next to ``api`` must not get the env of ``api``.
+    """
+    base, sep, suffix = name.rpartition("-")
+    if sep and suffix.isdigit() and base not in names and f"{base}-1" in names:
+        return base
+    return None
+
+
 def manifest_to_reconcile_bundle(
     manifest: HostManifest,
     *,
@@ -409,6 +516,7 @@ def manifest_to_reconcile_bundle(
         for svc, vals in resolved_envs.items():
             env_lookup[svc] = dict(vals)
 
+    names = {spec.name for spec in manifest.containers}
     bundle_containers: list[dict[str, Any]] = []
     for spec in manifest.containers:
         raw = container_spec_to_dict(spec)
@@ -424,8 +532,8 @@ def manifest_to_reconcile_bundle(
         if not raw.get("env"):
             merged = env_lookup.get(spec.name)
             if merged is None:
-                base, sep, suffix = spec.name.rpartition("-")
-                if sep and suffix.isdigit():
+                base = _replica_base(spec.name, names)
+                if base is not None:
                     merged = env_lookup.get(base)
             if merged:
                 raw["env"] = dict(merged)
@@ -443,6 +551,42 @@ def manifest_to_reconcile_bundle(
         "signature": manifest.signature,
         "signer_key_id": manifest.signer_key_id,
     }
+
+
+#: ``bay_reconcile.planner.describe`` action word -> the action kind of a bayd plan.
+_KIND_BY_ACTION_WORD = {
+    "noop": "NoOp",
+    "create": "Create",
+    "recreate": "Recreate",
+    "remove": "Remove",
+}
+
+
+def _plan_actions(containers: object, manifest: HostManifest) -> list[dict[str, str]] | None:
+    """``[{kind, name}]`` as bayd reports it, or None when the box sent another shape.
+
+    ``describe`` calls a canary swap a ``recreate`` and marks it with the
+    ``zero_downtime`` reason.
+    """
+    if not isinstance(containers, list):
+        return None
+    actions: list[dict[str, str]] = []
+    for entry in containers:
+        if not isinstance(entry, Mapping):
+            return None
+        name = entry.get("name")
+        kind = _KIND_BY_ACTION_WORD.get(str(entry.get("action")))
+        if not isinstance(name, str) or not name or kind is None:
+            return None
+        reasons = entry.get("reasons")
+        if kind == "Recreate" and isinstance(reasons, list):
+            if any(str(r).startswith("zero_downtime:") for r in reasons):
+                kind = "CanarySwap"
+        actions.append({"kind": kind, "name": name})
+    # The planner gives one action for each container of the manifest.
+    if {spec.name for spec in manifest.containers} - {a["name"] for a in actions}:
+        return None
+    return actions
 
 
 _REMOTE_RECONCILE_SHIM = (
@@ -565,6 +709,36 @@ class SshBridgeClient:
                 box_name=self.box_name or self.host,
             ) from exc
 
+    def _refuse_sealed_env_files(
+        self,
+        manifest: HostManifest,
+        resolved_envs: Mapping[str, Mapping[str, str]] | None,
+    ) -> None:
+        """Stop before SSH when a service would start without its secrets.
+
+        Only ``bayd`` has the key that opens a sealed env file. Without the
+        values the container starts with no secrets but keeps the intended
+        config hash, so the next plan calls it ``NoOp``.
+        """
+        known = resolved_envs or {}
+        missing = sorted(
+            {
+                ef.service
+                for ef in manifest.env_files
+                if ef.encrypted_box_payload and not known.get(ef.service)
+            }
+        )
+        if missing:
+            box = self.box_name or self.host
+            raise BaydClientError(
+                f"refusing the SSH bridge to {box}: the secrets of {', '.join(missing)} are "
+                "sealed for bayd, and SSH would start the containers without them. "
+                "Make bayd reachable and try again",
+                endpoint="ssh://bay_reconcile",
+                box_name=box,
+                hint="Check the tailnet or the tunnel to the box, and bayd.service on it.",
+            )
+
     def _run_reconcile(
         self,
         manifest: HostManifest,
@@ -678,21 +852,35 @@ class SshBridgeClient:
         remove_orphans: bool = False,
         resolved_envs: Mapping[str, Mapping[str, str]] | None = None,
     ) -> dict[str, Any]:
-        """Run ``python3 -m bay_reconcile --plan-only`` over multiplexed SSH."""
+        """Run ``python3 -m bay_reconcile --plan-only`` over multiplexed SSH.
+
+        ``actions``, ``summary`` and ``is_noop`` have the shape of a bayd plan,
+        because the policy gate reads both.
+        """
+        self._refuse_sealed_env_files(manifest, resolved_envs)
         raw = self._run_reconcile(
             manifest,
             plan_only=True,
             remove_orphans=remove_orphans,
             resolved_envs=resolved_envs,
         )
-        raw_plan = raw.get("plan")
-        summary: dict[str, Any] = dict(raw_plan) if isinstance(raw_plan, Mapping) else {}
-        is_noop = all(
-            int(v) == 0 for k, v in summary.items() if k != "noop" and isinstance(v, int)
-        )
-        raw.setdefault("summary", summary)
-        raw.setdefault("is_noop", is_noop)
-        return raw
+        if raw.get("ok") is False:
+            return {**raw, "actions": [], "summary": {}, "is_noop": False}
+        actions = _plan_actions(raw.get("containers"), manifest)
+        if actions is None:
+            raise BaydClientError(
+                "SSH bridge returned a plan that this CLI cannot read "
+                "(no action for each container)",
+                endpoint="ssh://bay_reconcile",
+                box_name=self.box_name or self.host,
+                hint="Update Bay on the box, or make bayd reachable.",
+            )
+        return {
+            **raw,
+            "actions": actions,
+            "summary": dict(Counter(a["kind"] for a in actions)),
+            "is_noop": all(a["kind"] == "NoOp" for a in actions),
+        }
 
     def apply(
         self,
@@ -703,6 +891,7 @@ class SshBridgeClient:
         resolved_envs: Mapping[str, Mapping[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Run ``python3 -m bay_reconcile`` over multiplexed SSH."""
+        self._refuse_sealed_env_files(manifest, resolved_envs)
         if stream_cb is not None:
             stream_cb(
                 {
@@ -753,7 +942,14 @@ class AutoFallbackClient:
             return self.bayd.status(env=env)
         except BaydClientError as exc:
             if exc.status_code is None and self.ssh is not None:
-                return self.ssh.status(env=env)
+                # The receipt is still useful, but the operator must see that the
+                # daemon is down. ``ok`` stays as it is, scripts read it.
+                return {
+                    **self.ssh.status(env=env),
+                    "transport": "ssh",
+                    "bayd_reachable": False,
+                    "bayd_error": str(exc),
+                }
             raise
 
     def plan(
@@ -783,10 +979,10 @@ class AutoFallbackClient:
                 stream_cb=stream_cb,
             )
         except BaydClientError as exc:
-            # Never auto-fallback to SSH after a timeout on a mutating apply:
-            # bayd may already have started applying the manifest (e.g. during
-            # a CanarySwap healthcheck wait). Only fallback on connect errors.
-            if exc.status_code is None and not exc.timed_out and self.ssh is not None:
+            # Only when no connection was made. After a timeout or a dropped
+            # connection bayd may have applied the manifest already, or still be
+            # at it, and a second apply over SSH would run next to it.
+            if exc.connect_failed and self.ssh is not None:
                 return self.ssh.apply(
                     manifest,
                     remove_orphans=remove_orphans,

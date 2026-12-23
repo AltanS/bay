@@ -6,8 +6,10 @@ forwarding reaches, so a tool takes a registered fleet *name* and never a path.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -133,21 +135,30 @@ def fleet_display_name(fleet_dir: Path) -> str | None:
 
 
 def resolve_startup_fleet(value: str | Path) -> StartupFleet:
-    """The fleet the *operator* pinned: a folder path, or a registered name.
+    """The fleet the *operator* pinned: a registered name, or a folder path.
+
+    A registered name wins over a folder with that name in the working directory, because
+    a client starts the server in the repository it works on, and that one can be
+    untrusted. ``./name`` means the folder.
 
     Only for ``--fleet`` and ``BAY_FLEET``. Tool arguments go through
     :meth:`McpConfig.resolve_fleet`, which accepts no paths.
     """
-    path = Path(value).expanduser().resolve()
-    if not _is_fleet(path):
-        registered = registered_fleets().get(str(value))
-        if registered is None:
+    # The pattern has no separator and no leading dot or tilde, so a path never fits.
+    is_name = SAFE_IDENT_RE.fullmatch(str(value)) is not None
+    path = registered_fleets().get(str(value)) if is_name else None
+    if path is None:
+        path = Path(value).expanduser().resolve()
+        if not _is_fleet(path):
             raise BayError(
                 f"not a fleet: {value} (no {_FLEET_FILE} there, and no registered fleet "
                 "has that name)",
                 hint="Pass a fleet folder or a name that `bay fleet ls` lists.",
             )
-        path = registered
+    # Never on stdout: that is the protocol. (Without a stderr, `print` would go there.)
+    if sys.stderr is not None:
+        with contextlib.suppress(OSError, ValueError):
+            print(f"bay mcp: using the fleet at {path}", file=sys.stderr)
     return StartupFleet(path=path, name=fleet_display_name(path))
 
 

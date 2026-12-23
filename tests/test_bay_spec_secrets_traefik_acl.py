@@ -129,9 +129,11 @@ def test_traefik_multibox_ha_and_middlewares() -> None:
     ]
     assert web_lb["healthCheck"] == {"path": "/health", "interval": "10s", "timeout": "3s"}
 
-    # Admin route has PathPrefix, Tailnet IPAllowList, Passkey ForwardAuth, custom middleware
+    # Admin route has a path rule, Tailnet IPAllowList, Passkey ForwardAuth, custom middleware
     admin_router = http["routers"]["admin-router"]
-    assert admin_router["rule"] == "Host(`admin.example.com`) && PathPrefix(`/panel`)"
+    assert admin_router["rule"] == (
+        "Host(`admin.example.com`) && (Path(`/panel`) || PathPrefix(`/panel/`))"
+    )
     assert admin_router["middlewares"] == [
         "bay-security-headers",
         "bay-tailnet-allowlist",

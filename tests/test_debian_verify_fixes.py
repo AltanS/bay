@@ -88,7 +88,9 @@ def test_bayd_client_apply_timeout_and_no_ssh_fallback_on_timeout() -> None:
 
     class _ConnectFailBayd:
         def apply(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            raise BaydClientError("connection refused", status_code=None, timed_out=False)
+            raise BaydClientError(
+                "connection refused", status_code=None, timed_out=False, connect_failed=True
+            )
 
     class _FakeSsh:
         def __init__(self) -> None:

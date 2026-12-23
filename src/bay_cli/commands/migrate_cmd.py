@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any
@@ -11,7 +10,7 @@ from typing import Annotated, Any
 import typer
 
 from bay_cli import console
-from bay_cli.context import Context
+from bay_cli.context import Context, context_from
 
 app = typer.Typer(
     help="Zero-downtime, reversible v2-to-v3 server migration workflow.",
@@ -19,21 +18,13 @@ app = typer.Typer(
 )
 
 
-def _resolve_fleet_dir(ctx: typer.Context, fleet: Path | None) -> Path:
-    if fleet is not None:
-        return fleet.expanduser().resolve()
-    for candidate_obj in (getattr(ctx, "obj", None), getattr(ctx.find_root(), "obj", None)):
-        if isinstance(candidate_obj, Context):
-            return candidate_obj.fleet_root
-        global_fleet = getattr(candidate_obj, "fleet", None)
-        if global_fleet is not None:
-            return Path(global_fleet).expanduser().resolve()
-        if isinstance(candidate_obj, Mapping) and candidate_obj.get("fleet_root"):
-            return Path(str(candidate_obj["fleet_root"])).expanduser().resolve()
-    env_fleet = os.environ.get("BAY_FLEET")
-    if env_fleet:
-        return Path(env_fleet).expanduser().resolve()
-    return Path.cwd().resolve()
+def _fleet_root(ctx: typer.Context, fleet: Path | None) -> Path:
+    """The fleet of this command, found the same way as for every other verb.
+
+    The fleet line that Bay prints uses the same order, so the two cannot differ.
+    """
+    cx = Context.resolve(fleet) if fleet is not None else context_from(ctx)
+    return cx.fleet_root
 
 
 def _emit_json(payload: Mapping[str, Any]) -> None:
@@ -70,7 +61,7 @@ def preflight(
     """Verify fleet readiness and classify boxes into v2 (ansible) vs v3 (bayd)."""
     from bay_cli import v3_migrate
 
-    fleet_dir = _resolve_fleet_dir(ctx, fleet)
+    fleet_dir = _fleet_root(ctx, fleet)
     report = v3_migrate.preflight_fleet(fleet_dir, env, boxes=box or None)
     data = report.to_dict()
 
@@ -124,7 +115,7 @@ def prepare(
     """Provision signing/box keys and emit Ansible role vars for zero-downtime bayd install."""
     from bay_cli import v3_migrate
 
-    fleet_dir = _resolve_fleet_dir(ctx, fleet)
+    fleet_dir = _fleet_root(ctx, fleet)
     try:
         result = v3_migrate.prepare_box_migration(
             fleet_dir,
@@ -140,7 +131,12 @@ def prepare(
         _emit_json(result)
     else:
         console.header(f"Prepared Box '{box_name}' for Bay v3")
-        console.success(f"Public keys written to {result['keys_public_path']}")
+        if result["signing_key_created"] or result["box_key_created"]:
+            console.success(f"Public keys written to {result['keys_public_path']}")
+        else:
+            console.info(f"Public keys unchanged: {result['keys_public_path']}")
+        for warn in result["warnings"]:
+            console.warning(warn)
         console.info(f"Private keys directory (mode 0700): {result['keys_private_dir']}")
         console.info(f"Signing key ID: {result['signing_key_id'] or 'none'}")
         for idx, step in enumerate(result["next_steps"], start=1):
@@ -163,6 +159,13 @@ def verify(
         str | None,
         typer.Option("--env", "-e", help="Environment name when compiling manifest from fleet."),
     ] = None,
+    allow_unmanaged: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unmanaged",
+            help="Accept managed containers that the manifest leaves out, after you checked them.",
+        ),
+    ] = False,
     token: Annotated[
         str | None,
         typer.Option("--token", envvar="BAYD_BEARER_TOKEN", help="Bearer token for bayd API."),
@@ -180,7 +183,7 @@ def verify(
     """Run read-only POST /v1/adopt to prove 100% zero-restart container adoption."""
     from bay_cli import v3_migrate
 
-    fleet_dir = _resolve_fleet_dir(ctx, fleet)
+    fleet_dir = _fleet_root(ctx, fleet)
     try:
         manifest = v3_migrate.load_or_compile_manifest(
             fleet_dir,
@@ -197,6 +200,7 @@ def verify(
         endpoint,
         token=token,
         device=device,
+        allow_unmanaged=allow_unmanaged,
     )
     data = report.to_dict()
 
@@ -214,10 +218,18 @@ def verify(
             for item in report.would_recreate:
                 reasons = ", ".join(str(r) for r in (item.get("reasons") or ())) or "drift"
                 console.warning(f"  {item.get('name')}: {item.get('action')} ({reasons})")
+            if report.unmanaged_or_orphaned:
+                console.warning(
+                    "Managed on the box, not in the manifest: "
+                    + ", ".join(report.unmanaged_or_orphaned)
+                )
             if report.safe_for_zero_downtime_cutover:
                 console.success("Safe for zero-downtime cutover (0 containers would restart).")
             else:
-                console.error("Cutover blocked: one or more containers would restart.")
+                console.error(
+                    v3_migrate.cutover_block_reason(report, allow_unmanaged=allow_unmanaged)
+                    or "Cutover blocked."
+                )
 
     if not report.safe_for_zero_downtime_cutover:
         raise typer.Exit(code=1)
@@ -246,6 +258,13 @@ def cutover(
             help="Allow cutover even when drift would restart one or more containers.",
         ),
     ] = False,
+    allow_unmanaged: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unmanaged",
+            help="Accept managed containers that the manifest leaves out, after you checked them.",
+        ),
+    ] = False,
     token: Annotated[
         str | None,
         typer.Option("--token", envvar="BAYD_BEARER_TOKEN", help="Bearer token for bayd API."),
@@ -263,7 +282,7 @@ def cutover(
     """Apply signed manifest via bayd, verify v2 receipt, and switch box engine to bayd."""
     from bay_cli import v3_migrate
 
-    fleet_dir = _resolve_fleet_dir(ctx, fleet)
+    fleet_dir = _fleet_root(ctx, fleet)
     try:
         manifest = v3_migrate.load_or_compile_manifest(
             fleet_dir,
@@ -271,19 +290,19 @@ def cutover(
             env=env,
             manifest_path=manifest_path,
         )
+        result = v3_migrate.cutover_box(
+            fleet_dir,
+            box_name,
+            endpoint,
+            allow_recreate=allow_recreate,
+            allow_unmanaged=allow_unmanaged,
+            manifest=manifest,
+            token=token,
+            device=device,
+        )
     except (OSError, ValueError) as exc:
         _fail(str(exc), as_json=as_json)
         return
-
-    result = v3_migrate.cutover_box(
-        fleet_dir,
-        box_name,
-        endpoint,
-        allow_recreate=allow_recreate,
-        manifest=manifest,
-        token=token,
-        device=device,
-    )
     data = result.to_dict()
 
     if console.want_json(as_json):
@@ -298,6 +317,8 @@ def cutover(
             console.info(f"State updated: {result.state_path}")
         else:
             console.error(result.refused_reason or "Cutover failed")
+        for warn in result.warnings:
+            console.warning(warn)
 
     if not result.ok:
         raise typer.Exit(code=1)
@@ -320,8 +341,12 @@ def rollback(
     """Revert a box's engine marker back to v2 Ansible without touching running containers."""
     from bay_cli import v3_migrate
 
-    fleet_dir = _resolve_fleet_dir(ctx, fleet)
-    result = v3_migrate.rollback_box_to_v2(fleet_dir, box_name, reason=reason)
+    fleet_dir = _fleet_root(ctx, fleet)
+    try:
+        result = v3_migrate.rollback_box_to_v2(fleet_dir, box_name, reason=reason)
+    except (OSError, ValueError) as exc:
+        _fail(str(exc), as_json=as_json)
+        return
 
     if console.want_json(as_json):
         _emit_json(result)
@@ -356,7 +381,7 @@ def status(
     """Show the v2/v3 engine status of every box in the fleet."""
     from bay_cli import v3_migrate
 
-    fleet_dir = _resolve_fleet_dir(ctx, fleet)
+    fleet_dir = _fleet_root(ctx, fleet)
     try:
         summary = v3_migrate.migration_status(fleet_dir, env=env)
     except (OSError, ValueError) as exc:

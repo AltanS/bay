@@ -140,11 +140,14 @@ class TestPlanPortDrift:
         assert isinstance(action, Recreate)
         assert "port drift" in action.reason
 
-    def test_canary_when_ports_unchanged(self) -> None:
+    def test_unchanged_ports_recreate_too(self) -> None:
+        # The canary would ask for the host port that the live container holds.
         spec = _spec("web", zero_downtime=True, config_hash="new", ports=["127.0.0.1:80:80"])
         state = _state("web", config_hash="old", port_bindings=("127.0.0.1:80",))
         action = plan([spec], {"web": state}).actions[0]
-        assert isinstance(action, CanarySwap)
+        assert isinstance(action, Recreate)
+        assert "published ports" in action.reason
+        assert "port drift" not in action.reason
 
 
 class TestPlanImageDigestDrift:

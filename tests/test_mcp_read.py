@@ -917,8 +917,11 @@ def test_v3_plan_seals_the_secrets_that_go_to_the_box(fleet, bayd):
     bayd.answers["/v1/plan"] = {"ok": True, "actions": [], "summary": {}}
     write_keys(fleet, web_1=generate_box_keypair()[0])
     ok("bay_v3_plan", env="production")
-    ((method, path, _, body),) = bayd.requests
+    # Only the plan has a body. The other request can only be the read of the live routes.
+    ((method, path, body),) = [(m, path, body) for m, path, _, body in bayd.requests if body]
     assert (method, path) == ("POST", "/v1/plan")
+    reads = {(m, path) for m, path, _, body in bayd.requests if not body}
+    assert reads <= {("GET", "/v1/traefik/config")}
     assert "ciphertext" in body and PLAIN not in body
 
 
@@ -950,7 +953,7 @@ def test_logs_always_ask_for_scrubbed_lines_and_scrub_again(fleet, bayd):
         "end",
     ]
     ((_, path, _, _),) = bayd.requests
-    assert "scrub=1" in path and "tail=200" in path
+    assert "scrub=1" in path and "tail=400" in path  # 200 lines, and 200 before the cut
 
 
 def test_direct_logs_gets_scrub_true(fleet, monkeypatch):
@@ -975,7 +978,7 @@ def test_long_logs_keep_the_newest_lines(fleet, bayd):
     assert len(result["content"][0]["text"]) <= MAX_TOOL_CHARS
     box = result["structuredContent"]["boxes"]["web-1"]
     assert box["lines"][-1].endswith("[line cut]") and box["lines"][-2].startswith("line 4999 ")
-    assert box["omitted_older_lines"] == 5001 - len(box["lines"])
+    assert box["omitted_older_lines"] == 5000 - len(box["lines"])  # of the 5000 asked for
     assert "truncated" not in result["structuredContent"]
 
 

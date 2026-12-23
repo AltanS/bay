@@ -46,6 +46,11 @@ def _load_fake_docker_client_cls():
 FakeDockerClient = _load_fake_docker_client_cls()
 
 
+def _fake_build(target: BuildTargetSpec, commit: str) -> str:
+    """Stands in for a build runner: bayd has none of its own."""
+    return f"{target.image_repo}:{commit[:12]}"
+
+
 def _github_sig(body: bytes, secret: str) -> str:
     return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
@@ -230,7 +235,7 @@ def test_host_builder_m123_01_held_build_race_auto_promotes(tmp_path: Path) -> N
     telemetry = TelemetryRegistry()
     reconciler = HostReconciler(cfg, client, state, telemetry)
     reconciler.apply(_make_build_manifest(fleet_commit="fleet-100", held_toml_hash="toml-hash-v1"))
-    builder = HostBuilder(cfg, reconciler, state, telemetry)
+    builder = HostBuilder(cfg, reconciler, state, telemetry, build_runner=_fake_build)
 
     # Push arrives with a changed bay.toml hash BEFORE fleet manifest catches up
     held_payload = json.dumps(
@@ -296,7 +301,7 @@ def test_bayd_http_server_live_loopback_end_to_end(tmp_path: Path) -> None:
     client.container_logs["webapp"] = (
         "boot ok\nTOKEN=secret-tok-xyz\nemail=bob@example.com\n"
     )
-    server = create_server(cfg, docker_client=client)
+    server = create_server(cfg, docker_client=client, build_runner=_fake_build)
     port = server.server_address[1]
     base_url = f"http://127.0.0.1:{port}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -70,11 +70,19 @@ def _passkey_forward_auth_definition(address: str) -> dict[str, Any]:
 
 
 def _build_rule(domain: str, path_prefix: str) -> str:
+    """The router rule of a route: its host, and its path at a segment boundary.
+
+    A bare ``PathPrefix(`/api`)`` also matches ``/api-admin``. The form is the
+    one Bay renders for ``open`` paths: the path itself, or anything below it.
+    A prefix that ends in ``/`` stays as it is, so ``/api/`` does not match ``/api``.
+    """
     rule = f"Host(`{domain}`)"
     prefix = path_prefix.strip()
-    if prefix and prefix != "/":
-        rule += f" && PathPrefix(`{prefix}`)"
-    return rule
+    if not prefix or prefix == "/":
+        return rule
+    if prefix.endswith("/"):
+        return f"{rule} && PathPrefix(`{prefix}`)"
+    return f"{rule} && (Path(`{prefix}`) || PathPrefix(`{prefix}/`))"
 
 
 def _build_health_check(route: TraefikRouteSpec) -> dict[str, str] | None:
@@ -104,7 +112,13 @@ def _build_health_check(route: TraefikRouteSpec) -> dict[str, str] | None:
 
 
 def compile_traefik_dynamic_config(routes: Sequence[TraefikRouteSpec]) -> dict[str, Any]:
-    """Compile ``routes`` into valid Traefik v3 HTTP provider JSON."""
+    """Compile ``routes`` into valid Traefik v3 HTTP provider JSON.
+
+    A route with an explicit empty ``entrypoints`` is served nowhere and gets
+    no router. Traefik reads an empty ``entryPoints`` list as "every default
+    entry point", which would publish the route instead of closing it.
+    """
+    routes = [route for route in routes if route.entrypoints]
     routers: dict[str, dict[str, Any]] = {}
     services: dict[str, dict[str, Any]] = {}
     middlewares: dict[str, dict[str, Any]] = {}
@@ -149,7 +163,7 @@ def compile_traefik_dynamic_config(routes: Sequence[TraefikRouteSpec]) -> dict[s
 
         router_def: dict[str, Any] = {
             "rule": _build_rule(route.domain, route.path_prefix),
-            "entryPoints": list(route.entrypoints or ("websecure",)),
+            "entryPoints": list(route.entrypoints),
             "service": service_key,
             "middlewares": chain,
         }

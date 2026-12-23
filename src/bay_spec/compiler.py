@@ -141,6 +141,23 @@ def _backend_url(host: str, port: int, scheme: str = "http") -> str:
     return f"{scheme}://{host}:{port}"
 
 
+def _access_mode(service: str, raw: object) -> AccessMode | None:
+    """The access mode of a route, or None for ``internal``, which has no route.
+
+    An unknown mode raises. It used to become ``public``, so a typo, or a mode
+    that v3 cannot enforce (``password``), opened the service to everyone.
+    """
+    mode = "public" if raw is None else str(raw)
+    if mode == "internal":
+        return None
+    if mode not in ("public", "vpn", "tailnet"):
+        raise ValueError(
+            f"{service!r}: access mode {mode!r} is not supported"
+            " (use public, vpn, tailnet or internal)"
+        )
+    return mode  # type: ignore[return-value]
+
+
 def compile_box_manifest(
     *,
     fleet_name: str,
@@ -334,7 +351,8 @@ def compile_box_manifest(
 
         # Traefik route (including multi-box HA + multi-replica backends)
         domain = str(project.get("domain") or "").strip()
-        if domain:
+        access = _access_mode(svc_name, project.get("access"))
+        if domain and access is not None:
             backends: list[BackendTarget] = []
             local_weight = int(project.get("local_weight", 1))
             peer_weight = int(project.get("peer_weight", 1))
@@ -367,12 +385,7 @@ def compile_box_manifest(
                     )
                 )
 
-            raw_access = str(project.get("access") or "public")
-            access: AccessMode = (
-                raw_access  # type: ignore[assignment]
-                if raw_access in ("public", "vpn", "tailnet")
-                else "public"
-            )
+            raw_entrypoints = project.get("entrypoints")
             traefik_routes.append(
                 TraefikRouteSpec(
                     domain=domain,
@@ -380,8 +393,10 @@ def compile_box_manifest(
                     service_name=svc_name,
                     backends=tuple(backends),
                     access=access,
-                    entrypoints=tuple(
-                        str(ep) for ep in (project.get("entrypoints") or ("websecure",))
+                    entrypoints=(
+                        ("websecure",)
+                        if raw_entrypoints is None
+                        else tuple(str(ep) for ep in raw_entrypoints)
                     ),
                     middlewares=tuple(str(m) for m in (project.get("middlewares") or ())),
                     tls_certresolver=(

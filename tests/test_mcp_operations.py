@@ -972,13 +972,16 @@ def test_modes_and_annotations(fleet):
     }
     assert tools == {
         "knowledge": set(),
-        "read-only": {"bay_op_status"},
+        "read-only": {"bay_op_status", "bay_op_cancel"},
         "deploy": {"bay_op_status", "bay_op_cancel"},
     }
-    refused = call(server(fleet, "read-only"), "bay_op_cancel", operation_id=new_operation_id())
+    refused = call(server(fleet, "knowledge"), "bay_op_cancel", operation_id=new_operation_id())
     assert refused["structuredContent"]["error"]["code"] == "MUTATION_DISABLED"
-    registry = server(fleet).registry
-    assert registry.get_tool("bay_op_cancel", "deploy").annotations["destructiveHint"] is True
+    for mode, destructive in (("read-only", False), ("deploy", True)):
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        listed = server(fleet, mode).handle_message(message)["result"]["tools"]
+        hints = {tool["name"]: tool["annotations"] for tool in listed}["bay_op_cancel"]
+        assert hints == {"readOnlyHint": not destructive, "destructiveHint": destructive}
 
 
 def test_the_status_tool_lists_and_shows(fleet, manage):

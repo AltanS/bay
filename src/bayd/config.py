@@ -46,6 +46,12 @@ class BaydConfig:
     circuit_breaker_threshold: int = 3
     circuit_breaker_cooldown_seconds: int = 900
     max_log_lines: int = 200
+    #: Seconds a changed container must stay up after the apply before it counts as good.
+    #: A container that reports ``healthy`` does not wait.
+    apply_settle_seconds: float = 3.0
+    #: Seconds a stop waits for a running change. systemd kills bayd earlier when
+    #: ``TimeoutStopSec`` of the unit is smaller.
+    shutdown_grace_seconds: float = 900.0
 
 
 def _reconciler_config_from_dict(raw: object) -> ReconcilerConfig:
@@ -58,6 +64,9 @@ def _reconciler_config_from_dict(raw: object) -> ReconcilerConfig:
             raw.get("healthcheck_timeout", defaults.healthcheck_timeout)
         ),
         healthcheck_poll=float(raw.get("healthcheck_poll", defaults.healthcheck_poll)),
+        canary_settle_seconds=float(
+            raw.get("canary_settle_seconds", defaults.canary_settle_seconds)
+        ),
         stop_timeout=int(raw.get("stop_timeout", defaults.stop_timeout)),
         release_timeout=float(raw.get("release_timeout", defaults.release_timeout)),
         log_flush=frozenset(str(x) for x in (raw.get("log_flush") or ())),
@@ -130,6 +139,8 @@ def config_from_dict(data: Mapping[str, Any]) -> BaydConfig:
             1, int(data.get("circuit_breaker_cooldown_seconds", 900))
         ),
         max_log_lines=max(1, int(data.get("max_log_lines", 200))),
+        apply_settle_seconds=max(0.0, float(data.get("apply_settle_seconds", 3.0))),
+        shutdown_grace_seconds=max(0.0, float(data.get("shutdown_grace_seconds", 900.0))),
     )
 
 

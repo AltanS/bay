@@ -4,7 +4,12 @@ from __future__ import annotations
 import hmac
 import json
 import re
-from collections.abc import Mapping
+import sys
+import threading
+import time
+import traceback
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -17,12 +22,25 @@ from bay_spec.secrets import SecretDecryptionError
 from .builder import BuildRunner, HostBuilder, WebhookAuthError
 from .config import BaydConfig
 from .forensics import list_forensics, load_forensic, scrub_logs
-from .reconciler import BAYD_VERSION, HostHooks, HostReconciler, SignatureVerificationError
-from .state import StateStore
+from .reconciler import (
+    BAYD_VERSION,
+    HostHooks,
+    HostReconciler,
+    ManifestRefusedError,
+    SignatureVerificationError,
+)
+from .state import HostShuttingDown, StateStore
 from .telemetry import TelemetryRegistry
 
 _MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
 _SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+#: Routes that can change this host. A stop refuses them and waits for the running ones.
+_CHANGE_ROUTES = frozenset(
+    {"/v1/apply", "/v1/rollback", "/v1/webhook/github", "/v1/webhook/pull-image"}
+)
+
+#: An HTTP status and the JSON object that goes with it.
+Answer = tuple[int, dict[str, Any]]
 
 
 class BaydHTTPServer(ThreadingHTTPServer):
@@ -44,13 +62,49 @@ class BaydHTTPServer(ThreadingHTTPServer):
         self.reconciler = reconciler
         self.builder = builder
         self.telemetry = telemetry
+        self._draining = threading.Event()
+        self._running_changes = 0
+        self._changes = threading.Condition()
         super().__init__(server_address, BaydRequestHandler)
+
+    @contextmanager
+    def change_request(self) -> Iterator[None]:
+        """Count one request that can change the host, until its answer is sent."""
+        with self._changes:
+            if self._draining.is_set():
+                raise HostShuttingDown
+            self._running_changes += 1
+        try:
+            yield
+        finally:
+            with self._changes:
+                self._running_changes -= 1
+                self._changes.notify_all()
+
+    def begin_drain(self) -> None:
+        """Refuse new changes with 503. The change that runs now goes on."""
+        self._draining.set()
+        self.reconciler.state.begin_shutdown()
+
+    def drain(self, timeout: float) -> bool:
+        """Wait for the running change and its answer. False when ``timeout`` passes.
+
+        The handler threads are daemon threads, so without this wait an apply dies with
+        the process: containers changed, but no receipt and no state.
+        """
+        self.begin_drain()
+        deadline = time.monotonic() + timeout
+        with self._changes:
+            if not self._changes.wait_for(lambda: self._running_changes == 0, timeout):
+                return False
+        return self.reconciler.state.wait_until_idle(deadline - time.monotonic())
 
 
 class BaydRequestHandler(BaseHTTPRequestHandler):
     """HTTP request dispatcher with fail-closed auth and NDJSON streaming."""
 
     protocol_version = "HTTP/1.1"
+    _body_read = False
 
     @property
     def bayd_server(self) -> BaydHTTPServer:
@@ -81,6 +135,7 @@ class BaydRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_body(self) -> bytes:
+        self._body_read = True
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
             return b""
@@ -127,7 +182,10 @@ class BaydRequestHandler(BaseHTTPRequestHandler):
             if not auth_header.startswith("Bearer "):
                 return False, HTTPStatus.UNAUTHORIZED, "invalid Authorization scheme"
             provided = auth_header[len("Bearer ") :].strip()
-            if cfg.bearer_token and hmac.compare_digest(provided, cfg.bearer_token):
+            # As bytes: compare_digest raises on a str that is not ASCII.
+            if cfg.bearer_token and hmac.compare_digest(
+                provided.encode("utf-8", "surrogateescape"), cfg.bearer_token.encode("utf-8")
+            ):
                 return True, 200, ""
             return False, HTTPStatus.FORBIDDEN, "invalid bearer token"
 
@@ -215,8 +273,9 @@ class BaydRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": f"invalid service name {service!r}"},
                 )
                 return
-            scrub_param = (query.get("scrub") or ["0"])[0].lower()
-            scrub = scrub_param in ("1", "true", "yes")
+            # Scrubbed unless the caller asks for the raw text with scrub=0.
+            scrub_param = (query.get("scrub") or ["1"])[0].lower()
+            scrub = scrub_param not in ("0", "false", "no")
             tail_param = (query.get("tail") or [str(self.bayd_server.bayd_config.max_log_lines)])[0]
             try:
                 tail = max(1, min(5000, int(tail_param)))
@@ -238,7 +297,14 @@ class BaydRequestHandler(BaseHTTPRequestHandler):
                         {"ok": False, "error": f"unable to read logs for {service!r}: {exc}"},
                     )
                     return
-            rendered = scrub_logs(raw_logs) if scrub else raw_logs
+            rendered = raw_logs
+            if scrub:
+                rendered = scrub_logs(
+                    raw_logs,
+                    extra_secrets=self.bayd_server.reconciler.known_secret_values(
+                        container=service
+                    ),
+                )
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -258,20 +324,28 @@ class BaydRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
 
         # GitHub webhook authenticates via HMAC-SHA256 inside HostBuilder
-        if path == "/v1/webhook/github":
-            try:
-                raw_body = self._read_body()
-                hdrs = {k: v for k, v in self.headers.items()}
-                result = self.bayd_server.builder.handle_github_webhook(hdrs, raw_body)
-                status = HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT
-                self._send_json(status, result)
-            except WebhookAuthError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        if path != "/v1/webhook/github" and not self._require_auth():
             return
+        if path not in _CHANGE_ROUTES:
+            self._post(path)
+            return
+        try:
+            with self.bayd_server.change_request():
+                self._post(path)
+        except HostShuttingDown as exc:
+            if not self._body_read:
+                # An unread body resets the connection, and the client never sees the 503.
+                try:
+                    self._read_body()
+                except ValueError:
+                    pass
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}
+            )
 
-        if not self._require_auth():
+    def _post(self, path: str) -> None:
+        if path == "/v1/webhook/github":
+            self._answer(self._github_webhook)
             return
 
         try:
@@ -280,85 +354,118 @@ class BaydRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
 
-        if path == "/v1/plan":
-            try:
-                manifest, remove_orphans = self._parse_manifest_from_body(body)
-                result = self.bayd_server.reconciler.plan(
-                    manifest, remove_orphans=remove_orphans
-                )
-                self._send_json(HTTPStatus.OK, result)
-            except SignatureVerificationError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
-            except (SecretDecryptionError, ValueError, KeyError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        if path == "/v1/apply" and "application/x-ndjson" in (
+            self.headers.get("Accept") or ""
+        ).lower():
+            self._apply_streaming(body)
             return
 
-        if path == "/v1/apply":
-            accept = (self.headers.get("Accept") or "").lower()
-            wants_ndjson = "application/x-ndjson" in accept
-            try:
-                manifest, remove_orphans = self._parse_manifest_from_body(body)
-            except (ValueError, KeyError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-
-            if wants_ndjson:
-                self._handle_apply_streaming(manifest, remove_orphans=remove_orphans)
-                return
-
-            try:
-                result = self.bayd_server.reconciler.apply(
-                    manifest, remove_orphans=remove_orphans
-                )
-                promoted = self.bayd_server.builder.reconcile_held_builds(manifest)
-                if promoted:
-                    result["promoted_held_builds"] = promoted
-                self._send_json(HTTPStatus.OK, result)
-            except SignatureVerificationError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
-            except (SecretDecryptionError, ValueError, KeyError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        routes: dict[str, Callable[[Mapping[str, Any]], Answer]] = {
+            "/v1/plan": self._plan,
+            "/v1/apply": self._apply,
+            "/v1/rollback": self._rollback,
+            "/v1/adopt": self._adopt,
+            "/v1/webhook/pull-image": self._pull_image,
+        }
+        route = routes.get(path)
+        if route is None:
+            self._send_json(
+                HTTPStatus.NOT_FOUND, {"ok": False, "error": f"unknown route {path!r}"}
+            )
             return
+        self._answer(lambda: route(body))
 
-        if path == "/v1/rollback":
-            result = self.bayd_server.reconciler.rollback()
-            status = HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT
-            self._send_json(status, result)
-            return
+    def _answer(self, action: Callable[[], Answer]) -> None:
+        """Send what ``action`` returns, or the error it raises. Always one JSON answer.
 
-        if path == "/v1/adopt":
-            try:
-                manifest, _ = self._parse_manifest_from_body(body)
-                result = self.bayd_server.reconciler.adopt_v2(manifest)
-                self._send_json(HTTPStatus.OK, result)
-            except SignatureVerificationError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
-            except (SecretDecryptionError, ValueError, KeyError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-            return
-
-        if path == "/v1/webhook/pull-image":
-            try:
-                result = self.bayd_server.builder.handle_pull_image(body)
-                status = HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT
-                self._send_json(status, result)
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-            return
-
-        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"unknown route {path!r}"})
-
-    def _handle_apply_streaming(
-        self,
-        manifest: HostManifest,
-        *,
-        remove_orphans: bool,
-    ) -> None:
-        # Pre-verify signature before opening streaming headers so tampered manifests get 403
+        A handler that dies closes the connection, and a client reads that as "bayd is not
+        reachable". It can then apply the same manifest again over SSH.
+        """
         try:
-            self.bayd_server.reconciler._verify_signature(manifest)
-        except SignatureVerificationError as exc:
-            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+            status, payload = action()
+        except HostShuttingDown:
+            raise  # do_POST answers 503
+        except Exception as exc:  # noqa: BLE001 - every error gets an answer
+            status, payload = self._error_answer(exc)
+        self._send_json(status, payload)
+
+    def _error_answer(self, exc: Exception) -> Answer:
+        if isinstance(exc, SignatureVerificationError | WebhookAuthError):
+            return HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}
+        if isinstance(exc, ManifestRefusedError):
+            return HTTPStatus.CONFLICT, {"ok": False, "error": str(exc), **exc.details}
+        if isinstance(exc, SecretDecryptionError | ValueError | KeyError):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {
+            "ok": False,
+            "error": self._report_unexpected(exc),
+        }
+
+    def _report_unexpected(self, exc: Exception) -> str:
+        """Log the traceback on the box, and return one scrubbed line for the client."""
+        reconciler = self.bayd_server.reconciler
+        secrets = reconciler.known_secret_values()
+        trace = "".join(traceback.format_exception(exc))
+        print(scrub_logs(trace, extra_secrets=secrets), file=sys.stderr, flush=True)
+        return reconciler.error_text(exc, secrets=secrets)
+
+    def _github_webhook(self) -> Answer:
+        raw_body = self._read_body()
+        headers = {k: v for k, v in self.headers.items()}
+        return _ok_or_conflict(
+            self.bayd_server.builder.handle_github_webhook(headers, raw_body)
+        )
+
+    def _plan(self, body: Mapping[str, Any]) -> Answer:
+        manifest, remove_orphans = self._parse_manifest_from_body(body)
+        return HTTPStatus.OK, self.bayd_server.reconciler.plan(
+            manifest, remove_orphans=remove_orphans
+        )
+
+    def _apply(self, body: Mapping[str, Any]) -> Answer:
+        manifest, remove_orphans = self._parse_manifest_from_body(body)
+        result = self.bayd_server.reconciler.apply(manifest, remove_orphans=remove_orphans)
+        self._promote_held_builds(manifest, result)
+        return HTTPStatus.OK, result
+
+    def _rollback(self, body: Mapping[str, Any]) -> Answer:
+        del body
+        return _ok_or_conflict(self.bayd_server.reconciler.rollback())
+
+    def _adopt(self, body: Mapping[str, Any]) -> Answer:
+        manifest, _ = self._parse_manifest_from_body(body)
+        return HTTPStatus.OK, self.bayd_server.reconciler.adopt_v2(manifest)
+
+    def _pull_image(self, body: Mapping[str, Any]) -> Answer:
+        return _ok_or_conflict(self.bayd_server.builder.handle_pull_image(body))
+
+    def _promote_held_builds(self, manifest: HostManifest, result: dict[str, Any]) -> None:
+        """Release the builds that waited for this manifest. Only after a good apply.
+
+        The apply is done and recorded, so nothing here may turn it into an error.
+        """
+        if not result.get("ok"):
+            return
+        try:
+            promoted = self.bayd_server.builder.reconcile_held_builds(manifest)
+        except Exception as exc:  # noqa: BLE001 - see above
+            result["warnings"] = [
+                *result.get("warnings", ()),
+                f"held builds were not checked: {self._report_unexpected(exc)}",
+            ]
+            return
+        if promoted:
+            result["promoted_held_builds"] = promoted
+
+    def _apply_streaming(self, body: Mapping[str, Any]) -> None:
+        # Check before the 200 goes out, so that a refused manifest still gets its status.
+        try:
+            manifest, remove_orphans = self._parse_manifest_from_body(body)
+            self.bayd_server.reconciler.check_manifest(
+                manifest, will_apply=True, remove_orphans=remove_orphans
+            )
+        except Exception as exc:  # noqa: BLE001 - every error gets an answer
+            self._send_json(*self._error_answer(exc))
             return
 
         self.send_response(HTTPStatus.OK)
@@ -366,10 +473,20 @@ class BaydRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+        client_gone = False
+
         def _write_line(obj: Mapping[str, Any]) -> None:
+            nonlocal client_gone
+            if client_gone:
+                return
             line = (json.dumps(obj, sort_keys=True) + "\n").encode("utf-8")
-            self.wfile.write(line)
-            self.wfile.flush()
+            try:
+                self.wfile.write(line)
+                self.wfile.flush()
+            except OSError:
+                # The reader is gone. The apply must still run to its end, or the
+                # containers change and no receipt says so.
+                client_gone = True
 
         try:
             result = self.bayd_server.reconciler.apply(
@@ -377,12 +494,16 @@ class BaydRequestHandler(BaseHTTPRequestHandler):
                 stream_cb=_write_line,
                 remove_orphans=remove_orphans,
             )
-            promoted = self.bayd_server.builder.reconcile_held_builds(manifest)
-            if promoted:
-                result["promoted_held_builds"] = promoted
+            self._promote_held_builds(manifest, result)
             _write_line({"event": "result", "data": result})
+        except HostShuttingDown as exc:
+            _write_line({"event": "error", "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
-            _write_line({"event": "error", "error": f"{type(exc).__name__}: {exc}"})
+            _write_line({"event": "error", "error": self._report_unexpected(exc)})
+
+
+def _ok_or_conflict(result: dict[str, Any]) -> Answer:
+    return (HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT), result
 
 
 def create_server(

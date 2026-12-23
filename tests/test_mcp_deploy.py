@@ -24,7 +24,7 @@ from typer.testing import CliRunner
 from bay_cli import plan as planmod
 from bay_cli.cli import app
 from bay_cli.commands import ops, project_cmd
-from bay_cli.mcp import operations
+from bay_cli.mcp import operations, tools_deploy
 from bay_cli.mcp.config import McpConfig
 from bay_cli.mcp.knowledge import CLI_TO_MCP
 from bay_cli.mcp.operations import OperationManager, set_operation_manager
@@ -46,6 +46,7 @@ if "FAKE_STUBBORN" in os.environ:
 with open(os.environ["FAKE_CALLS"], "a") as calls:
     calls.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\\n")
 time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+print("Infrastructure unchanged", file=sys.stderr)
 print("{}")
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
@@ -98,6 +99,7 @@ def calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[
     log = tmp_path / "calls"
     log.touch()
     monkeypatch.setenv("FAKE_CALLS", str(log))
+    monkeypatch.setattr(tools_deploy, "_cached_infra_choice", lambda _fleet: False)
     script = tmp_path / "fake_bay.py"
     script.write_text(FAKE_BAY)
     set_operation_manager(OperationManager(command=(sys.executable, "-P", str(script))))

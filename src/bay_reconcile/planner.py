@@ -10,6 +10,8 @@ import re
 from collections.abc import Mapping, Sequence
 
 from .models import (
+    CANARY_SUFFIX,
+    ROLLBACK_SUFFIX,
     Action,
     CanarySwap,
     ContainerSpec,
@@ -23,12 +25,39 @@ from .models import (
 )
 from .observe import desired_port_tuples, volume_tuples
 
+#: Docker's status of a container that ``docker create`` made and nothing started.
+_NEVER_STARTED = "created"
+
+
+def canary_blocker(spec: ContainerSpec) -> str | None:
+    """What a second copy of ``spec`` cannot share with the live one, or None."""
+    if spec.ports:
+        return "published ports"
+    if spec.network_mode == "host":
+        return "host network"
+    if spec.network_ips:
+        return "fixed address"
+    return None
+
+
+def canary_allowed(spec: ContainerSpec) -> bool:
+    """Whether a new copy of ``spec`` may run beside the live one until it is healthy.
+
+    The one rule for a full pass (:func:`plan`) and for a single swap
+    (:mod:`bay_reconcile.swap`). A host port, the host network and a fixed
+    address belong to one container at a time: a canary that wants the same
+    one never starts, so such a service gets a plain recreate and a short stop.
+    An accessory never runs twice, because both copies would write one volume.
+    """
+    return spec.zero_downtime and spec.type == "service" and canary_blocker(spec) is None
+
 
 def plan(
     desired: Sequence[ContainerSpec],
     observed: Mapping[str, ContainerState],
     *,
     remove_orphans: bool = False,
+    stack: str | None = None,
 ) -> Plan:
     """Compute the reconcile plan from desired specs and observed state.
 
@@ -36,7 +65,10 @@ def plan(
 
     - container missing            -> Create
     - config_hash matches AND the image id matches -> NoOp
-    - config_hash differs/absent    -> CanarySwap (zero-downtime service) else Recreate
+    - the same, but the container never started (docker status ``created``)
+      -> Recreate. ``exited`` stays a NoOp: that container ran, and someone or
+      its own end stopped it.
+    - config_hash differs/absent    -> CanarySwap (:func:`canary_allowed`) else Recreate
     - image id differs from the local one -> same change path as a config change
     - managed container not desired -> Remove (orphan cleanup)
     - hash and image match, but a spec that wires networks (a second network
@@ -49,9 +81,22 @@ def plan(
     the config TEXT, so a rebuilt image under an unchanged reference (the
     classic ``:latest``, but equally a pinned tag re-pulled after a fix) left
     the old container running and the run reported NoOp.
+
+    ``stack`` limits orphan removal to one stack: a container whose
+    ``bay.stack`` label names another stack is left alone. A container with no
+    such label still counts as an orphan. None means no limit.
+
+    Raises ValueError for a port that does not parse. That has to happen here,
+    where nothing is changed yet: a create that fails on it comes after the
+    old container was stopped.
     """
     actions: list[Action] = []
     desired_names = {spec.name for spec in desired}
+    for spec in desired:
+        try:
+            desired_port_tuples(spec.ports)
+        except ValueError as exc:
+            raise ValueError(f"{spec.name!r}: {exc}") from exc
 
     for spec in desired:
         state = observed.get(spec.name)
@@ -63,29 +108,49 @@ def plan(
             and not state.image_drifted
             and not (spec.wires_networks and _networks_reason(spec, state))
         ):
-            actions.append(NoOp(spec.name))
+            if state.status == _NEVER_STARTED:
+                # Nothing serves under this name, so a canary would protect nothing.
+                actions.append(Recreate(spec, "the container was created but never started"))
+            else:
+                actions.append(NoOp(spec.name))
         else:
             reason = _change_reason(spec, state)
-            # Port-binding drift forces a standard recreate: two containers
-            # cannot share a host port, so the canary path would deadlock on
-            # `address already in use` (mirrors the service host-port binding
-            # logic in deploy_service.yml).
-            ports_drifted = desired_port_tuples(spec.ports) != state.port_bindings
-            if spec.zero_downtime and spec.type == "service" and not ports_drifted:
+            blocker = _canary_blocker_now(spec, state, desired_names)
+            if spec.zero_downtime and spec.type == "service" and blocker is None:
                 actions.append(CanarySwap(spec, reason))
             else:
-                if ports_drifted and spec.zero_downtime and spec.type == "service":
-                    reason += " (port drift — canary unsafe, standard recreate)"
+                if blocker and spec.zero_downtime and spec.type == "service":
+                    reason += f" ({blocker} — canary unsafe, standard recreate)"
                 actions.append(Recreate(spec, reason))
 
     # Orphan removal is opt-in: a bundle that doesn't enumerate every managed
     # container must never remove one (e.g. a partial/transitional desired set).
     if remove_orphans:
+        # The helper containers of a replacement are not orphans. One can be
+        # the only live copy, or belong to a webhook swap that runs right now.
+        # The executor clears them once `<name>` runs again.
+        helpers = {f"{spec.name}{ROLLBACK_SUFFIX}" for spec in desired} | {
+            f"{spec.name}{CANARY_SUFFIX}" for spec in desired if spec.type == "service"
+        }
         for name, state in observed.items():
-            if state.managed and name not in desired_names:
-                actions.append(Remove(name, "orphaned — not in desired set"))
+            if not state.managed or name in desired_names or name in helpers:
+                continue
+            if stack is not None and state.stack is not None and state.stack != stack:
+                continue
+            actions.append(Remove(name, "orphaned — not in desired set"))
 
     return Plan(tuple(actions))
+
+
+def _canary_blocker_now(
+    spec: ContainerSpec, state: ContainerState, desired_names: set[str]
+) -> str | None:
+    """:func:`canary_blocker`, plus what only the box and the other specs can tell."""
+    if desired_port_tuples(spec.ports) != state.port_bindings:
+        return "port drift"
+    if f"{spec.name}{CANARY_SUFFIX}" in desired_names:
+        return f"{spec.name}{CANARY_SUFFIX} is another container"
+    return canary_blocker(spec)
 
 
 #: Reason codes in :func:`describe`. Each reason is ``"<code>: <detail>"``; the
@@ -163,9 +228,12 @@ def describe(
                 )
         else:
             assert state is not None
-            reasons = _diff_reasons(by_name[name], state)
+            spec = by_name[name]
+            reasons = _diff_reasons(spec, state)
             if isinstance(action, CanarySwap):
                 reasons.append("zero_downtime: a canary takes over before the old one stops")
+            elif spec.zero_downtime and spec.type == "service" and (why := canary_blocker(spec)):
+                reasons.append(f"zero_downtime: a short stop, no canary is possible ({why})")
         out.append({"name": name, "action": _ACTION_WORD[type(action)], "reasons": reasons})
     return out
 
@@ -180,6 +248,8 @@ def _diff_reasons(spec: ContainerSpec, state: ContainerState) -> list[str]:
     reasons: list[str] = []
     hash_changed = state.config_hash != spec.config_hash
     detail: list[str] = []
+    if state.status == _NEVER_STARTED:
+        detail.append("stopped: the container was created but never started")
     if state.image and state.image != spec.image:
         detail.append(f"image: reference changed ({state.image} -> {spec.image})")
     if state.image_drifted:

@@ -24,7 +24,11 @@ from bay_reconcile import (  # noqa: E402
 )
 
 FAST = ReconcilerConfig(
-    canary_suffix="-new", healthcheck_timeout=0.05, healthcheck_poll=0.001, stop_timeout=1
+    canary_suffix="-new",
+    healthcheck_timeout=0.05,
+    healthcheck_poll=0.001,
+    canary_settle_seconds=0,
+    stop_timeout=1,
 )
 
 
@@ -136,6 +140,8 @@ class TestCanary:
     def test_unhealthy_canary_stops_only_canary_never_old(self):
         class Crash(FakeDocker):
             def inspect(self, name):
+                if name not in self._state:  # no canary before the create
+                    return ContainerState(name=name, exists=False)
                 return ContainerState(name=name, exists=True, status="running", restart_count=3)
 
         client = Crash({"web": ContainerState("web", exists=True, config_hash="old")})
@@ -167,6 +173,8 @@ class TestCanary:
     def test_exited_canary_without_healthcheck_fails_closed(self):
         class Exited(FakeDocker):
             def inspect(self, name):
+                if name not in self._state:  # no canary before the create
+                    return ContainerState(name=name, exists=False)
                 return ContainerState(name=name, exists=True, status="exited", health=None)
 
         client = Exited({"web": ContainerState("web", exists=True, config_hash="old")})

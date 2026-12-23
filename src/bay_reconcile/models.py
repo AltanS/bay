@@ -19,6 +19,13 @@ ContainerType = Literal["service", "accessory", "infra"]
 RELEASE_SUFFIX = "-release"
 RELEASE_LABEL = "com.bay.release-of"
 
+#: The names a pass uses beside ``<name>`` while it replaces a container: the
+#: canary of a swap, and the old container of a recreate until the new one
+#: runs. A leftover of either belongs to ``<name>``: the executor clears it,
+#: and the planner never lists it as an orphan.
+CANARY_SUFFIX = "-new"
+ROLLBACK_SUFFIX = "-bay-rollback"
+
 
 def release_command_kwargs(release: str | Sequence[str] | None) -> dict[str, object]:
     """The ``entrypoint`` and ``command`` of a release one-shot.
@@ -267,6 +274,9 @@ class ContainerState:
     # (``IPAMConfig.IPv4Address``), "" when docker picked the address. None
     # means docker did not report the field.
     networks: Mapping[str, str] | None = field(default=None, compare=False, hash=False)
+    # The ``bay.stack`` label: which stack created the container. None when the
+    # label is missing (a pre-1.0 container). Read only by orphan removal.
+    stack: str | None = field(default=None, compare=False, hash=False)
 
     @property
     def running(self) -> bool:
@@ -374,6 +384,13 @@ class ActionResult:
     action: Action
     status: ActionStatus
     detail: str = ""
+    #: Only for a failed canary: what the canary looked like before it was
+    #: removed (``executor._canary_diagnostics`` lists the keys). ``log_tail``
+    #: is NOT scrubbed, so this never goes into :meth:`ExecutionReport.to_dict`,
+    #: the receipt or a log line. bayd scrubs it into a forensic bundle.
+    diagnostics: Mapping[str, object] | None = field(
+        default=None, repr=False, compare=False, hash=False
+    )
 
 
 @dataclass(frozen=True)
@@ -410,13 +427,18 @@ class ExecutionReport:
 class ReconcilerConfig:
     """Tunables for the execute shell — mirror the container_lifecycle defaults."""
 
-    canary_suffix: str = "-new"
+    canary_suffix: str = CANARY_SUFFIX
     healthcheck_timeout: float = 120.0
     # 1s, not 5s: the timeout is the safety budget, the poll is only the
     # granularity of noticing. A canary that goes healthy at t=0.3s used to be
     # waited on for a full 5s per swap. The attempt count rises to match; the
     # worst case is unchanged.
     healthcheck_poll: float = 1.0
+    #: Seconds a canary with no Docker healthcheck must stay ``running``, with
+    #: no restart, before it replaces the old container. ``health`` in bay.toml
+    #: is a Traefik check, not a Docker one, so this is the only gate most
+    #: services have. Local to the box: it is not part of a signed manifest.
+    canary_settle_seconds: float = 10.0
     stop_timeout: int = 30
     #: Seconds a ``release`` one-shot may run (``bay_release_timeout``).
     release_timeout: float = 600.0

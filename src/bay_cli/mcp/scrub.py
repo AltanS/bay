@@ -14,13 +14,23 @@ import base64
 import binascii
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import pairwise
 from typing import Any, Final
 from urllib.parse import quote
 
 REDACTED: Final = "[REDACTED]"
 _MIN_LITERAL_CHARS: Final = 4
+
+_ANSI_RE: Final = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+
+
+def strip_ansi(text: str) -> str:
+    """``text`` without colour codes. A code next to a key or a value would hide both."""
+    return _ANSI_RE.sub("", text) if "\x1b" in text else text
+
 
 # ── which names hide a secret ───────────────────────────────────────────────
 
@@ -55,10 +65,8 @@ _SAFE_KEYS: Final = frozenset(
         "config_hash",
         "has_token",
         "manifest_id",
-        "oldpwd",
         "plan_id",
         "plan_sha256",
-        "pwd",
         "sha256",
         "signing_key_id",
         "token_count",
@@ -80,9 +88,52 @@ _SAFE_LAST_WORDS: Final = frozenset(
         "path",
         "present",
         "ref",
+        "scope",
+        "scopes",
         "source",
+        "stdin",
         "ttl",
         "type",
+    }
+)
+#: ``STRIPE_KEY``, ``openai-key``, ``dbKey``, ``DEPLOY_KEY_2``: a name that ends in "key"
+#: holds a secret, unless the word before it is one of ``_SAFE_KEY_KINDS``. No dot before
+#: "key", because ``server.key: not found`` is about a file.
+_ANY_KEY_RE: Final = re.compile(r"([a-z0-9]+)[_-]+key[0-9]*(?:[_-]+[0-9]+)?\Z")
+#: Public keys, and keys that only identify something.
+_SAFE_KEY_KINDS: Final = frozenset(
+    {
+        "authorized",
+        "cache",
+        "column",
+        "composite",
+        "config",
+        "dedup",
+        "dedupe",
+        "dict",
+        "env",
+        "foreign",
+        "group",
+        "idempotency",
+        "index",
+        "json",
+        "lock",
+        "lookup",
+        "map",
+        "object",
+        "partition",
+        "primary",
+        "pub",
+        "public",
+        "publishable",
+        "route",
+        "routing",
+        "row",
+        "sort",
+        "toml",
+        "unique",
+        "yaml",
+        "yml",
     }
 )
 _CAMEL_RE: Final = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -93,7 +144,8 @@ _ENV_NAME_RE: Final = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 
 def is_sensitive_key(name: str) -> bool:
     """True when a value stored under ``name`` must not leave this machine."""
-    words = [w for w in _WORD_SPLIT_RE.split(_CAMEL_RE.sub("_", name).lower()) if w]
+    name = _CAMEL_RE.sub("_", name).lower()
+    words = [w for w in _WORD_SPLIT_RE.split(name) if w]
     if not words or "_".join(words) in _SAFE_KEYS or words[-1] in _SAFE_LAST_WORDS:
         return False
     if not _SENSITIVE_WORDS.isdisjoint(words):
@@ -101,7 +153,18 @@ def is_sensitive_key(name: str) -> bool:
     joined = "".join(words)
     if any(fragment in joined for fragment in _SENSITIVE_FRAGMENTS):
         return True
-    return any(word == "key" and before in _KEY_PREFIXES for before, word in pairwise(words))
+    if any(word == "key" and before in _KEY_PREFIXES for before, word in pairwise(words)):
+        return True
+    ends_in_key = _ANY_KEY_RE.search(name[-80:])  # a hostile name can be very long
+    return ends_in_key is not None and ends_in_key[1] not in _SAFE_KEY_KINDS
+
+
+def _names_secret(name: str, value: object) -> bool:
+    """:func:`is_sensitive_key`, but not for the working directory that a shell keeps in
+    ``PWD``. In a connection string ``PWD=`` is a password, so the value decides."""
+    if name == "PWD" and isinstance(value, str) and value.lstrip("\\\"'").startswith("/"):
+        return False
+    return is_sensitive_key(name)
 
 
 # ── token shapes ────────────────────────────────────────────────────────────
@@ -117,6 +180,9 @@ _PEM_RE: Final = re.compile(rf"{_PEM_BEGIN}[\s\S]*?(?:{_PEM_END}|\Z)")
 #: The other half: a log tail that starts inside a key.
 _PEM_TAIL_RE: Final = re.compile(
     rf"(?m)^(?:[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?\n){{0,128}}[ \t]*{_PEM_END}"
+)
+_KEY_LINES_RE: Final = re.compile(
+    rf"(?:[ \t]*[A-Za-z0-9+/=]*[ \t]*\r?\n){{0,128}}[ \t]*{_PEM_END}"
 )
 _VAULT_RE: Final = re.compile(
     rf"\$ANSIBLE_VAULT;[^\s\\\"']+(?:(?:{_NL}|[ \t])+[0-9a-f]{{2,}}(?![^\s\\\"']))*"
@@ -177,18 +243,40 @@ def _redact_basic(match: re.Match[str]) -> str:
     return f"{match[1]}{REDACTED}" if b":" in decoded else match[0]
 
 
+# ── --password value, -u user:password ──────────────────────────────────────
+
+#: Between an option and its value: a space, or the quotes and comma of a printed list.
+_ARG_GAP: Final = r"(?:\\*[\"'],)?[ \t]+"
+#: An option with its value in the next word. ``--password=x`` is a ``_KEY_RE`` match. The
+#: next word can also be another option, or a placeholder such as ``<value>``.
+_OPTION_RE: Final = re.compile(
+    rf"(?<![\w-])--?(?P<name>[A-Za-z][\w-]+){_ARG_GAP}(?![-\s]|<[\w .-]+>)"
+)
+_OPTION_NAME_RE: Final = re.compile(r"--?(?P<name>[A-Za-z][\w-]+)")
+#: ``curl -u user:password``, also as ``-su``. ``-u http://host`` has no password there.
+_USER_OPTION_NAME: Final = r"(?:-[A-Za-z]{0,8}u|--(?:proxy-)?user)"
+_USER_NAME: Final = r"[^\s:\"'\\]{0,256}:(?!//)(?=[^\s\"'])"
+_USER_OPTION_RE: Final = re.compile(
+    rf"(?<![\w-]){_USER_OPTION_NAME}(?:{_ARG_GAP}|=)(?P<quote>\\*[\"'])?{_USER_NAME}"
+)
+#: The two of them as separate items of a list.
+_USER_OPTION_NAME_RE: Final = re.compile(_USER_OPTION_NAME)
+_USER_NAME_RE: Final = re.compile(_USER_NAME)
+
 # ── KEY=value, KEY: value, "key": "value" ───────────────────────────────────
 
 _KEY_RE: Final = re.compile(
     r"(?<![\w.-])-{0,2}(?P<key>[A-Za-z_][\w.-]*)"
     r"(?P<close>\\*[\"'])?\]?[ \t]*(?:=>|:=|={1,3}|:(?!:))[ \t]*"
 )
-#: What may stand before a key that starts its line: indentation, a list dash, a verb, and
+#: What may stand before a key that starts its line: indentation, list dashes, a verb, and
 #: the quote of a quoted key.
 _LINE_PREFIX_RE: Final = re.compile(
-    r"[ \t]*(?:-[ \t]+)?(?:(?:export|set|env|arg)[ \t]+)?[\"']?", re.I
+    r"[ \t]*(?:-[ \t]+)*(?:(?:export|set|env|arg)[ \t]+)?[\"']?", re.I
 )
 _BLOCK_SCALAR_RE: Final = re.compile(r"(?:![\w-]+[ \t]+)?[|>][0-9+-]{0,2}[ \t]*(?:#.*)?\r?$")
+#: The key is all there is on its line, except a YAML comment.
+_NO_VALUE_RE: Final = re.compile(r"(?:#[^\r\n]*)?\r?(?:\n|\Z)")
 _NOTHING_RE: Final = re.compile(r"(?i)(?:null|none|true|false|~|\"\"|'')(?=[\s,;)}\]]|$)")
 #: One word. A backslash ends it only as an escape (``\\n`` or ``\\"`` inside JSON).
 _WORD_RE: Final = re.compile(r"(?:[^\s\"'`\\]|\\(?![\"'nrt]))+")
@@ -205,6 +293,19 @@ _HEADER_KEYS: Final = frozenset({"authorization", "proxy-authorization", "cookie
 _MAX_MULTILINE_CHARS: Final = 16_384
 #: A quoted secret with more lines than this has no closing quote. The log goes on.
 _MAX_QUOTED_LINES: Final = 64
+#: After this many lines the closing bracket is not coming, and only the indentation can
+#: say that a line still belongs to the block.
+_MAX_BLOCK_LINES: Final = 64
+#: A bracket, or a quote with its backslashes. The quote in "don't" opens no string.
+_STRUCTURE_RE: Final = re.compile(
+    r"[{}\[\]]|(?!(?<=[A-Za-z]{2})'[A-Za-z])(?<!\\)\\*[\"']"
+)
+_LIST_ITEM_RE: Final = re.compile(r"-(?:\s|\Z)")
+_KEY_COLUMN_RE: Final = re.compile(r"[ \t]*(?:-[ \t]+)*")
+#: A line of a block that only has the *name* of a secret, as in a list of missing ones.
+_NAME_LINE_RE: Final = re.compile(
+    rf"[ \t]*(?:-[ \t]+)?(?P<quote>[\"']?){_ENV_NAME_RE.pattern}(?P=quote),?[ \t]*"
+)
 
 
 def _line_end(text: str, pos: int) -> int:
@@ -289,25 +390,6 @@ def _after_quote(text: str, end: int, mark: str) -> int:
     return end
 
 
-def _find_bracket(text: str, pos: int, limit: int) -> int:
-    """Index after the bracket that closes the one at ``pos``, or -1. Skips strings."""
-    depth = 0
-    while pos < limit:
-        char = text[pos]
-        if char in "\"'":
-            pos = _find_quote(text, pos + 1, limit, char)
-            if pos < 0:
-                return -1
-        elif char in "{[":
-            depth += 1
-        elif char in "}]":
-            depth -= 1
-            if depth == 0:
-                return pos + 1
-        pos += 1
-    return -1
-
-
 def _is_name_list(segment: str) -> bool:
     try:
         items = json.loads(segment)
@@ -320,6 +402,139 @@ def _is_name_list(segment: str) -> bool:
 
 def _indent(line: str) -> int:
     return len(line) - len(line.lstrip(" \t"))
+
+
+class _BracketBlock:
+    """A secret in brackets that go on below their line. It ends at the matching bracket.
+
+    Both blocks get one line at a time, from the text as well as from the stream, so the
+    two agree.
+    """
+
+    def __init__(self, column: int = 0) -> None:
+        self.open = True
+        self.lines_left = _MAX_BLOCK_LINES
+        self._column = column
+        self._depth = 0
+        #: The quote that ends the string this block is inside of.
+        self._quote: str | None = None
+
+    def close(self, text: str, pos: int, limit: int) -> int:
+        """Index after the bracket that ends the block, or -1. Skips strings."""
+        while pos < limit:
+            if self._quote is not None:
+                end = _find_quote(text, pos, limit, self._quote)
+                if end < 0:
+                    return -1
+                if not text.startswith(self._quote, end):
+                    self.open = False  # the string around the block ended first
+                    return end
+                pos = end + len(self._quote)
+                self._quote = None
+            found = _STRUCTURE_RE.search(text, pos, limit)
+            if found is None:
+                return -1
+            pos = found.end()
+            if found[0] in ("{", "["):
+                self._depth += 1
+            elif found[0] in ("}", "]"):
+                self._depth -= 1
+                if self._depth <= 0:
+                    self.open = False
+                    return pos
+            else:
+                self._quote = found[0]
+        return -1
+
+    def feed(self, line: str) -> tuple[str, int] | None:
+        """What to show for the part of ``line`` in the block, and where that part ends.
+        None when the block ended before this line."""
+        if not line.strip():
+            return line, len(line)
+        self.lines_left -= 1
+        over = self.lines_left < 0 and _indent(line) <= self._column
+        if over and line.lstrip()[0] not in "}]":
+            self.open = False
+            return None
+        end = self.close(line, 0, len(line))
+        return (REDACTED, end) if end >= 0 else (_block_line(line), len(line))
+
+
+class _NestedBlock:
+    """The YAML below a secret key that has no value on its own line: a map, a list, or one
+    value. It ends at the first line that is not deeper than the key."""
+
+    def __init__(self, column: int) -> None:
+        self.open = True
+        self._column = column
+        self._lines_left = _MAX_BLOCK_LINES
+        self._first_indent: int | None = None
+
+    def close(self, text: str, pos: int, limit: int) -> int:
+        return -1  # nothing in a line ends it
+
+    def feed(self, line: str) -> tuple[str, int] | None:
+        """As :meth:`_BracketBlock.feed`."""
+        if not line.strip():
+            return line, len(line)
+        self._lines_left -= 1
+        indent, item = _indent(line), line.lstrip()
+        # YAML allows a list in the column of its key, and a comment in any column.
+        # In the full text a private key is already one marker, which can stand anywhere too.
+        in_list = indent == self._column and _LIST_ITEM_RE.match(item) is not None
+        anywhere = item.startswith(("#", REDACTED))
+        inside = indent > self._column or in_list or anywhere
+        if not inside or (self._lines_left < 0 and indent < (self._first_indent or 0)):
+            self.open = False
+            return None
+        if self._first_indent is None and not anywhere:
+            self._first_indent = indent
+        return _block_line(line), len(line)
+
+
+def _block_line(line: str) -> str:
+    return line if _NAME_LINE_RE.fullmatch(line) else REDACTED
+
+
+def _open_block(text: str, key: re.Match[str]) -> _BracketBlock | _NestedBlock | None:
+    """The block that starts after ``key`` and goes on below its line."""
+    pos = key.end()
+    eol = _line_end(text, pos)
+    line_start = text.rfind("\n", 0, key.start()) + 1
+    start = _KEY_COLUMN_RE.match(text, line_start)
+    column = start.end() - line_start if start else 0
+    if text.startswith(("{", "["), pos) and not text.startswith("[REDACTED", pos):
+        block = _BracketBlock(column)
+        if block.close(text, pos, eol) >= 0:
+            return None
+        if text[pos:eol].rstrip()[-1] not in "{[,:":
+            # `password={abc` is a value with a bracket in it. The next line belongs to it
+            # only when it is deeper, or starts with a closing bracket.
+            block.lines_left = 0
+        return block
+    if (
+        key[0].rstrip().endswith(":")
+        and _NO_VALUE_RE.match(text, pos)
+        and _LINE_PREFIX_RE.fullmatch(text, line_start, key.start())
+    ):
+        return _NestedBlock(column)
+    return None
+
+
+def _follow_block(
+    text: str, eol: int, block: _BracketBlock | _NestedBlock
+) -> tuple[str, int]:
+    """What replaces the lines of ``block`` after the one that ends at ``eol``, and their end."""
+    out: list[str] = []
+    end = eol
+    while block.open and (newline := text.find("\n", end)) >= 0:
+        start = newline + 1
+        fed = block.feed(text[start : _line_end(text, start)])
+        if fed is None:
+            break
+        out += [text[end:start], fed[0]]
+        end = start + fed[1]
+    return "".join(out), end
 
 
 def _block_end(text: str, pos: int, indent: int) -> int:
@@ -351,7 +566,8 @@ def _quoted_value(text: str, mark: re.Match[str], eol: int, *, multiline: bool) 
     quoting, body = mark[0], mark.end()
     end = _closing_quote(text, body, eol, quoting)
     if end < 0 and multiline:
-        end = _closing_quote(text, body, body + _MAX_MULTILINE_CHARS, quoting)
+        limit = min(len(text), body + _MAX_MULTILINE_CHARS)
+        end = _closing_quote(text, body, limit, quoting)
     if end < 0:
         return quoting + REDACTED, eol
     if not text.startswith(quoting, end):  # the string around this one ended first
@@ -367,6 +583,17 @@ def _redacted_value(text: str, key: re.Match[str]) -> tuple[str, int]:
     """What replaces the value after ``key``, and where that value ends."""
     pos = key.end()
     eol = _line_end(text, pos)
+    close = key["close"] or ""
+    marker = close + REDACTED + close  # a quoted key means JSON, which stays valid
+    block = _open_block(text, key)
+    if block is not None:
+        if text.startswith("[", pos):
+            limit = min(len(text), pos + _MAX_MULTILINE_CHARS)
+            end = _BracketBlock().close(text, pos, limit)
+            if _is_name_list(text[pos : max(pos, end)]):
+                return text[pos:end], end
+        below, end = _follow_block(text, eol, block)
+        return (marker if pos < eol else "") + below, end
     if pos >= eol or _NOTHING_RE.match(text, pos, eol):
         return "", pos
     line_start = text.rfind("\n", 0, key.start()) + 1
@@ -380,12 +607,8 @@ def _redacted_value(text: str, key: re.Match[str]) -> tuple[str, int]:
     mark = _QUOTE_RE.match(text, pos)
     if mark is not None:
         return _quoted_value(text, mark, eol, multiline=starts_line)
-    close = key["close"] or ""
-    marker = close + REDACTED + close  # a quoted key means JSON, which stays valid
     if text[pos] in "{[" and not text.startswith("[REDACTED", pos):
-        end = _find_bracket(text, pos, pos + _MAX_MULTILINE_CHARS)
-        if end < 0:
-            return REDACTED, eol
+        end = _BracketBlock().close(text, pos, eol)  # on this line, else it is a block
         return (text[pos:end] if _is_name_list(text[pos:end]) else marker), end
 
     if not close:
@@ -407,10 +630,23 @@ def _redacted_value(text: str, key: re.Match[str]) -> tuple[str, int]:
     return marker, eol if end < 0 else end
 
 
+def _hides_secret(text: str, key: re.Match[str]) -> bool:
+    return _names_secret(key["key"], text[key.end() : key.end() + 8])
+
+
+def _secret_keys(text: str, pos: int = 0) -> Iterator[re.Match[str]]:
+    """Every sensitive key from ``pos`` on, without those in the value of another one."""
+    while (key := _KEY_RE.search(text, pos)) is not None:
+        pos = key.end()
+        if _hides_secret(text, key):
+            yield key
+            pos = _redacted_value(text, key)[1]
+
+
 def _secret_key_at_start(line: str) -> re.Match[str] | None:
     """The sensitive key that ``line`` starts with. Only its value can go on below."""
     key = _KEY_RE.search(line)
-    if key is None or not is_sensitive_key(key["key"]):
+    if key is None or not _hides_secret(line, key):
         return None
     return key if _LINE_PREFIX_RE.fullmatch(line, 0, key.start()) else None
 
@@ -434,15 +670,10 @@ def _after_closing_quote(line: str, start: int, mark: str) -> int:
 
 def _open_triple_quote(line: str) -> str | None:
     """The three quotes of a secret, anywhere on ``line``, that do not close there."""
-    pos = 0
-    while (key := _KEY_RE.search(line, pos)) is not None:
-        pos = key.end()
-        if not is_sensitive_key(key["key"]):
-            continue
-        triple = _TRIPLE_QUOTE_RE.match(line, pos)
+    for key in _secret_keys(line):
+        triple = _TRIPLE_QUOTE_RE.match(line, key.end())
         if triple and _after_triple_quote(line, triple.end(), len(line), triple["one"]) < 0:
             return triple["one"] * 3
-        pos = _redacted_value(line, key)[1]
     return None
 
 
@@ -460,18 +691,61 @@ def _open_secret_quote(line: str) -> str | None:
     return mark[0]
 
 
-def _scrub_assignments(text: str) -> str:
+def _block_below(line: str, start: int) -> _BracketBlock | _NestedBlock | None:
+    """The block of a secret that starts on ``line``, at ``start`` or later."""
+    blocks = (_open_block(line, key) for key in _secret_keys(line, start))
+    return next((block for block in blocks if block is not None), None)
+
+
+def _replace_values(
+    text: str,
+    pattern: re.Pattern[str],
+    value: Callable[[str, re.Match[str]], tuple[str, int]],
+) -> str:
+    """``text`` with something else after the matches of ``pattern``. ``value`` says what
+    comes there, and where the old value ends."""
     out: list[str] = []
     done = 0
     pos = 0
-    while (key := _KEY_RE.search(text, pos)) is not None:
-        pos = key.end()
-        if not is_sensitive_key(key["key"]):
-            continue
-        replacement, end = _redacted_value(text, key)
-        out += [text[done : key.end()], replacement]
-        done = pos = end
+    while (found := pattern.search(text, pos)) is not None:
+        pos = found.end()
+        replacement, end = value(text, found)
+        if end > pos:
+            out += [text[done:pos], replacement]
+            done = pos = end
     return "".join([*out, text[done:]])
+
+
+def _option_value(text: str, option: re.Match[str]) -> tuple[str, int]:
+    """The word after ``--password`` and the like."""
+    pos = option.end()
+    eol = _line_end(text, pos)
+    if not is_sensitive_key(option["name"]):
+        return "", pos
+    mark = _QUOTE_RE.match(text, pos)
+    if mark is not None:
+        return _quoted_value(text, mark, eol, multiline=False)
+    end = _word_end(text, pos, eol)
+    return REDACTED, eol if end < 0 else end
+
+
+def _user_password(text: str, option: re.Match[str]) -> tuple[str, int]:
+    """The password after ``-u user:``."""
+    pos = option.end()
+    eol = _line_end(text, pos)
+    mark = option["quote"]
+    end = _closing_quote(text, pos, eol, mark) if mark else _word_end(text, pos, eol)
+    return REDACTED, eol if end < 0 else end
+
+
+def _key_value(text: str, key: re.Match[str]) -> tuple[str, int]:
+    return _redacted_value(text, key) if _hides_secret(text, key) else ("", key.end())
+
+
+def _scrub_assignments(text: str) -> str:
+    text = _replace_values(text, _USER_OPTION_RE, _user_password)
+    text = _replace_values(text, _OPTION_RE, _option_value)
+    return _replace_values(text, _KEY_RE, _key_value)
 
 
 # ── public API ──────────────────────────────────────────────────────────────
@@ -485,6 +759,12 @@ def _literal_forms(secret: str) -> set[str]:
         json.dumps(secret, ensure_ascii=False)[1:-1],
         quote(secret, safe=""),
     }
+
+
+def leading_key_end(text: str) -> int:
+    """Where the private key ends that ``text`` starts inside of. 0 when there is none."""
+    key = _KEY_LINES_RE.match(text)
+    return key.end() if key else 0
 
 
 class SecretScrubber:
@@ -502,7 +782,8 @@ class SecretScrubber:
         self._literals = re.compile("|".join(map(re.escape, ordered))) if ordered else None
 
     def scrub_text(self, text: str) -> str:
-        """``text`` with every secret replaced by ``[REDACTED]``."""
+        """``text`` with every secret replaced by ``[REDACTED]``, and without colour codes."""
+        text = strip_ansi(text)
         if self._literals is not None:
             text = self._literals.sub(REDACTED, text)
         if "$ANSIBLE_VAULT" in text:
@@ -528,23 +809,43 @@ class SecretScrubber:
             return self.scrub_text(obj)
         if isinstance(obj, Mapping):
             return self._scrub_mapping(obj)
-        if isinstance(obj, list | tuple | set | frozenset):
+        if isinstance(obj, list | tuple):
+            return self._scrub_list(obj)
+        if isinstance(obj, set | frozenset):
             return [self.scrub_payload(item) for item in obj]
         if isinstance(obj, bytes | bytearray):
             return self.scrub_text(bytes(obj).decode("utf-8", errors="replace"))
         return obj
 
+    def _scrub_list(self, items: Sequence[Any]) -> list[Any]:
+        """A list can be a command line: ``["--password", "x"]``, ``["-u", "user:x"]``."""
+        out: list[Any] = []
+        option = ""
+        for item in items:
+            text = strip_ansi(item) if isinstance(item, str) else ""
+            named = _OPTION_NAME_RE.fullmatch(option)
+            user = _USER_NAME_RE.match(text) if _USER_OPTION_NAME_RE.fullmatch(option) else None
+            if user is not None:
+                out.append(user[0] + REDACTED)
+            elif named and is_sensitive_key(named["name"]) and text and text[0] != "-":
+                out.append(REDACTED)
+            else:
+                out.append(self.scrub_payload(item))
+            option = text
+        return out
+
     def _scrub_mapping(self, obj: Mapping[Any, Any]) -> dict[Any, Any]:
         # {"name": "DB_PASSWORD", "value": "x"}: the name is data, not the key.
         label = obj.get("name", obj.get("key"))
-        named_secret = isinstance(label, str) and is_sensitive_key(label)
+        label = strip_ansi(label) if isinstance(label, str) else ""
         out: dict[Any, Any] = {}
         for key, value in obj.items():
-            name = key if isinstance(key, str) else str(key)
-            if is_sensitive_key(name) or (named_secret and name == "value"):
-                out[key] = _redact_leaves(value)
+            clean = strip_ansi(key) if isinstance(key, str) else key
+            name = str(clean)
+            if _names_secret(name, value) or (name == "value" and _names_secret(label, value)):
+                out[clean] = _redact_leaves(value)
             else:
-                clean = self.scrub_text(key) if isinstance(key, str) else key
+                clean = self.scrub_text(clean) if isinstance(clean, str) else clean
                 out[clean] = self.scrub_payload(value)
         return out
 
@@ -579,9 +880,9 @@ _MAX_PEM_LINES: Final = 128
 class StreamScrubber:
     """Scrubs a log one line at a time and keeps the line count.
 
-    One line of a private key, a vault block, a YAML block or a quoted value looks
-    harmless by itself, so the stream remembers that it is inside one. Use one instance
-    per stream.
+    One line of a private key, a vault block, a YAML block, a JSON object or a quoted value
+    looks harmless by itself, so the stream remembers that it is inside one. Use one
+    instance per stream.
     """
 
     def __init__(self, scrub_text: Callable[[str], str]) -> None:
@@ -589,6 +890,8 @@ class StreamScrubber:
         self._pem_lines_left = 0
         self._in_vault = False
         self._block_indent: int | None = None
+        #: The brackets or the nested map of the secret this stream is inside of.
+        self._block: _BracketBlock | _NestedBlock | None = None
         #: The quote that ends the secret this stream is inside of.
         self._in_quoted_secret: str | None = None
         self._quoted_lines_left = 0
@@ -597,18 +900,27 @@ class StreamScrubber:
         """The clean form of ``line``, with its line ending."""
         body = line.rstrip("\r\n")
         ending = line[len(body) :]
+        body = strip_ansi(body)
         # Both look at every line: a private key can be the quoted value.
         quote = self._in_quoted_secret
         after_quote = self._leave_quoted_secret(body)
-        if self._continues_secret(body) or after_quote < 0:
+        in_secret = self._continues_secret(body)
+        if not self._pem_lines_left:
+            begin = _BEGIN_LINE_RE.search(body)
+            if begin and not _END_LINE_RE.search(body, begin.end()):
+                self._pem_lines_left = _MAX_PEM_LINES
+        if in_secret or after_quote < 0:
             return REDACTED + ending
-        head = ""
+        head, start = "", 0
         if quote is not None and after_quote:
-            head, body = REDACTED + quote, body[after_quote:]
-        begin = _BEGIN_LINE_RE.search(body)
-        if begin and not _END_LINE_RE.search(body, begin.end()):
-            self._pem_lines_left = _MAX_PEM_LINES
+            head, start = REDACTED + quote, after_quote
+        if self._block is not None:
+            head, start = self._block.feed(body) or ("", 0)
+            if self._block.open:
+                return head + ending
         self._in_vault = "$ANSIBLE_VAULT;" in body
+        self._block = _block_below(body, start)
+        body = body[start:]
         self._block_indent = _secret_block_indent(body)
         self._in_quoted_secret = _open_secret_quote(body)
         self._quoted_lines_left = _MAX_QUOTED_LINES
@@ -627,8 +939,10 @@ class StreamScrubber:
 
     def _continues_secret(self, body: str) -> bool:
         if self._pem_lines_left:
-            ended = _END_LINE_RE.search(body) is not None
-            self._pem_lines_left = 0 if ended else self._pem_lines_left - 1
+            end = _END_LINE_RE.search(body)
+            self._pem_lines_left = 0 if end else self._pem_lines_left - 1
+            if end and self._block and self._block.close(body, end.end(), len(body)) >= 0:
+                self._block = None  # `-----"}`: the key was the last value in the brackets
             return True
         if self._in_vault and _VAULT_LINE_RE.fullmatch(body):
             return True

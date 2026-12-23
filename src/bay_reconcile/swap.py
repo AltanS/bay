@@ -23,7 +23,8 @@ from .bundle import spec_from_dict
 from .docker_client import DockerClient
 from .executor import _apply
 from .models import CanarySwap, ContainerSpec, ReconcilerConfig, Recreate
-from .observe import HASH_LABEL, MANAGED_LABEL
+from .observe import HASH_LABEL, MANAGED_LABEL, parse_port_specs
+from .planner import canary_allowed
 
 
 def parse_env_file(content: str) -> dict[str, str]:
@@ -61,8 +62,11 @@ def _load_spec(
     env_file = data.get("env_file")
     if isinstance(env_file, str) and env_file:
         env_path = Path(env_file)
-        if env_path.is_file():
-            env.update(parse_env_file(env_path.read_text(encoding="utf-8")))
+        if not env_path.is_file():
+            # The spec names a file only for a container that has env. Without
+            # it the app would start with no secret. Nothing is stopped yet.
+            raise FileNotFoundError(f"the env file of {data.get('name')!r} is missing: {env_path}")
+        env.update(parse_env_file(env_path.read_text(encoding="utf-8")))
     raw_env = data.get("env")
     if isinstance(raw_env, Mapping):
         env.update({str(k): str(v) for k, v in raw_env.items()})
@@ -84,7 +88,7 @@ def _load_spec(
 
 def _choose_action(spec: ContainerSpec) -> CanarySwap | Recreate:
     """Use CanarySwap when zero-downtime is safe, otherwise Recreate."""
-    if spec.zero_downtime and not spec.ports and spec.network_mode != "host":
+    if canary_allowed(spec):
         return CanarySwap(spec, "swap")
     return Recreate(spec, "swap")
 
@@ -98,6 +102,7 @@ def swap_container(
 ) -> str:
     """Load ``raw_spec`` with ``image`` override and apply a single-container swap."""
     spec = _load_spec(raw_spec, image=image, client=client)
+    parse_port_specs(spec.ports)  # a port that does not parse must fail before the stop
     action = _choose_action(spec)
     return _apply(action, client, config)
 

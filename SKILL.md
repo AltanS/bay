@@ -248,7 +248,7 @@ to reproduce it. The flags that change what a command *means*:
 - `bay migrate status` — Show the v2/v3 engine status of every box in the fleet.
 - `bay migrate verify <box_name>` — Run read-only POST /v1/adopt to prove 100% zero-restart container adoption.
 - `bay preview` — Create and tear down ephemeral PR preview environments.
-- `bay preview down <pr_number>` — Build (and optionally apply) a teardown manifest for an ephemeral PR preview.
+- `bay preview down <pr_number>` — Build the teardown manifest of an ephemeral PR preview, without applying it.
 - `bay preview up <pr_number>` — Build (and optionally apply) an isolated ephemeral PR preview manifest.
 - `bay v3` — Bay v3 direct-to-box control plane (plan, up, status, rollback, forensics, keys, acl, top).
 - `bay v3 acl` — Compile and bidirectionally audit declarative Headscale ACL policies.
@@ -260,7 +260,7 @@ to reproduce it. The flags that change what a command *means*:
 - `bay v3 keys init` — Generate Ed25519 fleet signing keys and per-box X25519 keypairs.
 - `bay v3 keys list` — List authorized Ed25519 operator signers and legacy signing key status.
 - `bay v3 keys revoke-signer <name>` — Revoke an authorized operator Ed25519 signer key from bay.v3.keys.json.
-- `bay v3 keys rotate <box>` — Rotate a box's X25519 keypair or a named secret with dual-window overlap.
+- `bay v3 keys rotate <box>` — Rotate a box's X25519 keypair.
 - `bay v3 plan <env>` — Fan out `/v1/plan` directly across boxes and evaluate PolicySpec guardrails.
 - `bay v3 rollback <env>` — Roll back boxes in `env` to their previous healthy manifest.
 - `bay v3 status <env>` — Fetch parallel live `/v1/status` and `/metrics` across boxes.

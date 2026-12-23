@@ -51,6 +51,7 @@ from bay_cli.mcp.protocol import (
     tool_result,
 )
 from bay_cli.mcp.registry import (
+    MUTATING_ANNOTATIONS,
     McpRegistry,
     ResourceSpec,
     SkillSpec,
@@ -83,6 +84,10 @@ SHUTDOWN_GRACE_SECONDS: Final = 5.0
 _POOLED_METHODS: Final = frozenset(
     {"tools/call", "resources/read", "prompts/get", "skills/list", "skills/get"}
 )
+
+#: Tools that a read-only session can only use on harmless targets. In deploy mode the same
+#: call can stop a deploy, so there the client must treat it as one that changes things.
+_CHANGES_IN_DEPLOY_MODE: Final = frozenset({"bay_op_cancel"})
 
 SKILL_RESOURCE_URI: Final = "bay://skill"
 SKILL_URI: Final = "skill://bay/SKILL.md"
@@ -244,9 +249,8 @@ class BayMcpServer:
             return jsonrpc_error(None, ERR_INVALID_REQUEST, text)
         if not isinstance(message, Mapping):
             return jsonrpc_error(None, ERR_INVALID_REQUEST, "a message must be a JSON object")
-        request_id = message.get("id")
-        valid_id = isinstance(request_id, str | int) and not isinstance(request_id, bool)
-        if "id" in message and not valid_id:
+        request_id = _request_id(message)
+        if "id" in message and request_id is None:
             return jsonrpc_error(None, ERR_INVALID_REQUEST, "id must be a string or an integer")
         if message.get("jsonrpc") != "2.0":
             return jsonrpc_error(request_id, ERR_INVALID_REQUEST, "jsonrpc must be '2.0'")
@@ -282,7 +286,11 @@ class BayMcpServer:
 
     def _log_failure(self) -> None:
         """The traceback of the current exception, scrubbed, for the server's own log."""
-        _LOG.info("%s", self.scrubber.scrub_text(traceback.format_exc()))
+        try:
+            text = self.scrubber.scrub_text(traceback.format_exc())
+        except Exception:  # noqa: BLE001 - this runs where nothing may raise any more
+            text = "[traceback dropped: the scrubber failed]"
+        _LOG.info("%s", text)
 
     def _handle_notification(self, message: Mapping[str, Any]) -> None:
         if message["method"] != "notifications/cancelled":
@@ -371,7 +379,13 @@ class BayMcpServer:
         return {}
 
     def _list_tools(self, _params: Mapping[str, Any], _context: ToolContext) -> dict[str, Any]:
-        return {"tools": [t.definition() for t in self.registry.list_tools(self.mode)]}
+        return {"tools": [self._tool_definition(t) for t in self.registry.list_tools(self.mode)]}
+
+    def _tool_definition(self, spec: ToolSpec) -> dict[str, Any]:
+        definition = spec.definition()
+        if self.mode == "deploy" and spec.name in _CHANGES_IN_DEPLOY_MODE:
+            definition["annotations"] = dict(MUTATING_ANNOTATIONS)
+        return definition
 
     def _call_tool(self, params: Mapping[str, Any], context: ToolContext) -> dict[str, Any]:
         name = _required_str(params, "name")
@@ -529,7 +543,11 @@ class BayMcpServer:
         with _sigterm_as_ctrl_c():
             try:
                 while not transport.closed and (item := inbox.get()) is not None:
-                    self._accept(item, transport, pool)
+                    try:
+                        self._accept(item, transport, pool)
+                    except Exception:  # noqa: BLE001 - one message must not end the session
+                        self._log_failure()
+                        transport.send(_internal_error(_request_id(item.payload)))
             except KeyboardInterrupt:
                 grace = 0.0
                 raise
@@ -547,11 +565,11 @@ class BayMcpServer:
             transport.send(jsonrpc_error(None, ERR_PARSE, item.error))
             return
         message = item.payload
+        # The refusal comes first: it makes sure that `method` is a string.
         pooled = (
-            isinstance(message, Mapping)
-            and message.get("method") in _POOLED_METHODS
+            self._refusal(message) is None
             and "id" in message
-            and self._refusal(message) is None
+            and message.get("method") in _POOLED_METHODS
         )
         if not pooled:
             reply = self.handle_message(message)
@@ -567,8 +585,8 @@ class BayMcpServer:
             elif len(self._active) >= MAX_ACTIVE_REQUESTS:
                 refusal = (ERR_SERVER_BUSY, "too many requests at once; try again later")
             else:
-                self._active[key] = call
                 call.future = pool.submit(self._run_call, key, message, call, transport)
+                self._active[key] = call
                 return
         transport.send(jsonrpc_error(call.request_id, *refusal))
 
@@ -577,6 +595,9 @@ class BayMcpServer:
     ) -> None:
         try:
             reply = self._answer(message, call)
+        except Exception:  # noqa: BLE001 - without a reply the client would wait for ever
+            self._log_failure()
+            reply = _internal_error(call.request_id)
         finally:
             call.finished.set()
             with self._lock:
@@ -612,6 +633,17 @@ class BayMcpServer:
             for call in calls:
                 call.context.cancel_event.set()
         return not wait(futures, timeout=grace).not_done
+
+
+def _request_id(message: Any) -> str | int | None:
+    """The id to answer ``message`` with. None when it has no usable one."""
+    value = message.get("id") if isinstance(message, Mapping) else None
+    return value if isinstance(value, str | int) and not isinstance(value, bool) else None
+
+
+def _internal_error(request_id: str | int | None) -> dict[str, Any]:
+    """Without the reason: this is for the case that scrubbing the reason failed as well."""
+    return jsonrpc_error(request_id, ERR_INTERNAL, "internal error")
 
 
 def _required_str(params: Mapping[str, Any], key: str) -> str:

@@ -54,7 +54,9 @@ class _Containers:
     def __init__(self, containers: list[_Container]) -> None:
         self._containers = containers
 
-    def list(self, all: bool = False) -> list[_Container]:  # noqa: A002 - docker SDK name
+    def list(  # noqa: A002 - docker SDK names
+        self, all: bool = False, ignore_removed: bool = False
+    ) -> list[_Container]:
         return list(self._containers)
 
 

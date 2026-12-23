@@ -448,7 +448,9 @@ def test_ssh_bridge_multiplexed_argv_bundle_and_autofallback(tmp_path: Path) -> 
         del text, capture_output, timeout, check
         captured_calls.append((argv, input))
         if "--plan-only" in argv[-1]:
-            out = json.dumps({"ok": True, "plan": {"create": 1, "noop": 0}, "actions": ["Create"]})
+            # What `python3 -m bay_reconcile --plan-only` prints.
+            described = [{"name": "svc", "action": "create", "reasons": []}]
+            out = json.dumps({"ok": True, "plan": {"create": 1}, "containers": described})
         else:
             out = json.dumps({"ok": True, "changed": True, "plan": {"create": 1}, "results": []})
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
@@ -563,6 +565,14 @@ def test_direct_plan_up_status_signed_sealed_and_policy_gate(tmp_path: Path) -> 
     assert eu1_env.encrypted_box_payload is not None
     decrypted_eu1 = decrypt_secrets_for_box(eu1_env.encrypted_box_payload, eu1_priv, "eu1")
     assert decrypted_eu1["SESSION_SECRET"] == "sealed-session-secret"
+
+    # v3 containers have no Traefik labels, so `direct_up` refuses to create a routed
+    # app (tests/test_v3_control_audit_p1.py). The apply below uses an internal one.
+    app_toml = fleet_dir / "projects" / "webapp" / "bay.toml"
+    app_toml.write_text(
+        app_toml.read_text(encoding="utf-8").replace('mode = "public"', 'mode = "internal"'),
+        encoding="utf-8",
+    )
 
     with (
         running_bayd(

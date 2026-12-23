@@ -66,6 +66,10 @@ atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
 os.environ["HOME"] = _SESSION_HOME
 for _name in _HOST_ENV:
     os.environ.pop(_name, None)
+os.environ.setdefault("GIT_AUTHOR_NAME", "Bay Test")
+os.environ.setdefault("GIT_AUTHOR_EMAIL", "bay-test@example.invalid")
+os.environ.setdefault("GIT_COMMITTER_NAME", "Bay Test")
+os.environ.setdefault("GIT_COMMITTER_EMAIL", "bay-test@example.invalid")
 
 
 import pytest  # noqa: E402
@@ -85,6 +89,10 @@ def _isolate_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
     for name in _HOST_ENV:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Bay Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "bay-test@example.invalid")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Bay Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "bay-test@example.invalid")
 
 
 @pytest.fixture(autouse=True)

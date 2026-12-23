@@ -75,11 +75,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     server = create_server(config, docker_client=docker_client)
 
+    def _stop_serving() -> None:
+        server.begin_drain()
+        server.shutdown()
+
     def _shutdown_handler(signum: int, _frame: object) -> None:
         del signum
         # server.shutdown() blocks until serve_forever() exits, so calling it
         # synchronously from the main-thread signal handler deadlocks.
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        threading.Thread(target=_stop_serving, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown_handler)
     signal.signal(signal.SIGINT, _shutdown_handler)
@@ -95,6 +99,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         server.serve_forever()
     finally:
         server.server_close()
+    if not server.drain(config.shutdown_grace_seconds):
+        print(
+            f"bayd: stopped while a change was still running after "
+            f"{config.shutdown_grace_seconds:g}s; check the containers and the receipt",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     return 0
 
 

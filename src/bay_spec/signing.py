@@ -66,14 +66,25 @@ def sign_manifest(
     private_key_b64: str,
     key_id: str = "",
 ) -> HostManifest:
-    """Return a copy of ``manifest`` signed with the Ed25519 private key."""
+    """Return a normalised copy of ``manifest``, signed with the Ed25519 private key.
+
+    The box parses the JSON and builds the signed bytes again from its own
+    model, which turns ``shm_size = "256m"`` into bytes and ``interval = "5s"``
+    into nanoseconds. A signature over the values as they were written never
+    verified there. So the manifest goes through that same parse first, and
+    the parsed one is signed. Send the RETURNED manifest, not the argument.
+    ``config_hash`` is carried as it is, so no container is recreated.
+
+    Raises ValueError for a value that the box would refuse.
+    """
     raw_priv = base64.b64decode(private_key_b64.encode("ascii"), validate=True)
     if len(raw_priv) != _ED25519_KEY_LEN:
         raise ValueError(f"Ed25519 private key must be {_ED25519_KEY_LEN} bytes")
     private_key = Ed25519PrivateKey.from_private_bytes(raw_priv)
 
     signer_id = key_id if key_id else manifest.signer_key_id
-    unsigned = replace(manifest, signature=None, signer_key_id=signer_id)
+    parsed = HostManifest.from_dict(manifest.to_dict())
+    unsigned = replace(parsed, signature=None, signer_key_id=signer_id)
     sig_bytes = private_key.sign(canonical_manifest_bytes(unsigned))
     return replace(unsigned, signature=base64.b64encode(sig_bytes).decode("ascii"))
 
@@ -115,7 +126,8 @@ def verify_manifest_any(
     2. Otherwise iterate ``authorized_signers.items()`` and return
        ``(True, signer_name)`` on the first valid verification.
     3. If ``fallback_public_key_b64`` is non-empty and verifies, return
-       ``(True, manifest.signer_key_id or "default")``.
+       ``(True, "default")``. The name in the manifest is only what its author
+       claims: with the fallback key nothing ties it to a known signer.
     """
     if not manifest.signature:
         return False, ""
@@ -132,6 +144,6 @@ def verify_manifest_any(
             return True, signer_name
 
     if fallback_public_key_b64 and verify_manifest(manifest, fallback_public_key_b64):
-        return True, key_id or "default"
+        return True, "default"
 
     return False, ""

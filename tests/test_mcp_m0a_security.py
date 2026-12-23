@@ -224,6 +224,7 @@ class _FakeBox:
 
 @pytest.fixture
 def fleet(tmp_path: Path) -> Path:
+    # `internal`: `direct_up` refuses to create a routed app before it asks for an approval.
     root = tmp_path / "fleet"
     project = root / "projects" / "web"
     project.mkdir(parents=True)
@@ -235,7 +236,7 @@ def fleet(tmp_path: Path) -> Path:
     )
     (project / "bay.toml").write_text(
         'name = "web"\nfleet = "demo-fleet"\nimage = "ghcr.io/example/web:v1"\nport = 8080\n\n'
-        '[access]\nmode = "public"\n\n'
+        '[access]\nmode = "internal"\n\n'
         '[deploy.prod]\nboxes = ["box1"]\ndomain = "web.example.com"\n',
         encoding="utf-8",
     )

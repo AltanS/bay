@@ -136,6 +136,7 @@ tailnet_ip = "100.64.0.31"
     )
     proj_dir = fleet_dir / "projects" / "api"
     proj_dir.mkdir(parents=True)
+    # `internal`: v3 containers have no Traefik labels, so `direct_up` refuses a routed app.
     (proj_dir / "bay.toml").write_text(
         """
 name = "api"
@@ -145,7 +146,7 @@ port = 8080
 zero_downtime = true
 
 [access]
-mode = "public"
+mode = "internal"
 
 [deploy.prod]
 box = "eu1"
@@ -466,7 +467,7 @@ port = 8080
 zero_downtime = true
 
 [access]
-mode = "public"
+mode = "internal"
 
 [deploy.prod]
 box = "eu1"
