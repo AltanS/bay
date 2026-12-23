@@ -48,7 +48,12 @@ Source: [`src/bayd/telemetry.py`](../src/bayd/telemetry.py)
 
 Source: [`src/bay_cli/mcp/`](../src/bay_cli/mcp/). JSON-RPC 2.0 over stdio, protocol versions `2025-11-25`, `2025-06-18`, `2024-11-05`. `bay mcp --mode knowledge|read-only|deploy` sets what the server offers (default `read-only`); each mode includes the ones before it. `bay mcp --print-config <client>` prints the client setup.
 
-This version registers no tools; it serves the Bay skill as a resource.
+| Tool | Mode | Required Args | Optional Args | Description |
+|---|---|---|---|---|
+| `bay_docs_search` | `knowledge` | — | `query`, `scope`=`all`, `limit`=`8` | Search Bay's skill, docs, glossary and alert registry. Returns ranked sections with a slug to pass to bay_docs_read. An empty query lists a… |
+| `bay_docs_read` | `knowledge` | `slug` | `section`, `offset`=`0`, `max_chars`=`20000` | Read Bay documentation as plain text. Start with slug="skill". Long documents come in pages; read on with offset. |
+| `bay_op_status` | `read-only` | — | `operation_id`, `wait_seconds`=`0`, `after_line`=`0`, `max_lines`=`100`, `fleet` | Status, result and log of an operation that another Bay tool started, or a list of recent operations. box_touched says whether a box may ha… |
+| `bay_op_cancel` | `deploy` | `operation_id` | `force`=`false`, `fleet` | Stop a running operation as Ctrl-C does. Bay then puts the fleet back, which can take longer than this call; ask bay_op_status for the end.… |
 
 ## CLI `--json` Capability Matrix
 
