@@ -74,8 +74,28 @@ def _restic_env_source(stack_name: str = "bay") -> str:
     return f"set -a && . /opt/{stack_name}/backup/restic.env && set +a"
 
 
+# A target is an accessory name or `<stack_name>_<volume>`, so the characters of
+# a Docker name. No space, quote, `$`, `;` or `{{`: the name goes into a root
+# shell command, and Ansible renders Jinja in that command on this machine.
+_TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+# restic IDs: 64 hex characters, or a prefix (the short ID has 8).
+_SNAPSHOT_RE = re.compile(r"latest|[0-9a-f]{8,64}")
+
+
+def _check_target(name: str) -> None:
+    """Refuse a target name that is not a plain name, before anything runs."""
+    if not _TARGET_RE.fullmatch(name):
+        raise BayError(
+            f"Invalid backup target name {name!r}: use letters, digits, '_', '-' and '.' only",
+            hint="See the names with 'bay backup status'.",
+        )
+
+
 def _restic_repo(accessory: str) -> str:
     """Build RESTIC_REPOSITORY from env vars + accessory name."""
+    # Goes into a double-quoted string, where shlex.quote does not help.
+    _check_target(accessory)
     return f's3:${{BACKUP_S3_ENDPOINT}}/${{BACKUP_S3_BUCKET}}/${{BACKUP_S3_PREFIX}}/${{BACKUP_HOSTNAME}}/{accessory}'
 
 
@@ -206,13 +226,57 @@ def _hosts_with_target(
     with no ``else`` so every host exits 0 (absent hosts are NOT FAILED, so
     runner.run prints nothing), echoing ``_PRESENT_MARKER`` only where the
     script exists. Presence is parsed from the marker, not the rc.
+
+    Raises when a host did not answer: "not there" and "unknown" are not the
+    same, and a caller must not continue as if there were no backup.
     """
+    _check_target(target)
+    script = shlex.quote(f"/opt/{stack}/backup/backup-{target}.sh")
     test_cmd = (
-        f'if test -f /opt/{stack}/backup/backup-{target}.sh; '
+        f'if test -f {script}; '
         f'then echo {_PRESENT_MARKER}; fi'
     )
     result = _run_on_host(env, test_cmd, bay_dir=bay_dir, check=False)
+    _require_every_host(env, result)
     return _parse_present_hosts(result.stdout or "")
+
+
+def _require_every_host(env: str, result: subprocess.CompletedProcess[str]) -> None:
+    """Raise unless the probe ran on every host of ``env``, and on one at least."""
+    seen = 0
+    down: list[str] = []
+    for line in _strip_ansi(f"{result.stdout or ''}\n{result.stderr or ''}").splitlines():
+        m = _ANSIBLE_HEADER_RE.match(line.strip())
+        if not m:
+            continue
+        seen += 1
+        if m.group("status").rstrip("!") in ("UNREACHABLE", "FAILED") and m.group("host") not in down:
+            down.append(m.group("host"))
+    if down:
+        raise BayError.remote(
+            f"Could not look for the backup on {', '.join(down)}, so nothing was done",
+            hint="Check that the host is up and that you can reach it over SSH, then run the command again.",
+        )
+    if result.returncode != 0 or not seen:
+        raise BayError.remote(
+            f"No host of '{env}' answered, so nothing was done",
+            hint="Check --env against the files in hosts/.",
+        )
+
+
+def _no_host_error(cx: Context, env: str, target: str, stack: str) -> BayError:
+    """Why no host has ``target``: not installed yet, or not a target at all."""
+    known = _configured_targets(cx, stack)
+    if target in known:
+        return BayError(
+            f"'{target}' is configured, but not installed on a box of '{env}': nothing backs it up",
+            hint=f"Install it with 'bay up' or 'bay deploy {env} --tags backup', "
+                 "then check 'bay backup status'.",
+        )
+    return BayError(
+        f"No such backup target '{target}' on '{env}'. "
+        f"Configured targets: {', '.join(sorted(known)) or 'none'}"
+    )
 
 
 def _configured_targets(cx: Context, stack: str) -> set[str]:
@@ -252,6 +316,7 @@ def list_snapshots(
     """
     cx = context_from(ctx)
     bay_dir = cx.framework_root
+    _check_target(accessory)
 
     con.header(f"Snapshots for {accessory}")
 
@@ -319,6 +384,9 @@ def run(
 ) -> None:
     """Trigger a backup now (one accessory, or all).
 
+    Exits non-zero when the named backup did not run: the name is not a
+    target, no box has it installed, or a box did not answer.
+
     Examples:
 
         bay backup run postgres
@@ -328,16 +396,21 @@ def run(
     bay_dir = cx.framework_root
 
     stack = _get_stack_name(cx)
-    if accessory:
+    if accessory is not None:
+        _check_target(accessory)
         con.header(f"Running backup for {accessory}")
         hosts = _hosts_with_target(env, accessory, bay_dir=bay_dir, stack=stack)
         if not hosts:
-            con.info(f"No host has a '{accessory}' backup configured.")
-            return
+            raise _no_host_error(cx, env, accessory, stack)
         _run_on_host(env, _start_unit_cmd(accessory), bay_dir=bay_dir, capture=False,
                      limit=",".join(hosts))
         con.success(f"Backup complete for {accessory}")
     else:
+        if (cx.fleet_root / "hosts").is_dir():
+            # Ansible exits 0 for a group that does not exist.
+            from bay_cli.commands.ops import _validate_env
+
+            _validate_env(env, cx.fleet_root)
         con.header("Running all backups")
         # nullglob via the glob check keeps hosts with zero backup-*.sh from
         # hard-failing the whole group (mirrors status's `2>/dev/null` tolerance).
@@ -449,6 +522,7 @@ def _pick_snapshot(env: str, target: str, target_host: str, *, bay_dir: Path, st
                    snapshot: str | None) -> str:
     """The snapshot id to restore: --snapshot, or a choice from the newest 10."""
     if snapshot:
+        _check_snapshot(snapshot)
         return snapshot
     list_cmd = (
         f'{_restic_env_source(stack)} && '
@@ -476,11 +550,27 @@ def _pick_snapshot(env: str, target: str, target_host: str, *, bay_dir: Path, st
         snap_time = snap.get("time", "")[:19].replace("T", " ")
         paths = ", ".join(snap.get("paths") or [])
         _console.print(f"  {i}. {snap.get('short_id', '')}  {snap_time}  {paths}")
-    choice = typer.prompt("\nRestore which snapshot?", default="1")
-    try:
-        return str(newest[int(choice) - 1]["short_id"])
-    except (ValueError, IndexError):
-        return choice  # Treat as raw snapshot ID
+    while True:
+        # At the end of the input typer.prompt aborts, so this cannot loop forever.
+        choice = typer.prompt("\nRestore which snapshot?", default="1").strip()
+        # First the ID: one of digits only has 8 characters or more.
+        if _SNAPSHOT_RE.fullmatch(choice):
+            return choice
+        if re.fullmatch(r"[0-9]{1,2}", choice) and 1 <= int(choice) <= len(newest):
+            return str(newest[int(choice) - 1]["short_id"])
+        con.error(
+            f"Not a choice. Type a number from 1 to {len(newest)}, 'latest', "
+            "or a snapshot ID (8 to 64 characters, 0-9 and a-f)."
+        )
+
+
+def _check_snapshot(snapshot: str) -> None:
+    """Refuse a --snapshot that is not an ID: it goes to the box in the restore."""
+    if not _SNAPSHOT_RE.fullmatch(snapshot):
+        raise BayError(
+            f"Invalid snapshot ID {snapshot!r}: use 'latest' or 8 to 64 characters (0-9 and a-f)",
+            hint="See the IDs with 'bay backup list <target>'.",
+        )
 
 
 @app.command()
@@ -545,6 +635,9 @@ def restore(
     cx = context_from(ctx)
     bay_dir = cx.framework_root
     stack = _get_stack_name(cx)
+    _check_target(accessory)
+    if snapshot:
+        _check_snapshot(snapshot)
     config = _target_config(cx, accessory, stack)
     is_pg = config["method"] == "pg_dump"
     mode = into or ("scratch" if is_pg else "live")
@@ -751,6 +844,9 @@ def restore_test(
     bay_dir = cx.framework_root
     stack = _get_stack_name(cx)
     as_json = as_json or con.is_json_mode()
+    _check_target(accessory)
+    if snapshot:
+        _check_snapshot(snapshot)
     config = _target_config(cx, accessory, stack)
     if config["method"] != "pg_dump":
         raise BayError(
@@ -1146,6 +1242,9 @@ def check(
 ) -> None:
     """Verify backup repository integrity (restic check).
 
+    Exits non-zero when nothing was checked: the name is not a target, no box
+    has it installed, or a box did not answer.
+
     Examples:
 
         bay backup check postgres
@@ -1154,13 +1253,13 @@ def check(
     cx = context_from(ctx)
     bay_dir = cx.framework_root
 
+    _check_target(accessory)
     con.header(f"Checking {accessory} repository")
 
     stack = _get_stack_name(cx)
     hosts = _hosts_with_target(env, accessory, bay_dir=bay_dir, stack=stack)
     if not hosts:
-        con.info(f"No host has a '{accessory}' backup configured.")
-        return
+        raise _no_host_error(cx, env, accessory, stack)
 
     read_flag = "--read-data" if read_data else ""
     cmd = (

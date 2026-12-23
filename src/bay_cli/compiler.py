@@ -23,7 +23,11 @@ Mapping, one bay.toml environment at a time:
   ``--allow-unsupported``; with it, the closest expressible form is emitted.
 
 Collisions (container, router, volume, domain, database, database user and
-variable names) are errors that name both sides. Nothing is last-wins.
+variable names, and a port that two containers publish on one address of one box)
+are errors that name both sides. Nothing is last-wins.
+
+A name that Bay derives must pass the name rules of ``bay validate`` here, before a
+plan is made. An adopted name is not checked: the container runs with it today.
 
 Fleet-wide: ``[webhook]`` becomes ``webhook:`` and ``[tailnet.routes.*]``
 becomes ``tailnet_proxies:`` (see :mod:`bay_cli.routes`). The compile refuses
@@ -48,6 +52,7 @@ from bay_cli.bay_toml import (
     PITR_SERVER_ARGS,
     PITR_SPOOL_PATH,
     PITR_SPOOL_VOLUME,
+    POSTGRES_VARS,
     sibling_var,
 )
 from bay_cli.fleet import FILES_DIR, FLEET_PREFIX, PROJECTS_DIR, FleetInputs, LockEnv, Project
@@ -80,15 +85,22 @@ def _cpus_number(value: int | float | str) -> int | float:
 
 #: bay.toml update -> services.yml update. None means: leave the key out (monitor).
 _UPDATE = {"notify": None, "auto": "auto", "off": False}
-#: Variables env.j2 writes for a `database:` binding.
-_DB_VARS = ("DATABASE_URL", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD")
 _PG_PORT = 5432
 _REDIS_PORT = 6379
 #: Names the deploy code derives from a container name: routers, the canary and
 #: the one-shot release container.
 _DERIVED_SUFFIXES = ("-vpn", "-public", "-health", "-new", "-release")
+#: ``expose`` -> the address the port is published on
+#: (roles/container_lifecycle/tasks/build_specs.yml).
+_EVERY_ADDRESS = "0.0.0.0"  # noqa: S104 (compared, never bound)
+_BIND_ADDRESS = {
+    "loopback": "127.0.0.1",
+    "tailnet": "the tailnet address",
+    "gateway": "the tailnet address",
+    "host": _EVERY_ADDRESS,
+}
 #: services.schema.json: what a route may contain.
-_ROUTE_RE = re.compile(r"^/[A-Za-z0-9._~%+/*-]*$")
+_ROUTE_RE = re.compile(r"/[A-Za-z0-9._~%+/*-]*")
 
 
 class CompileError(Exception):
@@ -302,6 +314,7 @@ class _Compiler:
         for name in sorted(self.tailnet_exposed):
             if name in self.services:
                 self.services[name]["ports"]["expose"] = "tailnet"
+        self._check_published_ports()
         proxies = self._tailnet_proxies()
         webhook = self._webhook()
         if self.errors:
@@ -347,6 +360,63 @@ class _Compiler:
                         f"container name {name} ({self.owners[name]}) collides with the "
                         f"{suffix} name Bay derives from {base} ({self.owners[base]})"
                     )
+
+    def _check_name(
+        self, project: Project, env: str, service: str, lock: LockEnv, name: str
+    ) -> None:
+        """A derived container name: at most 63 characters, and no container of Bay itself."""
+        from bay_cli.commands.validate import _SERVICE_NAME_RE
+        from bay_cli.v3_control import _V2_INFRA_CONTAINERS
+
+        if service in lock.containers:
+            return
+        where = f"container name {name} ({project.name} ({env}) {_svc_label(service)})"
+        if name in _V2_INFRA_CONTAINERS:
+            self._err(
+                f"{where} is the name of a container that Bay itself runs; "
+                f"{self._rename(project, env, service)}. To keep a container that has this name "
+                f"today, record it in adopted.containers of {PROJECTS_DIR}/{project.name}/bay.lock"
+            )
+        elif not _SERVICE_NAME_RE.fullmatch(name):
+            self._err(
+                f"{where} is longer than 63 characters; use a shorter project, environment or "
+                "service name"
+            )
+
+    def _check_routed_name(self, unit: _Unit, service: str, name: str) -> None:
+        """A derived name of a routed container must not end like a router that Bay derives."""
+        from bay_cli.commands.validate import _RESERVED_NAME_SUFFIXES
+
+        if service in unit.lock.containers:
+            return
+        for suffix, why in _RESERVED_NAME_SUFFIXES.items():
+            if name.endswith(suffix):
+                self._err(
+                    f"container name {name} ({unit.label} {_svc_label(service)}) must not end in "
+                    f"{suffix}: {why}; {self._rename(unit.project, unit.env, service)}"
+                )
+
+    def _check_db_name(self, unit: _Unit, db: str, user: str) -> None:
+        """A derived database name goes into SQL as it is, so it must be a plain name."""
+        from bay_cli.commands.validate import _SQL_IDENT_RE
+
+        for name, adopted in ((db, unit.lock.database), (user, unit.lock.role)):
+            if adopted is None and not _SQL_IDENT_RE.fullmatch(name):
+                self._err(
+                    f"{unit.label}: needs.postgres: {name} is not a name Postgres takes without "
+                    "quotes (a letter or _ first, then letters, digits and _, at most 63), and "
+                    "Bay derives it from the project name; rename the project, or record "
+                    "today's names in adopted.database and adopted.role of "
+                    f"{PROJECTS_DIR}/{unit.project.name}/bay.lock"
+                )
+
+    def _rename(self, project: Project, env: str, service: str) -> str:
+        """The name to change: the last part that :meth:`_container_name` puts in."""
+        if service != "web":
+            return f"rename the service {service}"
+        if env != self.primary_env:
+            return f"rename the environment {env} or the project {project.name}"
+        return f"rename the project {project.name}"
 
     def _container_name(self, project: Project, env: str, service: str, lock: LockEnv) -> str:
         if service in lock.containers:
@@ -402,6 +472,7 @@ class _Compiler:
             name = self._container_name(project, env, service, lock)
             containers[service] = name
             self._claim_container(name, f"{project.name} ({env}) {_svc_label(service)}")
+            self._check_name(project, env, service, lock, name)
             port = eff.get("port") if service == "web" else doc["services"][service].get("port")
             if isinstance(port, int):
                 ports[service] = port
@@ -411,21 +482,61 @@ class _Compiler:
         )
 
     def _regions(self, boxes: list[str], who: str) -> list[str] | None:
+        """The ``regions`` of an entry on ``boxes``: the ``group`` of each box, else its env.
+
+        ``deploy.yml`` starts an entry without ``regions`` on every host of the run, so only
+        a fleet with one box may leave them out. The env of a box is a group of its host too
+        (``hosts/<env>``), and it names one box as long as no other box has the same env.
+        """
         groups: list[str] = []
         for box in boxes:
             group = self.boxes[box].get("group")
             if group is None:
-                env = self.boxes[box]["env"]
+                if len(self.boxes) == 1:
+                    return None
+                group = env = self.boxes[box]["env"]
                 peers = sorted(b for b, d in self.boxes.items() if d["env"] == env)
                 if len(peers) > 1:
                     self._err(
                         f"{who}: box {box} has no group, but boxes {', '.join(peers)} all "
                         f"belong to env {env}; set group for each of them"
                     )
-                return None
             if group not in groups:
                 groups.append(group)
         return groups
+
+    def _boxes_of(self, entry: dict[str, Any]) -> list[str]:
+        """The boxes that run an entry: ``regions`` read back the way ``deploy.yml`` does."""
+        regions = entry.get("regions")
+        return [
+            name for name, box in sorted(self.boxes.items())
+            if not regions or box.get("group", box["env"]) in regions
+        ]
+
+    def _check_published_ports(self) -> None:
+        """Two containers cannot publish one port on one address of one box.
+
+        Docker refuses the second one in the middle of the deploy. It runs after
+        ``tailnet_exposed`` is applied, because a need of another box publishes a port too.
+        """
+        taken: dict[tuple[str, int], list[tuple[str, str]]] = {}
+        for name, entry in sorted({**self.accessories, **self.services}.items()):
+            published = _published(entry)
+            if published is None:
+                continue
+            address, port = published
+            owner = self.owners.get(name, name)
+            if name in self.tailnet_exposed:
+                owner += " (a project on another box needs it)"
+            for box in self._boxes_of(entry):
+                have = taken.setdefault((box, port), [])
+                for other, first in have:
+                    if _binds_clash(other, address):
+                        self._err(
+                            f"box {box}: port {port} on {address} is published by both {first} "
+                            f"and {owner}; give one of them another port, or stop publishing it"
+                        )
+                have.append((address, owner))
 
     # ── resources ───────────────────────────────────────────────────────
     def _resource_boxes(self, res: dict[str, Any]) -> list[str]:
@@ -570,6 +681,7 @@ class _Compiler:
             where = f"jobs[{i}]"
             name = self._container_name(unit.project, unit.env, f"job-{job['name']}", unit.lock)
             self._claim_container(name, f"{unit.label} job {job['name']}")
+            self._check_name(unit.project, unit.env, f"job-{job['name']}", unit.lock, name)
             try:
                 on_calendar = cron.to_on_calendar(job["schedule"])
             except ValueError as exc:
@@ -738,17 +850,19 @@ class _Compiler:
         if isinstance(health, str) and health.startswith("/") and health != "/":
             entry["healthcheck_path"] = health
         if "path" in level:
-            # The main domains of this env, not claimed again: the router
-            # matches Host() and the path, and outranks the main router
-            # (bay_traefik_labels). The prefix is not stripped.
+            # The main domains of this env: the router matches Host() and the
+            # path, and outranks the main router (bay_traefik_labels). The
+            # prefix is not stripped.
             entry["path"] = level["path"]
             entry["domains"] = self._main_domains(unit)
+            self._claim_path_domains(unit, entry["domains"])
         else:
             entry["domains"] = self._domains(unit, service, level, base, name)
         if is_web:
             tailnet_domains = self._tailnet_domains(unit)
             if tailnet_domains:
                 entry["tailnet_domains"] = tailnet_domains
+        self._check_routed_name(unit, service, name)
         self._routes(unit, access, base, mode, entry)
         middleware = self._middleware(unit, access, base)
         if middleware:
@@ -989,10 +1103,11 @@ class _Compiler:
                 if res is None:
                     continue
                 db, user = self._db_names(unit)
+                self._check_db_name(unit, db, user)
                 self._claim_database(unit, res, db, user)
                 database = {"accessory": res, "name": db, "user": user}
                 depends.add(res)
-                for var in _DB_VARS:
+                for var in POSTGRES_VARS:
                     claim(var, "needs.postgres")
                 if alias:
                     claim(alias, "needs.postgres.env")
@@ -1074,6 +1189,13 @@ class _Compiler:
             container = tunit.containers["web"]
             if tunit.box == unit.box:
                 return f"http://{container}:{port}"
+            if tunit.access["mode"] == "internal" and target.doc.get("expose") != "tailnet":
+                self._err(
+                    f"{unit.label}: {path}: {need} runs on box {tunit.box} with access.mode "
+                    f"internal in {tenv}, so no other box can reach it; set mode = \"tailnet\" in "
+                    f"[access] of {need}, or expose = \"tailnet\" to publish only its port"
+                )
+                return None
             ip = self.boxes[tunit.box].get("tailnet_ip")
             if ip is None:
                 self._err(
@@ -1326,6 +1448,19 @@ class _Compiler:
         domain = deploy.get("domain", f"{unit.project.name}.{self.fleet['default_domain']}")
         return [domain, *deploy.get("aliases", [])]
 
+    def _claim_path_domains(self, unit: _Unit, domains: list[str]) -> None:
+        """Claim the main domains for the path services of ``unit``.
+
+        An internal main container claims no domain. Without this claim a path service
+        would take ``/api`` of a domain that another project owns. The unit owns the claim:
+        its main container and all of its path services share the domains.
+        """
+        owner = f"{unit.label} path services"
+        for d in domains:
+            first = self.domains.setdefault(d, owner)
+            if first not in (owner, f"{unit.label} {_svc_label('web')}"):
+                self._err(f"domain {d} is used by both {first} and {owner}")
+
     def _domains(
         self, unit: _Unit, service: str, level: dict[str, Any], base: str, name: str
     ) -> list[str]:
@@ -1403,7 +1538,7 @@ class _Compiler:
         locked = list(access.get("locked", []))
         has_password = "password" in access
         for p in [*open_paths, *locked]:
-            if not _ROUTE_RE.match(p):
+            if not _ROUTE_RE.fullmatch(p):
                 self._err(
                     f"{unit.label}: {_p(base, 'access')}: path {p} has a character a "
                     "route cannot hold; use letters, digits and . _ ~ % + / * -"
@@ -1414,11 +1549,35 @@ class _Compiler:
             if open_paths and has_password:
                 self._todo(unit, _p(base, "access.open"), "open paths that skip the password")
         else:
+            self._check_open_paths(unit, base, open_paths, locked)
             if open_paths:
                 entry["public_routes"] = open_paths
                 if has_password:
                     self._todo(
                         unit, _p(base, "access.open"), "open paths that skip the password"
+                    )
+
+    def _check_open_paths(
+        self, unit: _Unit, base: str, open_paths: list[str], locked: list[str]
+    ) -> None:
+        """``open`` of a container that is not public must not open a ``locked`` path.
+
+        Such a container gets no router for ``locked``: all that is not open is locked
+        already. So a locked path below an open one would be public with no message.
+        """
+        for path in open_paths:
+            if path == "/":
+                self._err(
+                    f"{unit.label}: {_p(base, 'access.open')}: / opens every path, so the "
+                    "container would be public; set mode = \"public\", or list the paths to open"
+                )
+                continue
+            for lock in locked:
+                if _opens(path, lock):
+                    self._err(
+                        f"{unit.label}: {_p(base, 'access.locked')}: {lock} is below the open "
+                        f"path {path} of a container that is not public, so it would be public; "
+                        f"list narrower open paths that leave out {lock}"
                     )
 
     def _middleware(self, unit: _Unit, access: dict[str, Any], base: str) -> dict[str, Any]:
@@ -1525,6 +1684,40 @@ def _repo_mount_paths(doc: dict[str, Any], toml_path: str) -> list[str]:
             src = src.rstrip("/")
             out.add(src if directory in ("", ".") else f"{directory}/{src}")
     return sorted(out)
+
+
+def _published(entry: dict[str, Any]) -> tuple[str, int] | None:
+    """``(address, port)`` that an entry publishes on its box, or None.
+
+    A service names the address in ``ports.expose``. An accessory with a ``port`` is on
+    loopback unless ``expose`` says otherwise. The ``replicas`` of an entry are one entry.
+    """
+    ports = entry.get("ports")
+    if isinstance(ports, dict):
+        expose, port = ports.get("expose"), str(ports.get("internal"))
+    else:
+        # On the network of the box Docker publishes no port.
+        published = "port" in entry and entry.get("network_mode") != "host"
+        expose = entry.get("expose", "loopback") if published else None
+        port = str(entry.get("port", "")).split(":")[-2:][0]
+    if expose is None:
+        return None
+    return _BIND_ADDRESS[expose], int(port)
+
+
+def _binds_clash(one: str, two: str) -> bool:
+    """True when two addresses cannot both hold one port."""
+    return one == two or _EVERY_ADDRESS in (one, two)
+
+
+def _opens(open_path: str, locked: str) -> bool:
+    """True when ``open_path`` also opens ``locked``.
+
+    ``open`` matches on a ``/`` boundary: ``/api`` opens ``/api/x``, not ``/api-admin``. The
+    compare ignores case, because ``locked`` does.
+    """
+    prefix, path = open_path.rstrip("/").lower(), locked.rstrip("/").lower()
+    return path == prefix or path.startswith(f"{prefix}/")
 
 
 def _p(base: str, key: str) -> str:

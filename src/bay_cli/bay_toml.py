@@ -37,8 +37,13 @@ TOP_LEVEL_KEYS = (
     "replicas", "memory", "shm_size", "cpus", "dns", "update", "zero_downtime", "logs", "logs_max_size", "secrets",
 )
 
-#: Matches the start of a template expression in any string value.
-_TEMPLATE_RE = re.compile(r"\$\{|\{\{|\{%")
+#: Matches the start of a template expression or a template comment in any string value.
+#: Ansible renders services.yml: it drops a ``{# comment #}``, and a ``{#`` with no end
+#: breaks the file.
+_TEMPLATE_RE = re.compile(r"\$\{|\{\{|\{%|\{#")
+
+#: The variables env.j2 writes for a ``needs.postgres`` binding.
+POSTGRES_VARS = ("DATABASE_URL", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD")
 
 _TYPE_WORDS = {
     "string": "a string",
@@ -122,12 +127,31 @@ def load_schema_file(path: Path) -> dict[str, Any]:
     return schema
 
 
+_FINAL_DOLLAR_RE = re.compile(r"(?<!\\)\$\Z")
+
+
+@functools.lru_cache(maxsize=1)
+def _validator_class() -> Any:
+    """``Draft202012Validator`` with the ``$`` of JSON Schema: the end of the string.
+
+    Python's ``$`` also matches before a final line break, so ``"app.example.com\\n"``
+    passed the domain pattern, and the deploy refused it later.
+    """
+    from jsonschema import Draft202012Validator, ValidationError
+    from jsonschema.validators import extend
+
+    def pattern(validator: Any, value: str, instance: Any, schema: Any) -> Iterator[Any]:
+        strict = _FINAL_DOLLAR_RE.sub(r"\\Z", value)
+        if validator.is_type(instance, "string") and not re.search(strict, instance):
+            yield ValidationError(f"{instance!r} does not match {value!r}")
+
+    return extend(Draft202012Validator, {"pattern": pattern})
+
+
 @functools.lru_cache(maxsize=16)
 def validator_for_schema(path: Path) -> Any:
-    """Build and cache a ``Draft202012Validator`` for the schema at ``path``."""
-    from jsonschema import Draft202012Validator
-
-    return Draft202012Validator(load_schema_file(path))
+    """Build and cache a ``Draft202012Validator`` (:func:`_validator_class`) for ``path``."""
+    return _validator_class()(load_schema_file(path))
 
 
 def load_schema() -> dict[str, Any]:
@@ -237,9 +261,7 @@ def schema_violations_for(doc: Any, schema_path: Path) -> Iterator[Violation]:
 
 def schema_violations(doc: Any, schema: dict[str, Any]) -> Iterator[Violation]:
     """Check ``doc`` against any schema that uses the x-messages / x-at annotations."""
-    from jsonschema import Draft202012Validator
-
-    validator = Draft202012Validator(schema)
+    validator = _validator_class()(schema)
     for error in validator.iter_errors(doc):
         yield from _translate(error)
 
@@ -404,11 +426,8 @@ def _file_rules(
     services = _dict(doc.get("services"))
     yield from _name_rules(doc, envs, services)
     yield from _needs_rules(doc, services)
-    yield from _var_collisions(doc, "")
-    for svc_name, svc in services.items():
-        if isinstance(svc, dict):
-            yield from _var_collisions(svc, f"services.{svc_name}")
-    yield from _sibling_url_collisions(doc, envs, services)
+    yield from _env_value_rules(doc, envs, services)
+    yield from _var_collisions(doc, envs, services)
     yield from _mount_rules(doc, services)
     yield from _access_rules(doc, services)
     yield from _deploy_rules(doc, envs, services)
@@ -642,22 +661,25 @@ def _needs_rules(doc: dict[str, Any], services: dict[str, Any]) -> Iterator[Viol
             yield Violation(p, "a project cannot need itself")
 
 
-def _var_collisions(level: dict[str, Any], base: str) -> Iterator[Violation]:
-    sources: dict[str, str] = {}
-    for key in _dict(level.get("env")):
-        sources.setdefault(key, "env")
-    for key in dict.fromkeys(_str_list(level.get("secrets"))):
-        if key in sources:
-            yield Violation(_join(base, "secrets"), f"{key} is also set in {sources[key]}")
-        else:
-            sources[key] = "secrets"
-    for key in _dict(level.get("fleet_secrets")):
-        if key in sources:
-            yield Violation(
-                _join(base, f"fleet_secrets.{key}"), f"{key} is also set in {sources[key]}"
-            )
-        else:
-            sources[key] = "fleet_secrets"
+def _env_value_rules(
+    doc: dict[str, Any], envs: dict[str, dict[str, Any]], services: dict[str, Any]
+) -> Iterator[Violation]:
+    """No line break in an ``[env]`` value: the env file of a container has one line per variable.
+
+    The deploy refuses it too (``bay_env_value`` in filter_plugins), but only after the pin.
+    """
+    levels = [("", doc)]
+    levels += [(f"deploy.{env}", d) for env, d in envs.items()]
+    levels += [(f"services.{n}", s) for n, s in services.items() if isinstance(s, dict)]
+    for base, level in levels:
+        for key, value in _dict(level.get("env")).items():
+            if isinstance(value, str) and ("\n" in value or "\r" in value):
+                yield Violation(
+                    _join(base, f"env.{key}"),
+                    "holds a line break, and an environment file has one line per variable; "
+                    "write the value on one line (for example base64), or mount it as a file "
+                    "with [[mounts]]",
+                )
 
 
 def sibling_var(service: str) -> str:
@@ -665,81 +687,146 @@ def sibling_var(service: str) -> str:
     return service.upper().replace("-", "_") + "_URL"
 
 
-def need_vars(needs: Any) -> dict[str, str]:
-    """Variable name -> the need that injects it, for one ``needs`` value.
+def need_vars(needs: Any) -> list[tuple[str, str]]:
+    """``(variable, need)`` for each variable that one ``needs`` value injects.
 
-    ``postgres`` injects ``DATABASE_URL``, ``redis`` injects ``REDIS_URL``;
-    for them an ``env`` option adds a second name. Any other need injects
-    ``<NAME>_URL``, or the ``env`` name instead of it.
+    ``postgres`` injects :data:`POSTGRES_VARS`, ``redis`` injects ``REDIS_URL``;
+    for them an ``env`` option adds one more name. Any other need injects
+    ``<NAME>_URL``, or the ``env`` name instead of it. The order is the one of the
+    compiler (needs by name). A name that two needs inject is in the list twice.
     """
-    out: dict[str, str] = {}
-    names = needs if isinstance(needs, list) else list(_dict(needs))
-    for need in names:
-        if not isinstance(need, str):
-            continue
-        alias = _dict(_dict(needs).get(need)).get("env") if isinstance(needs, dict) else None
+    out: list[tuple[str, str]] = []
+    for need, options in sorted(_needs_map(needs).items()):
+        alias = options.get("env")
+        extra = [alias] if isinstance(alias, str) else []
         if need == "postgres":
-            out["DATABASE_URL"] = need
+            names = [*POSTGRES_VARS, *extra]
         elif need == "redis":
-            out["REDIS_URL"] = need
-        elif not isinstance(alias, str):
-            out[need.upper().replace("-", "_") + "_URL"] = need
-        if isinstance(alias, str):
-            out[alias] = need
+            names = ["REDIS_URL", *extra]
+        else:
+            names = extra or [need.upper().replace("-", "_") + "_URL"]
+        out += [(name, need) for name in names]
     return out
 
 
-def _declared_vars(levels: list[dict[str, Any]]) -> dict[str, str]:
-    """Variable name -> where it is declared, across the levels one container reads."""
-    out: dict[str, str] = {}
-    for level in levels:
-        for key in _dict(level.get("env")):
-            out.setdefault(key, "env")
-        for key in _str_list(level.get("secrets")):
-            out.setdefault(key, "secrets")
-        for key in _dict(level.get("fleet_secrets")):
-            out.setdefault(key, "fleet_secrets")
-        if "needs" in level:
-            for key, need in need_vars(level["needs"]).items():
-                out.setdefault(key, f"needs.{need}")
-    return out
+@dataclass(frozen=True)
+class _VarSource:
+    """Where one container gets one variable from."""
+
+    #: ``env``, ``secrets``, ``fleet_secrets`` or ``needs.<name>``: the names of the compiler.
+    kind: str
+    #: The table it is written in: 0 the top of the file, 1 ``[deploy.<env>]``, 2 a service.
+    level: int
+    #: The TOML path of the value, and the path another message calls it by.
+    path: str
+    label: str
+
+    @property
+    def is_need(self) -> bool:
+        return self.kind.startswith("needs.")
 
 
-def _sibling_url_collisions(
+def _container_vars(
+    levels: list[tuple[int, str, dict[str, Any]]],
+) -> Iterator[tuple[str, _VarSource]]:
+    """``(variable, source)`` of one container, in the order the compiler claims them.
+
+    ``levels`` is ``[(level, table path, table)]``, the least specific one first. It
+    mirrors ``compiler._Compiler._env``: a more specific level replaces a variable of the
+    same kind, so one kind gives a variable at most once. Only two kinds can collide.
+    """
+    env: dict[str, _VarSource] = {}
+    secrets: dict[str, _VarSource] = {}
+    fleet: dict[str, _VarSource] = {}
+    needs: dict[str, dict[str, Any]] = {}
+    need_at: dict[str, _VarSource] = {}
+    for level, base, table in levels:
+        for var in _dict(table.get("env")):
+            env[var] = _VarSource("env", level, _join(base, f"env.{var}"), _join(base, "env"))
+        where = _join(base, "secrets")
+        for var in _str_list(table.get("secrets")):
+            # The lists are joined, so the first place counts: a repeat adds nothing.
+            secrets.setdefault(var, _VarSource("secrets", level, where, where))
+        where = _join(base, "fleet_secrets")
+        for var in _dict(table.get("fleet_secrets")):
+            fleet[var] = _VarSource("fleet_secrets", level, _join(where, var), where)
+        raw = table.get("needs")
+        for need, options in _needs_map(raw).items():
+            path = f"needs[{raw.index(need)}]" if isinstance(raw, list) else f"needs.{need}"
+            label = _join(base, f"needs.{need}")
+            needs[need] = options
+            need_at[need] = _VarSource(f"needs.{need}", level, _join(base, path), label)
+    yield from env.items()
+    yield from secrets.items()
+    yield from fleet.items()
+    for var, need in need_vars(needs):
+        yield var, need_at[need]
+
+
+def _collision(var: str, first: _VarSource, second: _VarSource) -> Violation:
+    """One variable with two sources, reported at the more specific level (else the second)."""
+    if first == second:  # a need whose `env` is a name that it injects already
+        return Violation(
+            f"{second.path}.env",
+            f"the need injects {var} already; remove env, or choose another name",
+        )
+    here, other = (first, second) if first.level > second.level else (second, first)
+    also = f"injected by {other.label}" if other.is_need else f"set in {other.label}"
+    if here.is_need:
+        return Violation(here.path, f"injects {var}, which is also {also}; rename one of them")
+    return Violation(here.path, f"{var} is also {also}")
+
+
+def _var_collisions(
     doc: dict[str, Any], envs: dict[str, dict[str, Any]], services: dict[str, Any]
 ) -> Iterator[Violation]:
-    # Producers: every container with a port. The main container is `web`.
-    main_has_port = "port" in doc or any("port" in d for d in envs.values())
-    producers = (["web"] if main_has_port else []) + [
-        n for n, s in services.items() if isinstance(s, dict) and "port" in s
-    ]
-    env_levels = [{"env": d.get("env"), "secrets": d.get("secrets")} for d in envs.values()]
+    """A variable that two sources set in one container, as the compiler refuses it.
 
-    # Receivers: the main container and every service that inherits.
-    receivers: list[tuple[str, list[dict[str, Any]]]] = [("web", [doc, *env_levels])]
-    for n, s in services.items():
-        if not isinstance(s, dict) or s.get("inherit") is False:
-            continue
-        receivers.append((n, [doc, *env_levels, s]))
-
+    The check runs per environment and per container on the merged levels: the top of the
+    file, ``[deploy.<env>]`` (its ``secrets`` replace the list at the top) and the service.
+    With ``inherit = false`` a service reads only its own table. The last source is the URL
+    of each sibling with a port. A collision that several containers share is reported once.
+    """
     seen: set[tuple[str, str]] = set()
-    for receiver, levels in receivers:
-        declared = _declared_vars(levels)
-        for producer in producers:
-            if producer == receiver:
+    for env, deploy in (envs or {"": {}}).items():
+        top = {k: v for k, v in doc.items() if k != "secrets" or "secrets" not in deploy}
+        overrides = {k: deploy[k] for k in ("env", "secrets") if k in deploy}
+        project = [(0, "", top), (1, f"deploy.{env}", overrides)]
+        ports = {"web": deploy.get("port", doc.get("port"))}
+        ports.update({n: s.get("port") for n, s in services.items() if isinstance(s, dict)})
+        producers = [name for name, port in ports.items() if isinstance(port, int)]
+
+        shared: set[tuple[str, str, str]] = set()
+        for service in ["web", *(n for n in ports if n != "web")]:
+            own = [] if service == "web" else [(2, f"services.{service}", services[service])]
+            inherit = service == "web" or services[service].get("inherit") is not False
+            sources: dict[str, _VarSource] = {}
+            for var, source in _container_vars([*project, *own] if inherit else own):
+                if var not in sources:
+                    sources[var] = source
+                    continue
+                first = sources[var]
+                pair = (var, first.kind, source.kind)
+                if service == "web":
+                    shared.add(pair)
+                elif inherit and pair in shared:
+                    continue
+                yield _collision(var, first, source)
+            if not inherit:
                 continue
-            var = sibling_var(producer)
-            if var not in declared:
-                continue
-            where = producer if producer != "web" else receiver
-            if (where, var) in seen:
-                continue
-            seen.add((where, var))
-            yield Violation(
-                f"services.{where}",
-                f"Bay injects {var} for {_label(producer)}, so {_label(receiver)} must "
-                f"not also set it in {declared[var]}; rename one of them",
-            )
+            for producer in producers:
+                var = sibling_var(producer)
+                if producer == service or var not in sources:
+                    continue
+                where = producer if producer != "web" else service
+                if (where, var) in seen:
+                    continue
+                seen.add((where, var))
+                yield Violation(
+                    f"services.{where}",
+                    f"Bay injects {var} for {_label(producer)}, so {_label(service)} must "
+                    f"not also set it in {sources[var].label}; rename one of them",
+                )
 
 
 def _label(service: str) -> str:
@@ -1066,7 +1153,11 @@ def _pitr_rules(doc: dict[str, Any], services: dict[str, Any]) -> Iterator[Viola
         if isinstance(command, str):
             try:
                 argv = shlex.split(command)
-            except ValueError:
+            except ValueError as exc:
+                yield Violation(
+                    _join(f"services.{name}", "command"),
+                    f"cannot be split into words: {str(exc).lower()}; close the quote",
+                )
                 argv = []
             if argv and argv[0] != "postgres" and not argv[0].startswith("-"):
                 yield Violation(

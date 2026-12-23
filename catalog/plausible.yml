@@ -7,7 +7,7 @@ meta:
   dependencies:
     - postgres
   post_add_instructions:
-    - "Add SECRET_KEY_BASE and DB_PASSWORD to vault: bay vault edit <environment>"
+    - "Add SECRET_KEY_BASE to vault: bay vault edit <environment> (DB_PASSWORD is provided by postgres)"
 
 defaults:
   access: public
@@ -22,4 +22,3 @@ spec:
   env:
     secret:
       - SECRET_KEY_BASE
-      - DB_PASSWORD

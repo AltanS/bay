@@ -122,11 +122,14 @@ Compares WANTED vs PINNED (compiled scratch copy of fleet + project files) and r
 
 **Key blockers (`blocked`, exit `20`):**
 - Missing or invalid `bay.toml` at commit, commit missing from checkout, missing `[deploy.<env>]`, or unknown box.
-- Missing secret name ([deploy-receipt.md#missing-secret-check](deploy-receipt.md#missing-secret-check)).
+- Missing secret name ([deploy-receipt.md#missing-secret-check](deploy-receipt.md#missing-secret-check)), for the planned project and for each other container that has a step in this plan on a deployed box (another env of the project on the same box, for example).
 - Unpullable behind fleet, diverged fleet (`reason: diverged`), unreachable remote (`remote_unreachable`), or hand-edited `services.yml`.
+- App repo cache that could not be fetched, with no `--at <sha>`: the cache can be old, so Bay does not guess the newest commit. Pass `--at`, or run inside an app checkout. `bay show` still works offline.
 - `unsupported` feature without `--allow-unsupported`.
 - Uncommitted fleet files (excluding `plans/*.json` and `plans/*.approved`) when any step is destructive.
 - Box move of a project with named volumes or databases without `--data keep`.
+
+**A box that lags:** `services.yml` holds every env, but a scoped `bay up` deploys only some boxes. On a skipped box PINNED moves and RUNNING does not. For each box in scope whose receipt has an older `fleet_commit`, the plan also compares the `services.yml` of that commit with WANTED. Each step that the plan does not have yet is added, with its own risk and `box <box> still runs fleet commit <sha>` in the reason. With `--no-remote`, no receipt, or a commit the fleet repo does not know, the plan adds no such step.
 
 ### The box prediction (`--remote`)
 
@@ -155,9 +158,12 @@ Valid `bay.toml` keys that the compiler cannot deploy yet are reported in `unsup
 
 | Change | Risk |
 |---|---|
-| New/changed container, lower memory, new volume/DB/job/backup, `owner` on new volume or removed `owner`, secret removed from stopped container, `first_image` (`image` `create`), `source: box` create/recreate/start | `safe` |
-| `[resources.*]` edit, webhook receiver change, tailnet allowlist/`route`/`tailnet_host`, unowned container change, dataless box move, `egress_fleet` add, `egress_ports` add/change/remove, `pitr` toggle or day-reduction | `shared` |
-| Container/volume/DB/resource removed, volume/DB/DB-user renamed, secret removed from running container, `owner` changed on existing volume, box move with data, plain `bay rollback` over newer pushed code, `--force-code` backward code move, `source: box` remove | `destructive` |
+| New/changed container (a new public one too), narrower access, lower memory, new volume/DB/job/backup, higher `retain`, backup removed together with its container, `owner` on new volume or removed `owner`, secret removed from stopped container, `first_image` (`image` `create`), `source: box` create/recreate/start | `safe` |
+| `[resources.*]` edit, webhook receiver change, tailnet allowlist (committed or not)/`route`/`tailnet_host`, wider access of an existing container (none to tailnet, tailnet to public, password removed, locked path unlocked, tailnet path opened), backup removed from a container that stays, lower `retain`, unowned container change, dataless box move, `egress_fleet` add, `egress_ports` add/change/remove, `pitr` toggle or day-reduction | `shared` |
+| Container/volume/DB/resource removed, volume/DB/DB-user renamed, secret removed from running container, `owner` changed on existing volume, box move with data, WANTED commit older than PINNED or on another branch (a stale checkout, an old `--at`, a rewritten history), `track = "pin"` over newer running code, plain `bay rollback` over newer pushed code, `--force-code` backward code move, `source: box` remove | `destructive` |
+
+- **WANTED vs PINNED order:** Bay asks `git merge-base --is-ancestor`, first in the checkout, then in the repo cache. An in-fleet project compares the last commits that touched `projects/<name>/`. When no repo holds both commits, the plan has a note and no step. To go back on purpose, use `bay rollback`.
+- **Tailnet allowlist:** the step compares the compiled lists, order ignored. One run deploys one box environment, so a note names the others (`bay deploy <env>`).
 
 Shared proxy, gateway, and update watcher refreshes appear in `notes`, not `steps`. Steps with `project: null` represent fleet-shared changes or `source: box` predictions on unowned containers (which carry `safe`/`destructive` risk, never `shared`).
 
@@ -170,7 +176,7 @@ When WANTED `[deploy.<env>].box` (or `default_box`) differs from PINNED `box` in
 | No named volume and no database | `shared` | `approve` |
 | Named volume or database | `destructive` | `blocked` until `--data keep`, then `approve` |
 
-- **`--data keep`:** Starts fresh on the new box, removes old containers, leaves `<stack_name>_<volume>` (`stack_name` from `group_vars/<box_env>/` → `group_vars/all/` → `bay`) and old DBs untouched (`docker system prune -af` excludes `--volumes` by default), and prints manual `docker volume rm` / `DROP DATABASE` commands.
+- **`--data keep`:** Starts fresh on the new box, removes old containers, leaves `<stack_name>_<volume>` (`stack_name` from `group_vars/<box_env>` → `group_vars/all` → `bay`, read in Ansible's order: a folder hides a flat `<group>.yml`, and the last file by name wins in a folder) and old DBs untouched (`docker system prune -af` excludes `--volumes` by default), and prints manual `docker volume rm` / `DROP DATABASE` commands.
 - **`--data move`:** Deferred and refused; copy data manually between boxes after a `--data keep` move.
 - `bay up` writes the new `box` into `bay.lock` and deploys both `box_env`s if the old and new boxes sit in different box environments. Rolling back across a move requires `--data keep` again.
 
@@ -182,9 +188,9 @@ A one-project `bay up` or `bay rollback` deploys **only the boxes it needs** (it
 
 1. It is the project's box.
 2. It is the old box of a [box move](#box-move).
-3. The plan has a `route` or `tailnet_host` step and the box is `[tailnet] ingress_box` (unset `ingress_box` on `tailnet_host` expands to all boxes).
+3. The plan has a `route` or `tailnet_host` step and the box is `[tailnet] ingress_box` (with no `ingress_box`, all boxes: the old ingress box still serves a removed route. A note names the other box environments, where the old ingress box can be).
 4. The build surface changed (any compiled `build` entry added, removed, or modified vs `services.yml`) → adds every box with a webhook receiver plus `build_server`.
-5. The plan has a compiled step for another project or unowned container on that box, or another box shares the same inventory host (`shares a host`).
+5. The plan has a compiled step for a container or resource on that box: of another project, of no project, or of another env of this project. A box that the entry leaves counts too. The same goes for a box that shares an inventory host with a box in scope (`shares a host`).
 
 Ansible limits `--remote` checks, deploys (`-l <hosts>` + `bay_scope_limited=true`), receipt reads, and health checks to the scope. Scope is disabled (`all_boxes: true`) for:
 - Whole-environment runs (`bay up <env>` in fleet), route-only plans, or `--all-boxes`
@@ -193,12 +199,13 @@ Ansible limits `--remote` checks, deploys (`-l <hosts>` + `bay_scope_limited=tru
 
 - **`scope` & plan ID:** `scope` (`{"all_boxes", "boxes", "hosts", "skipped_boxes", "reasons", "limits", "why"}`) is hashed into `plan_id`. `bay up --plan-id <id>` verifies the recalculated scope matches (else `stale`), and refuses `--all-boxes --plan-id` against a scoped plan.
 - **Skipped-box drift:** Scoped runs do not refresh shared proxy/gateway/watcher on skipped boxes; `bay plan` and `bay show` emit `envs[].fleet_drift` (`box`, `fleet_commit`, `known`, `paths`, `count`, `framework`) whenever fleet files or framework version/commit changed since a skipped box's receipt. After `bay self update`, run `bay up <env>` once per box environment.
-- **Per-box `env_busy`:** `env_busy` IS per-box via `half_boxes` in `foreign_claim()` ([`src/bay_cli/plan.py`](../src/bay_cli/plan.py)). Two scoped runs targeting disjoint boxes in the same box environment do **not** block each other; only whole-env claims without `half_boxes` block every box in that environment.
+- **Per-box `env_busy`:** `foreign_claim()` ([`src/bay_cli/plan.py`](../src/bay_cli/plan.py)) reads `claimed_boxes`: every box the other run deploys, the old box of a move included. A claim blocks each box environment that holds one of them. A record with no such list (an older Bay) blocks the environment of its `box`. Two scoped runs with disjoint boxes (`claimed_boxes` plus `half_boxes`) do **not** block each other; a claim with neither list blocks every box of the environment.
 
 ### The whole environment
 
 Running `bay plan <env>` or `bay up <env>` outside an app repo without `--project` targets every project declaring `[deploy.<env>]` (all must share one `box_env`, else the plan is blocked).
 
+- **`--force-code`** works here too. `--all-boxes` changes nothing, because the run already deploys every box (a note says so).
 - **Route-only plan:** When no project declares `[deploy.<env>]` and `<env>` is `[tailnet] ingress_box`'s `box_env`, Bay builds a route-only plan (`projects: []`, pins no project, runs `--tags deploy_stack,backup,headscale,traefik`, `shared` risk for `route` steps). Blocked if any project step exists in the diff.
 
 ### `bay approve`
@@ -207,13 +214,13 @@ Running `bay plan <env>` or `bay up <env>` outside an app repo without `--projec
 bay approve <plan-id> --reason "<why>"
 ```
 
-Writes `<fleet>/plans/<plan-id>.approved` bound to `plan_sha256` (refused for `blocked` or `stale` plans). Any change to plan inputs changes `plan_id` and invalidates the approval. `--force --reason "<why>"` on `bay up`/`bay rollback` overrides `approve` only (never `blocked`/`stale`) and writes `previous.force_reason`.
+Writes `<fleet>/plans/<plan-id>.approved` bound to `plan_sha256` (refused for `blocked` or `stale` plans). Any change to plan inputs changes `plan_id` and invalidates the approval. The inputs include `wanted.services_sha256`, the digest of the compiled `services.yml` body: with `--allow-dirty`, an approval for one image version does not cover another one. `--force --reason "<why>"` on `bay up`/`bay rollback` overrides `approve` only (never `blocked`/`stale`) and writes `previous.force_reason`.
 
 ### `bay up`
 
 1. Takes the checkout run lock (`bay-run-<key>.lock`) and fast-forwards behind fleets.
-2. Re-plans (matching `--plan-id` box check mode); refuses unpushed app commits (`app_commit_unpushed`, exit `1`) except `adopted.app_commit`.
-3. Writes `result: "pending"`, `claimed_by`, `claimed_at`, `claimed_run`, and `half_boxes` in `bay.lock`, compiles `services.yml`, commits (`bay: up ...`), and pushes the claim to `@{u}` (verified via post-push `git fetch`).
+2. Re-plans (matching `--plan-id` box check mode); refuses an `<env>` or `--at` that is not the one of the `--plan-id` plan (a short commit is fine, and so is no env); refuses unpushed app commits (`app_commit_unpushed`, exit `1`) except `adopted.app_commit`.
+3. Writes `result: "pending"`, `claimed_by`, `claimed_at`, `claimed_run`, `claimed_boxes`, and `half_boxes` in `bay.lock`, compiles `services.yml`, commits (`bay: up ...`), and pushes the claim to `@{u}` (verified via post-push `git fetch`).
 4. Runs Ansible (`--tags deploy_stack,backup`, adding `first_image` if needed and `headscale,traefik` for `route` steps), reads receipts, commits locks (`bay: receipt <box_env> (<n> projects)`), prunes `plans/`, and pushes (rebasing up to twice on conflict; exit `44` on failure).
 
 **`plans/` pruning:** Keeps the 50 newest tracked plan records (by `created_at`) plus any record referenced by `envs.<env>.plan_id` or `envs.<env>.previous.plan_id`, removing older tracked `.json` + `.approved` files via `git rm` (`bay: prune plans`). Never delete tracked `plans/` files by hand (makes receipts `fleet_dirty: true`); untracked `bay plan` files are untouched.
@@ -322,9 +329,9 @@ bay --fleet <fleet> up <env> --plan-id <plan-id>
 | Newer than pin | Keeps running code (`code.keep`); applies config only. |
 | Older than pin | Points `:latest` at pin (`image` `update`, `safe`; skipped if missing on box). |
 | Equal to pin | Points `:latest` at pin (no step). |
-| Unorderable / unknown | Refuses unless `--force-code` (`destructive` `image` step). |
+| Unorderable / unknown | Refuses unless `--force-code` (`destructive` `image` step), for one project and for the whole environment. |
 
-- **`track = "pin"`:** Only `bay up` deploys code; missing target image stops the deploy before container changes.
+- **`track = "pin"`:** Only `bay up` deploys code. It is a `safe` step, or `destructive` when the box runs code that the pinned commit does not hold. A missing target image stops the deploy before container changes.
 - **`bay_reconcile.codepin`:** Checks running image (`com.bay.commit` / own-repo commit tag) and local repository image labels before pulling; acquires `<stack_dir>/build.lock` (waits up to `container_lifecycle_build_lock_wait`, default `300`s; reports `build_lock`: `held`, `not needed`, `timeout`, or `not taken (<why>)`) so deploys never race a running webhook build.
 
 ### `bay show` & `bay compile`

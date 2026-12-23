@@ -9,6 +9,7 @@ import re
 import subprocess
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -237,17 +238,21 @@ class ValidationResult:
         self.failed: list[str] = []
         self.warnings: list[str] = []
 
+    # A check that runs once per box group can say the same thing twice.
     def ok(self, msg: str) -> None:
-        self.passed.append(msg)
-        console.success(msg)
+        if msg not in self.passed:
+            self.passed.append(msg)
+            console.success(msg)
 
     def fail(self, msg: str) -> None:
-        self.failed.append(msg)
-        console.error(msg)
+        if msg not in self.failed:
+            self.failed.append(msg)
+            console.error(msg)
 
     def warn(self, msg: str) -> None:
-        self.warnings.append(msg)
-        console.warning(msg)
+        if msg not in self.warnings:
+            self.warnings.append(msg)
+            console.warning(msg)
 
     @property
     def total_issues(self) -> int:
@@ -369,6 +374,85 @@ def _validate_vault_file(
         result.fail(f"{rel}  vault decrypted but invalid YAML: {err_msg}")
     except FileNotFoundError:
         result.warn(f"{rel}  ansible-vault not found, skipping")
+
+
+# ── The vars of the validated env ───────────────────────────────────────
+
+
+def _ordered_files(
+    parsed_files: dict[str, Any], chain: Sequence[str] | None
+) -> list[tuple[str, Any]]:
+    """The parsed files that Ansible reads for ``chain``, weakest first.
+
+    ``chain`` is a list of ``group_vars`` folder names (secrets_check.env_chains).
+    None takes every file, ``group_vars/all/`` first.
+    """
+    files = sorted(parsed_files.items())
+    if chain is None:
+        return sorted(files, key=lambda item: not item[0].startswith("group_vars/all/"))
+    return [
+        item for group in chain for item in files if item[0].startswith(f"group_vars/{group}/")
+    ]
+
+
+def _effective_vars(
+    parsed_files: dict[str, Any], chain: Sequence[str] | None
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """``(vars, {var: file it came from})``. A dict is replaced, not merged, as in Ansible."""
+    values: dict[str, Any] = {}
+    origin: dict[str, str] = {}
+    for rel, data in _ordered_files(parsed_files, chain):
+        if isinstance(data, dict):
+            for key, value in data.items():
+                values[key] = value
+                origin[key] = rel
+    return values, origin
+
+
+def _effective_vault(
+    parsed_files: dict[str, Any], chain: Sequence[str] | None
+) -> tuple[dict[str, Any] | None, str]:
+    """``(secrets, file)``: the ``secrets`` mapping in effect, or a flat vault file."""
+    values, origin = _effective_vars(parsed_files, chain)
+    if isinstance(values.get("secrets"), dict):
+        return values["secrets"], origin["secrets"]
+    for rel, data in reversed(_ordered_files(parsed_files, chain)):
+        if rel.endswith("secrets.yml") and isinstance(data, dict):
+            return data, rel
+    return None, ""
+
+
+#: One set of vars to check: the group_vars chain, and the groups that select the entries.
+EnvView = tuple[list[str], "set[str] | None"]
+
+
+def _env_views(root: Path, env: str, parsed_files: dict[str, Any]) -> list[EnvView]:
+    """One view per box group of ``env``. Groups that read the same files share one."""
+    from bay_cli import secrets_check
+
+    chains = secrets_check.env_chains(root, env)
+    groups = secrets_check.env_groups(root, env)
+    leaves = {chain[-1] for chain in chains}
+    views: dict[tuple[str, ...], EnvView] = {}
+    for chain in chains:
+        mine = None if groups is None else (groups - leaves) | (set(chain) - {"all"})
+        key = tuple(rel for rel, _ in _ordered_files(parsed_files, chain))
+        if key not in views:
+            views[key] = (chain, mine)
+        elif mine is not None:
+            views[key][1].update(mine)  # type: ignore[union-attr]
+    return list(views.values())
+
+
+def _entries_of(services_data: dict[str, Any], groups: set[str] | None) -> dict[str, Any]:
+    """``services_data`` with only the services and accessories of ``groups``."""
+    from bay_cli.secrets_check import entries_for_groups
+
+    return {
+        **services_data,
+        "services": entries_for_groups(services_data.get("services"), groups),
+        "accessories": entries_for_groups(services_data.get("accessories"), groups),
+    }
 
 
 # ── Inventory validation ─────────────────────────────────────────────────
@@ -803,6 +887,7 @@ def _validate_backup_config(
     services_data: dict[str, Any],
     parsed_files: dict[str, Any],
     result: ValidationResult,
+    chain: Sequence[str] | None = None,
 ) -> None:
     """Check backup configuration consistency.
 
@@ -826,13 +911,10 @@ def _validate_backup_config(
         result.ok("Backup config      no accessories have backup configured")
         return
 
-    # Check if backup_enabled is set in any group_vars file
+    values, _origin = _effective_vars(parsed_files, chain)
     backup_enabled: bool | None = None
-    for _rel_path, data in parsed_files.items():
-        if not isinstance(data, dict):
-            continue
-        if "backup_enabled" in data:
-            backup_enabled = bool(data["backup_enabled"])
+    if "backup_enabled" in values:
+        backup_enabled = bool(values["backup_enabled"])
 
     acc_list = ", ".join(sorted(backup_accessories))
     count = len(backup_accessories)
@@ -874,16 +956,7 @@ def _validate_backup_config(
         "backup_restic_password",
     ]
 
-    # Find decrypted secrets dict
-    vault_data: dict[str, Any] | None = None
-    for rel_path, data in parsed_files.items():
-        if rel_path.endswith("secrets.yml") and isinstance(data, dict):
-            vault_data = (
-                data.get("secrets", data)
-                if isinstance(data.get("secrets"), dict)
-                else data
-            )
-            break
+    vault_data, vault_rel = _effective_vault(parsed_files, chain)
 
     if vault_data is None:
         result.ok(
@@ -898,16 +971,11 @@ def _validate_backup_config(
 
     # The role reads each S3 value from secrets.backup_s3_*, then from a
     # top-level S3_* var, then from the shared secrets.S3_* (roles/backup/defaults).
-    top_level: dict[str, Any] = {}
-    for _rel_path, data in parsed_files.items():
-        if isinstance(data, dict):
-            top_level.update({k: v for k, v in data.items() if k in _BACKUP_S3_SHARED.values()})
-
     def _present(key: str) -> bool:
         shared = _BACKUP_S3_SHARED.get(key)
         return bool(
             vault_data.get(key)
-            or (shared and (vault_data.get(shared) or top_level.get(shared)))
+            or (shared and (vault_data.get(shared) or values.get(shared)))
         )
 
     missing = [k for k in _backup_required_keys if not _present(k)]
@@ -921,7 +989,7 @@ def _validate_backup_config(
             either = f" (or the shared '{shared}')" if shared else ""
             result.fail(
                 f"Backup config      missing secret: '{key}'{either} "
-                f"-- add to vault via 'bay vault edit <env>'"
+                f"-- not in {vault_rel}, add it via 'bay vault edit <env>'"
             )
     else:
         result.ok(
@@ -1238,6 +1306,7 @@ def _validate_connectivity(
     parsed_files: dict[str, Any],
     result: ValidationResult,
     probe_cache: ProbeCache | None = None,
+    views: Sequence[EnvView] | None = None,
 ) -> None:
     """Run connectivity and access pre-checks on service definitions.
 
@@ -1255,22 +1324,24 @@ def _validate_connectivity(
     # ── depends_on references ──────────────────────────────────────────
     _check_depends_on(services, accessories, result)
 
-    # ── Vault key validation ───────────────────────────────────────────
-    # Empty values only. Whether a name is present at all is the env-aware
-    # "Secret Names" check (_validate_secret_names), which reads the vault of
-    # the env being validated rather than the first secrets.yml found.
-    _check_vault_keys(services, accessories, parsed_files, result, check_missing=False)
-
-    # ── Build token vault presence ─────────────────────────────────────
-    # Extract vault_data for _validate_build_tokens (same logic as _check_vault_keys)
-    _bt_vault_data: dict[str, Any] | None = None
-    _bt_secrets_path: str = ""
-    for _rel_path, _data in parsed_files.items():
-        if _rel_path.endswith("secrets.yml") and isinstance(_data, dict):
-            _bt_vault_data = _data.get("secrets", _data) if isinstance(_data.get("secrets"), dict) else _data
-            _bt_secrets_path = _rel_path
-            break
-    _validate_build_tokens(services, accessories, _bt_vault_data, _bt_secrets_path, result)
+    # ── Vault keys and build tokens ────────────────────────────────────
+    # Per box group, with the vault that Ansible gives its hosts. Vault keys:
+    # empty values only. Whether a name is present at all is the env-aware
+    # "Secret Names" check (_validate_secret_names).
+    for chain, groups in views or [(None, None)]:
+        mine = _entries_of(services_data, groups)
+        _check_vault_keys(
+            mine["services"],
+            mine["accessories"],
+            parsed_files,
+            result,
+            check_missing=False,
+            chain=chain,
+        )
+        vault_data, vault_rel = _effective_vault(parsed_files, chain)
+        _validate_build_tokens(
+            mine["services"], mine["accessories"], vault_data, vault_rel, result
+        )
 
     # ── Git repo accessibility (build services) ────────────────────────
     _check_git_repos(services, accessories, result, probe_cache)
@@ -1392,6 +1463,7 @@ def _check_vault_keys(
     result: ValidationResult,
     *,
     check_missing: bool = True,
+    chain: Sequence[str] | None = None,
 ) -> None:
     """Verify env.secret keys exist in the decrypted vault and are not empty.
 
@@ -1431,14 +1503,8 @@ def _check_vault_keys(
         result.ok("Vault keys         no secret references to check")
         return
 
-    # Find decrypted secrets.yml in parsed files
     # Vault files define a top-level `secrets` dict (referenced as secrets.KEY)
-    vault_data: dict[str, Any] | None = None
-    for rel_path, data in parsed_files.items():
-        if rel_path.endswith("secrets.yml") and isinstance(data, dict):
-            # Unwrap the `secrets` key if present
-            vault_data = data.get("secrets", data) if isinstance(data.get("secrets"), dict) else data
-            break
+    vault_data, vault_rel = _effective_vault(parsed_files, chain)
 
     if vault_data is None:
         result.warn(
@@ -1465,10 +1531,10 @@ def _check_vault_keys(
 
     if missing or empty:
         for m in missing:
-            result.fail(f"Vault keys         missing: {m}")
+            result.fail(f"Vault keys         missing: {m} in {vault_rel}")
         for e in empty:
             result.fail(
-                f"Vault keys         empty: {e} -- generate one with 'bay secret'"
+                f"Vault keys         empty: {e} in {vault_rel} -- generate one with 'bay secret'"
             )
     elif check_missing:
         result.ok(f"Vault keys         all {len(required_keys)} referenced secret(s) present")
@@ -1484,7 +1550,7 @@ def _validate_secret_names(
     parsed_files: dict[str, Any],
     result: ValidationResult,
 ) -> None:
-    """Fail for every secret NAME a service needs that ``env``'s vault lacks.
+    """Fail for every secret NAME a service of ``env`` needs that its vault lacks.
 
     Names only (src/bay_cli/secrets_check.py): no value is read into a
     message. Reuses the vault the YAML pass already decrypted when it is
@@ -1494,9 +1560,10 @@ def _validate_secret_names(
 
     console.header("Secret Names")
     cx = Context.for_fleet_root(root, bay_dir)
+    mine = _entries_of(services_data, secrets_check.env_groups(root, env))
     required = secrets_check.required_secrets(
-        services_data.get("services") or {},
-        services_data.get("accessories") or {},
+        mine["services"],
+        mine["accessories"],
         include_build_token=False,
     )
     if not required:
@@ -3198,6 +3265,7 @@ def _validate_config_files(
 def _validate_admin_ssh_keys(
     parsed_files: dict[str, Any],
     result: ValidationResult,
+    chain: Sequence[str] | None = None,
 ) -> None:
     """Refuse a user in the ``ssh-access`` group with no SSH key.
 
@@ -3209,13 +3277,9 @@ def _validate_admin_ssh_keys(
     """
     console.header("Admin Access")
 
-    users_data: list[Any] | None = None
-    users_rel = ""
-    for rel_path, data in parsed_files.items():
-        if isinstance(data, dict) and isinstance(data.get("users"), list):
-            users_data = data["users"]
-            users_rel = rel_path
-            break
+    values, origin = _effective_vars(parsed_files, chain)
+    users_data = values.get("users") if isinstance(values.get("users"), list) else None
+    users_rel = origin.get("users", "")
 
     if users_data is None:
         result.warn("Admin SSH keys     no 'users' list found, skipping")
@@ -3266,6 +3330,7 @@ _LETSENCRYPT_PLACEHOLDERS = ("change-me@example.com", "changeme@example.com", "y
 def _validate_letsencrypt_email(
     parsed_files: dict[str, Any],
     result: ValidationResult,
+    chain: Sequence[str] | None = None,
 ) -> None:
     """Refuse an empty or placeholder ``letsencrypt_email``.
 
@@ -3276,12 +3341,9 @@ def _validate_letsencrypt_email(
     """
     console.header("SSL Certificate")
 
-    value: Any = None
-    origin = ""
-    for rel, data in (parsed_files or {}).items():
-        if isinstance(data, dict) and "letsencrypt_email" in data:
-            value = data["letsencrypt_email"]
-            origin = rel
+    values, origins = _effective_vars(parsed_files or {}, chain)
+    value: Any = values.get("letsencrypt_email")
+    origin = origins.get("letsencrypt_email", "")
 
     if not origin:
         result.fail(
@@ -3368,6 +3430,9 @@ def run_validation(
     # 3. Schema validation (only if YAML parsed OK)
     services_data = _validate_services_schema(root, parsed, result)
 
+    # The vars that Ansible gives the hosts of this env, per box group
+    views = _env_views(root, env, parsed)
+
     # 3b. Identifier safety (names that reach SQL and shells)
     if services_data is not None:
         _validate_identifier_safety(services_data, result)
@@ -3379,11 +3444,13 @@ def run_validation(
         _validate_config_files(root, services_data, result, config_files_root)
 
     # 3d. The admin account can still get in after hardening
-    _validate_admin_ssh_keys(parsed, result)
+    for chain, _groups in views:
+        _validate_admin_ssh_keys(parsed, result, chain)
 
     # 4. Backup configuration consistency
     if services_data is not None:
-        _validate_backup_config(services_data, parsed, result)
+        for chain, groups in views:
+            _validate_backup_config(_entries_of(services_data, groups), parsed, result, chain)
 
     # 5. Registry configuration
     if services_data is not None:
@@ -3393,12 +3460,13 @@ def run_validation(
     _validate_alert_recipients(parsed, result)
 
     # 5c. Let's Encrypt email (Traefik has no ACME opt-out)
-    _validate_letsencrypt_email(parsed, result)
+    for chain, _groups in views:
+        _validate_letsencrypt_email(parsed, result, chain)
 
     # 6. Connectivity and reference checks (only if schema passed)
     if services_data is not None:
         probe_cache = ProbeCache(cache_dir_for(root), enabled=use_probe_cache)
-        _validate_connectivity(root, services_data, parsed, result, probe_cache)
+        _validate_connectivity(root, services_data, parsed, result, probe_cache, views)
 
     # 6b. Every secret name the services need exists in this env's vault
     if services_data is not None:
@@ -3434,14 +3502,9 @@ def run_validation(
 
     # 9. Token scope probe (opt-in, never runs automatically)
     if check_token_scope and services_data is not None:
-        services = services_data.get("services", {}) or {}
-        # Resolve vault_data (same extraction as _validate_build_tokens)
-        _scope_vault_data: dict[str, Any] | None = None
-        for _rel_path, _data in parsed.items():
-            if _rel_path.endswith("secrets.yml") and isinstance(_data, dict):
-                _scope_vault_data = _data.get("secrets", _data) if isinstance(_data.get("secrets"), dict) else _data
-                break
-        _probe_token_scope(services, _scope_vault_data, result)
+        for chain, groups in views:
+            vault_data, _rel = _effective_vault(parsed, chain)
+            _probe_token_scope(_entries_of(services_data, groups)["services"], vault_data, result)
 
     # 10. Webhook health probe (opt-in, never runs automatically)
     if check_webhook_health and services_data is not None:
@@ -3562,6 +3625,12 @@ def validate(
         if env is None:
             env = _default_env(root)
 
+        limit: str | None = None
+        if region is not None:
+            from bay_cli.commands.ops import resolve_region_limit
+
+            limit = resolve_region_limit(cx, env, region)  # unknown region: refuse
+
         result = run_validation(
             root,
             env,
@@ -3573,16 +3642,13 @@ def validate(
 
         # ── Optional remote config-age check ────────────────────────────────
         if check_config_age:
-            from bay_cli.commands.ops import _resolve_target_host
-
-            limit = _resolve_target_host(cx, region) if region else None
             _check_config_age_remote(root, env, bay_dir, result, limit=limit)
 
         # ── Summary ──────────────────────────────────────────────────────
         console.header("Summary")
 
         if json_out:
-            console.emit_result(result.to_dict(), command="validate")
+            console.emit_result(result.to_dict(), command="validate", ok=not result.failed)
             if result.total_issues:
                 raise typer.Exit(code=1)
             return

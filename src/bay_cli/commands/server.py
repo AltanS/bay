@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,62 @@ def _get_inventory(env: str, cx: Context) -> tuple[InventoryConfig, Path]:
     inv = InventoryConfig()
     inv.load(inv_path)
     return inv, root
+
+
+# The same group names as `group` in bay.fleet.toml. The region becomes a folder
+# name under group_vars/, so no dot and no slash.
+_REGION_RE = re.compile(r"[a-z][a-z0-9_-]*")
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def _check_address(address: str) -> None:
+    """Refuse an address that is not one IP or one host name.
+
+    It becomes the first word of an inventory line: a space in it would add
+    host variables (`ansible_connection=local`).
+    """
+    try:
+        # A zone (`fe80::1%eth0`) may hold any text, spaces too.
+        if "%" not in address:
+            ipaddress.ip_address(address)
+            return
+    except ValueError:
+        pass
+    labels = address.split(".")
+    if (
+        len(address) <= 253
+        and all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
+        and not labels[-1].isdigit()  # 1.2.3 and 999.1.1.1 are mistyped IPs
+    ):
+        return
+    raise BayError(f"Invalid server address {address!r}: use one IP address or one host name")
+
+
+def _check_region_name(region: str) -> None:
+    if not _REGION_RE.fullmatch(region):
+        raise BayError(
+            f"Invalid region name {region!r}: use lowercase letters, digits, - and _, "
+            "and start with a letter"
+        )
+
+
+def _check_region_exists(region: str, env: str, children: dict[str, list[str]]) -> None:
+    """Refuse a region that no deploy of ``env`` reaches."""
+    if env in children:
+        if region in children[env]:
+            return
+        known = ", ".join(children[env]) or "none"
+        raise BayError(
+            f"Region '{region}' is not in the {env}:children group of hosts/{env}, so no deploy would "
+            f"reach the server. Regions: {known}",
+            hint="Add the region first with 'bay region add'.",
+        )
+    if region != env:
+        raise BayError(
+            f"hosts/{env} has no regions (no {env}:children group), so no deploy would "
+            f"reach a server in '{region}'",
+            hint=f"Leave out --region to use the group '{env}'.",
+        )
 
 
 def _check_ssh(host: str) -> bool:
@@ -70,13 +128,10 @@ def list_servers(
     # Determine if multi-region
     is_multi = bool(children)
 
-    # Filter out children-section entries (those are group names, not hosts).
-    # The parser tags every line inside `[production:children]` with the group
-    # `production:children`, so that suffix is the only thing to exclude.
-    # Excluding the *child group names* as well (eu/na/infra) also dropped the
-    # real hosts, which live in exactly those groups — a multi-region inventory
-    # rendered an empty table (GH bay#29).
-    real_hosts = [h for h in hosts if not h["group"].endswith(":children")]
+    # list_hosts() holds no child group names. Do not filter by the names in
+    # `[production:children]`: the real hosts live in exactly those groups
+    # (GH bay#29).
+    real_hosts = hosts
 
     # SSH check if requested
     reachability: dict[str, bool] = {}
@@ -124,6 +179,18 @@ def list_servers(
     console.console.print()
 
 
+def _write_region_stub(root: Path, region: str, env: str) -> None:
+    """Write group_vars/<region>/main.yml with the domain of the region."""
+    from bay_cli.config import StackConfig
+
+    domain_base = StackConfig(root).get_domain_base(env) or "example.com"
+    region_dir = root / "group_vars" / region
+    region_dir.mkdir(parents=True)
+    (region_dir / "main.yml").write_text(
+        f"---\n# Region-specific config for {region}\ndomain_base: {region}.{domain_base}\n"
+    )
+
+
 @app.command()
 def add(
     ctx: typer.Context,
@@ -135,9 +202,10 @@ def add(
     """Add a server to the inventory.
 
     Single-server inventories replace the existing host (with
-    confirmation). Multi-region inventories require --region; a missing
-    region's group_vars stub is created automatically. Provision the new
-    host afterwards: `bay provision <env>`.
+    confirmation; with --json only when --yes is set). Multi-region
+    inventories require --region, and the region must exist: create it with
+    `bay region add`. A region with no group_vars gets a stub. Provision the
+    new host afterwards: `bay provision <env>`.
 
     Examples:
 
@@ -151,7 +219,13 @@ def add(
     inv, root = _get_inventory(env, cx)
     hosts = inv.list_hosts()
     children = inv.get_children_groups()
-    is_multi = bool(children)
+    is_multi = env in children
+
+    # Every check of the arguments comes before the first question.
+    _check_address(ip)
+    if region:
+        _check_region_name(region)
+        _check_region_exists(region, env, children)
 
     # ── Determine target group ───────────────────────────────────
     if is_multi:
@@ -162,7 +236,9 @@ def add(
                     "--region is required in multi-region mode",
                     hint="Specify the target region with --region",
                 )
-            region = Prompt.ask("  Region for this server")
+            region = Prompt.ask("  Region for this server").strip()
+            _check_region_name(region)
+            _check_region_exists(region, env, children)
     else:
         if not region:
             region = env  # single-server: use the env name as group (e.g., "production")
@@ -184,57 +260,53 @@ def add(
             raise BayError.conflict("ip", ip, host["group"])
 
     # ── Single-server replacement warning ────────────────────────
-    # Filter out children-section entries for real host count
-    children_groups = set()
-    for parent, child_list in children.items():
-        children_groups.update(child_list)
-        children_groups.add(f"{parent}:children")
-    real_hosts = [h for h in hosts if h["group"] not in children_groups]
-
-    if not is_multi and len(real_hosts) == 1 and real_hosts[0]["ip"] != ip:
-        existing_ip = real_hosts[0]["ip"]
-        if not console.is_yes_mode() and not console.is_json_mode():
-            console.warning(f"This will replace {existing_ip} with {ip}")
+    replaced: str | None = None
+    if not is_multi and len(hosts) == 1 and hosts[0]["ip"] != ip:
+        replaced = hosts[0]["ip"]
+        if not dry_run and not console.is_yes_mode():
+            if console.is_json_mode():
+                raise BayError.config(
+                    f"This would replace {replaced}, the only server of '{env}', with {ip}",
+                    hint="Pass --yes to replace it: bay --json --yes server add ...",
+                )
+            console.warning(f"This will replace {replaced} with {ip}")
             if not Confirm.ask("  Continue?", default=False):
                 raise typer.Exit(0)
         # Remove the old host
-        inv.remove_host(real_hosts[0]["name"])
+        inv.remove_host(hosts[0]["name"])
 
     # ── Add to inventory ─────────────────────────────────────────
     inv.add_host(ip, ip, region)
 
-    # ── Auto-create region group_vars ────────────────────────────
-    created_group_vars = False
-    if region and region != env:
-        region_dir = root / "group_vars" / region
-        if not region_dir.is_dir():
-            region_dir.mkdir(parents=True, exist_ok=True)
-            # Read existing domain_base for stub
-            from bay_cli.config import StackConfig
-            cfg = StackConfig(root)
-            domain_base = cfg.get_domain_base(env)
-            region_domain = f"{region}.{domain_base}" if domain_base else f"{region}.example.com"
-            stub = (
-                f"---\n"
-                f"# Region-specific config for {region}\n"
-                f"domain_base: {region_domain}\n"
-            )
-            (region_dir / "main.yml").write_text(stub)
-            created_group_vars = True
-            console.info(f"Created group_vars/{region}/main.yml")
+    # A child group with no variables yet gets a stub. A flat group_vars/<region>.yml
+    # counts: Ansible ignores it as soon as the folder exists.
+    group_vars = root / "group_vars"
+    needs_stub = region != env and not any(
+        (group_vars / name).exists() for name in (region, f"{region}.yml", f"{region}.yaml")
+    )
 
     # ── Dry-run or save ──────────────────────────────────────────
+    created_group_vars = False
     if dry_run:
         diff_text = inv.diff()
         if not console.is_json_mode():
+            if replaced:
+                console.warning(f"This would replace {replaced} with {ip}")
             if diff_text:
                 console.header("Dry-run diff")
-                console.console.print(diff_text)
+                # markup=False: Rich would drop `[eu]` as a style tag.
+                console.console.print(diff_text, markup=False, highlight=False, soft_wrap=True)
             else:
                 console.info("No changes")
+            if needs_stub:
+                console.info(f"Would create group_vars/{region}/main.yml")
     else:
         if inv.has_changes():
             inv.save()
+        if needs_stub:
+            _write_region_stub(root, region, env)
+            created_group_vars = True
+            console.info(f"Created group_vars/{region}/main.yml")
 
     # ── Output ───────────────────────────────────────────────────
     if console.is_json_mode():
@@ -243,7 +315,9 @@ def add(
                 "added": True,
                 "ip": ip,
                 "region": region,
+                "replaced": replaced,
                 "created_group_vars": created_group_vars,
+                "would_create_group_vars": dry_run and needs_stub,
                 "dry_run": dry_run,
             },
             command="server.add",
@@ -318,7 +392,7 @@ def remove(
                 console.warning(w)
             if diff_text:
                 console.header("Dry-run diff")
-                console.console.print(diff_text)
+                console.console.print(diff_text, markup=False, highlight=False, soft_wrap=True)
             else:
                 console.info("No changes")
         return
@@ -347,8 +421,6 @@ _ANSI_RE_PATTERN = r"\x1b\[[0-9;]*m"
 
 def _extract_ansible_output(stdout: str) -> str:
     """Extract command output from ansible ad-hoc response."""
-    import re
-
     clean = re.sub(_ANSI_RE_PATTERN, "", stdout)
     marker = ">>"
     idx = clean.find(marker)
@@ -543,14 +615,7 @@ def inspect(
     inv, _ = _get_inventory(env, cx)
 
     hosts = inv.list_hosts()
-    children = inv.get_children_groups()
-
-    # Filter out children-section entries
-    children_groups: set[str] = set()
-    for parent, child_list in children.items():
-        children_groups.update(child_list)
-        children_groups.add(f"{parent}:children")
-    real_hosts = [h for h in hosts if h["group"] not in children_groups]
+    real_hosts = hosts
 
     # Filter by region if specified
     if region:
@@ -558,7 +623,7 @@ def inspect(
         if not real_hosts:
             raise BayError(
                 f"No hosts found in region '{region}'",
-                hint=f"Available regions: {', '.join(sorted({h['group'] for h in hosts if h['group'] not in children_groups}))}",
+                hint=f"Available regions: {', '.join(sorted({h['group'] for h in hosts}))}",
             )
 
     is_multi_host = len(real_hosts) > 1

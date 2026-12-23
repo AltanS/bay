@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bay_cli import bay_toml, gitrepo, layout, lockfile
+from bay_cli import bay_toml, gitrepo, layout, lockfile, reposource
 from bay_cli.context import Context
 from bay_cli.errors import BayError, ErrorCode
 from bay_cli.fleet import PROJECTS_DIR
@@ -153,7 +153,8 @@ def init_project(
 
     ``toml_path`` is relative to the repo root (a monorepo keeps one bay.toml
     per app). By default it is ``bay.toml`` at the repo root. The lock
-    records ``repo`` (the origin URL) and ``toml_path``.
+    records ``repo`` (the origin URL, with no token or password in it) and
+    ``toml_path``.
 
     With ``local=True``, a repo with no ``origin`` remote is still accepted:
     the lock records its local ``file://`` URI with a warning so a user can
@@ -193,6 +194,12 @@ def init_project(
             f"no origin remote: recorded local path {repo_url} in the lock "
             "(this machine only; add an origin remote before deploying from another machine)"
         )
+    else:
+        # The lock is committed and pushed: a token in the origin URL stays out of it.
+        clean = reposource.strip_credentials(repo_url)
+        if clean != repo_url:
+            repo_url = clean
+            local_warnings.append(reposource.CREDENTIALS_LEFT_OUT)
 
     layout.ensure_for_write(cx.fleet_root)
     fleet_doc = load_fleet_doc(cx)

@@ -407,7 +407,9 @@ def _run_ops(command: Callable[..., None], root: Path, args: list[str]) -> tuple
     ) -> subprocess.CompletedProcess[str]:
         del env
         sent.append(cmd)
-        return subprocess.CompletedProcess([], 0, stdout="live.log\t2\n", stderr="")
+        return subprocess.CompletedProcess(
+            [], 0, stdout=f"box1 | CHANGED | rc=0 >>\n{ops._SCRUB_MARKER}\nlive.log\t2\n", stderr=""
+        )
 
     with patch_fleet(root), patch.object(ops, "_run_on_host", fake_run_on_host):
         result = CliRunner().invoke(app, args)

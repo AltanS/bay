@@ -14,7 +14,7 @@ import yaml
 from rich.table import Table
 
 from bay_cli import ansible as _ansible
-from bay_cli import console
+from bay_cli import console, secrets_check
 from bay_cli.context import Context, context_from
 from bay_cli.errors import BayError
 
@@ -114,48 +114,29 @@ def _parse_adhoc_output(raw: str) -> str:
 # Multi-region host resolution
 # ---------------------------------------------------------------------------
 
-def _get_regions(cx: Context) -> dict[str, str]:
-    """Return {region_name: host_ip} for multi-region inventories.
-
-    For single-region, returns {None: None} sentinel (no region column needed).
-    """
-    inventory = cx.inventory("production")
-    if not inventory.exists():
+def _get_region_hosts(cx: Context, env: str = "production") -> dict[str, list[str]]:
+    """Return {region_name: [hosts]} for the child groups of ``env``."""
+    inventory = secrets_check.inventory_for(cx.fleet_root, env)
+    if inventory is None:
         return {}
-
-    text = inventory.read_text()
-    if "[production:children]" not in text:
-        return {}
-
-    children: list[str] = []
-    in_children = False
-    for line in text.splitlines():
-        line = line.strip()
-        if line == "[production:children]":
-            in_children = True
-            continue
-        if in_children:
-            if line.startswith("["):
-                break
-            if line and not line.startswith("#"):
-                children.append(line)
-
-    groups: dict[str, str] = {}
-    current_group: str | None = None
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("[") and line.endswith("]"):
-            current_group = line[1:-1].split(":")[0]
-            continue
-        if current_group and current_group in children and line and not line.startswith("#"):
-            if current_group not in groups:
-                groups[current_group] = line.split()[0]
-
-    return groups
+    hosts, children = secrets_check.read_inventory(inventory)
+    regions: dict[str, list[str]] = {}
+    for region in children.get(env, []):
+        found = [
+            h for group in secrets_check.group_tree(children, region) for h in hosts.get(group, [])
+        ]
+        if found:
+            regions[region] = list(dict.fromkeys(found))
+    return regions
 
 
-def _is_multi_region(cx: Context) -> bool:
-    return bool(_get_regions(cx))
+def _get_regions(cx: Context, env: str = "production") -> dict[str, str]:
+    """Return {region_name: first host}: the host that ``build status`` reads."""
+    return {region: hosts[0] for region, hosts in _get_region_hosts(cx, env).items()}
+
+
+def _is_multi_region(cx: Context, env: str = "production") -> bool:
+    return bool(_get_region_hosts(cx, env))
 
 
 # ---------------------------------------------------------------------------
@@ -385,8 +366,8 @@ def status(
     """
     from bay_cli.commands.ops import (
         _read_stack_name,
-        _resolve_target_host,
         _validate_env,
+        resolve_region_limit,
     )
 
     cx = context_from(ctx)
@@ -394,9 +375,10 @@ def status(
 
     _validate_env(env, root)
 
+    limit = resolve_region_limit(cx, env, region)  # unknown region: stop here
     stack_name = _read_stack_name(root)
-    multi = _is_multi_region(cx)
-    regions = _get_regions(cx) if multi else {}
+    multi = _is_multi_region(cx, env)
+    regions = _get_regions(cx, env) if multi else {}
 
     json_out = console.want_json(as_json)
     problems: list[str] = []
@@ -405,14 +387,13 @@ def status(
     all_states: list[dict] = []
 
     if multi and regions:
-        target_regions = {region: regions[region]} if (region and region in regions) else regions
+        target_regions = {region: regions.get(region, region)} if region else regions
         for rname, rhost in sorted(target_regions.items()):
             states = _fetch_build_states(env, stack_name, bay_dir, rhost, **extra)
             for s in states:
                 s["region"] = rname
             all_states.extend(states)
     else:
-        limit = _resolve_target_host(bay_dir, region)
         all_states = _fetch_build_states(env, stack_name, bay_dir, limit, **extra)
 
     if json_out:
@@ -518,12 +499,14 @@ def reset(
         "--keep-history",
         help="Preserve the last_failure block (SHA/stage/timestamp) when resetting — useful for post-incident review.",
     ),
+    as_json: Annotated[bool, typer.Option("--json", help="Print one JSON document.")] = False,
 ) -> None:
     """Reset the build circuit breaker after fixing the underlying issue.
 
     Writes a clean state file on the host and sends a Telegram audit
-    message. In multi-region setups, omitting --region resets on EVERY
-    region. After the reset, push again or touch the trigger file
+    message. In multi-region setups it writes every host of the region, and
+    omitting --region resets on EVERY region. A reset that fails does not stop
+    the others; the command then exits 1. After the reset, push again or touch the trigger file
     (/opt/<stack>/triggers/<svc>.trigger) to re-fire the build.
 
     Examples:
@@ -536,10 +519,10 @@ def reset(
     from bay_cli.commands.ops import (
         _all_service_names,
         _read_stack_name,
-        _resolve_target_host,
         _run_on_host,
         _validate_env,
         _validate_service_name,
+        resolve_region_limit,
     )
 
     cx = context_from(ctx)
@@ -552,16 +535,16 @@ def reset(
     if service and all_services:
         raise BayError("Cannot pass both a service name and --all")
 
+    limit = resolve_region_limit(cx, env, region)  # unknown region: stop here
     stack_name = _read_stack_name(root)
-    multi = _is_multi_region(cx)
-    regions = _get_regions(cx) if multi else {}
+    multi = _is_multi_region(cx, env)
+    region_hosts = _get_region_hosts(cx, env) if multi else {}
 
-    # Resolve target hosts
-    if multi and regions:
-        target_regions = {region: regions[region]} if (region and region in regions) else regions
-    else:
-        limit = _resolve_target_host(bay_dir, region)
-        target_regions = {"": limit} if limit else {"": None}
+    # Resolve target hosts: (region, --limit). ("", None) is the whole env.
+    targets: list[tuple[str, str | None]] = [("", limit)]
+    if region_hosts:
+        names = [region] if region else sorted(region_hosts)
+        targets = [(name, host) for name in names for host in region_hosts.get(name, [name])]
 
     # Resolve services to reset
     if all_services:
@@ -575,15 +558,9 @@ def reset(
         return
 
     # Build host display for confirmation
-    host_display_parts = []
-    for rname, rhost in sorted(target_regions.items()):
-        if rname:
-            host_display_parts.append(f"{rname} ({rhost})")
-        elif rhost:
-            host_display_parts.append(rhost)
-        else:
-            host_display_parts.append(env)
-    host_display = ", ".join(host_display_parts) if host_display_parts else env
+    host_display = ", ".join(
+        f"{rname} ({rhost})" if rname else (rhost or env) for rname, rhost in targets
+    )
 
     n = len(services_to_reset)
     svc_label = services_to_reset[0] if n == 1 else f"{n} services"
@@ -620,8 +597,12 @@ def reset(
     # Read Telegram credentials once (non-fatal if unavailable)
     token, chat_id = _read_telegram_creds(cx, env)
 
-    for rname, rhost in sorted(target_regions.items()):
+    json_out = console.want_json(as_json)
+    done: list[dict] = []
+    failed: list[dict] = []
+    for rname, rhost in targets:
         for svc in services_to_reset:
+            entry = {"region": rname or None, "host": rhost, "service": svc}
             svc_state = clean_state
             if keep_history:
                 existing = _fetch_single_state(env, stack_name, svc, bay_dir, rhost)
@@ -637,8 +618,12 @@ def reset(
                     limit=rhost,
                 )
             except Exception as exc:
-                console.error(f"Reset failed for {svc}: {exc}")
+                failed.append(entry)
+                if not json_out:
+                    where = f" on {rhost}" if rhost else ""
+                    console.error(f"Reset failed for {svc}{where}: {exc}")
                 continue
+            done.append(entry)
 
             # Telegram audit
             host_label = f"{rname} ({rhost})" if rname else (rhost or env)
@@ -649,4 +634,12 @@ def reset(
             )
             _send_telegram_audit(token, chat_id, audit_msg)
 
-            console.success(f"CB reset: {svc}" + (f" [{rname}]" if rname else ""))
+            if not json_out:
+                console.success(f"CB reset: {svc}" + (f" [{rname} {rhost}]" if rname else ""))
+
+    if json_out:
+        typer.echo(json.dumps(
+            {"ok": not failed, "env": env, "reset": done, "failed": failed}, indent=2
+        ))
+    if failed:
+        raise typer.Exit(code=1)

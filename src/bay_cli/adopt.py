@@ -33,8 +33,11 @@ of each receiver holds ``bay_toml_path``, and the hash of that file is a label o
 its container.
 
 Bay refuses before it changes anything when a precondition fails, so a
-refusal never leaves half an adopt behind. ``check`` reports the files and
-the lock change and writes nothing.
+refusal never leaves half an adopt behind. It holds the fleet's run lock and
+runs the sync gate of ``bay toml move --to fleet`` first: a fleet that is only
+behind is fast-forwarded, and one that is diverged, dirty or in use refuses.
+When the fleet commit fails, the fleet files come back as they were. ``check``
+reports the files and the lock change and writes nothing.
 """
 
 from __future__ import annotations
@@ -109,6 +112,7 @@ class AdoptPlan:
     lock_before: dict[str, Any] = field(default_factory=dict)
     lock_after: dict[str, Any] = field(default_factory=dict)
     envs: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
 
 def adopt(
@@ -124,6 +128,9 @@ def adopt(
     Returns a result document. With ``check`` nothing is written. Raises
     BayError on any refused precondition, before anything changes.
     """
+    from bay_cli import fleetsync
+    from bay_cli.tomlmove import _sync_gate  # it imports this module in its functions
+
     if check:
         if layout.pending(cx.fleet_root).changed:
             raise BayError(
@@ -132,12 +139,64 @@ def adopt(
                 hint="Run `bay compile` or `bay up` once (it moves them), then "
                 "`bay adopt --check` again.",
             )
-    else:
-        layout.ensure_for_write(cx.fleet_root)
-    plan = _prepare(cx, cwd, name, toml_path)
-    if check:
+        _refuse_dirty_folder(cx.fleet_root, name)
+        notes = _sync_gate(cx, check=True)
+        plan = _prepare(cx, cwd, name, toml_path)
+        plan.notes[:0] = notes
+        _say_notes(plan)
         return _result(plan, check=True)
-    return _apply(cx, plan)
+    with fleetsync.run_lock(cx.fleet_root, "adopt"):
+        _refuse_dirty_folder(cx.fleet_root, name)
+        notes = _sync_gate(cx, check=False)
+        layout.ensure_for_write(cx.fleet_root)
+        plan = _prepare(cx, cwd, name, toml_path)
+        plan.notes[:0] = notes
+        _say_notes(plan)
+        return _apply(cx, plan)
+
+
+def _say_notes(plan: AdoptPlan) -> None:
+    """Print the notes on stderr: the text output of the verb shows only the expectation."""
+    from bay_cli import fleetsync
+
+    for note in plan.notes:
+        fleetsync.notice(f"note: {note}")
+
+
+def _refuse_dirty_folder(fleet_root: Path, name: str) -> None:
+    """Refuse uncommitted changes in the project's folder, before the gate names other paths."""
+    folder = f"{PROJECTS_DIR}/{name}"
+    if gitrepo.path_dirty(fleet_root, folder):
+        raise BayError(
+            f"{folder} has uncommitted changes in the fleet",
+            code=ErrorCode.CONFLICT,
+            hint="Commit or drop them first; bay adopt moves what the fleet committed.",
+        )
+
+
+def _refuse_unsettled(name: str, raw: dict[str, Any]) -> None:
+    """Refuse an environment whose last ``bay up`` has not ended, or failed."""
+    for env, record in sorted((raw.get("envs") or {}).items()):
+        result = (record or {}).get("result")
+        if (record or {}).get("claimed_by") or result == "pending":
+            raise BayError(
+                f"{name} {env}: a bay up claimed it and has not ended (result pending)",
+                code=ErrorCode.CONFLICT,
+                hint="An adopt starts from a settled state. Let that bay up end, or repair "
+                "it with another bay up, then adopt.",
+            )
+        if result == "failed":
+            raise BayError(
+                f"{name} {env}: the last bay up failed (result failed)",
+                code=ErrorCode.CONFLICT,
+                hint="An adopt starts from a settled state. Run `bay up` until it ends ok, "
+                "then adopt.",
+            )
+
+
+def _shown_url(url: Any) -> str:
+    """A repo URL for a message or a commit subject: never its token."""
+    return reposource.strip_credentials(str(url))
 
 
 # ── preconditions and the plan ──────────────────────────────────────────────
@@ -163,7 +222,7 @@ def _prepare(cx: Context, cwd: Path, name: str, toml_path: str | None) -> AdoptP
         raise BayError(f"{folder}/{LOCK_FILE} is not valid JSON: {exc}") from None
     if not (fleet_root / toml_rel_fleet).is_file():
         where = (
-            f"; it already lives in its repo {raw['repo']}"
+            f"; it already lives in its repo {_shown_url(raw['repo'])}"
             if raw is not None and raw.get("repo")
             else ""
         )
@@ -186,6 +245,8 @@ def _prepare(cx: Context, cwd: Path, name: str, toml_path: str | None) -> AdoptP
             hint="Bay finds the repo by its origin URL. Give the repo an origin remote, "
             "then run bay adopt again.",
         )
+    # The lock is committed and pushed: a token in the origin URL stays out of it.
+    raw_origin, origin = origin, reposource.strip_credentials(origin)
     if gitrepo.head(root) is None:
         raise BayError(
             f"{root} has no commit yet", hint="Commit and push the app first, then adopt."
@@ -203,12 +264,6 @@ def _prepare(cx: Context, cwd: Path, name: str, toml_path: str | None) -> AdoptP
             f"the app repo {root} has uncommitted changes",
             code=ErrorCode.CONFLICT,
             hint="Commit or drop them first, so the adopt commit holds only the move.",
-        )
-    if gitrepo.path_dirty(fleet_root, folder):
-        raise BayError(
-            f"{folder} has uncommitted changes in the fleet",
-            code=ErrorCode.CONFLICT,
-            hint="Commit or drop them first; bay adopt moves what the fleet committed.",
         )
 
     try:
@@ -234,8 +289,8 @@ def _prepare(cx: Context, cwd: Path, name: str, toml_path: str | None) -> AdoptP
     toml_repo = _build_repo(doc)
     if toml_repo and not reposource.same_repo(toml_repo, origin):
         raise BayError(
-            f"{toml_rel_fleet} names [build] repo {toml_repo}, but this checkout's origin is "
-            f"{origin}",
+            f"{toml_rel_fleet} names [build] repo {_shown_url(toml_repo)}, but this checkout's "
+            f"origin is {origin}",
             code=ErrorCode.CONFLICT,
             hint="Run bay adopt in a checkout of the repo that [build] names.",
         )
@@ -247,8 +302,8 @@ def _prepare(cx: Context, cwd: Path, name: str, toml_path: str | None) -> AdoptP
         # The adopt would overwrite the lock repo with [build] repo. Refuse, so
         # no one repoints a build by accident.
         raise BayError(
-            f"{toml_rel_fleet} names [build] repo {toml_repo}, but {folder}/{LOCK_FILE} names "
-            f"repo {raw['repo']}",
+            f"{toml_rel_fleet} names [build] repo {_shown_url(toml_repo)}, but "
+            f"{folder}/{LOCK_FILE} names repo {_shown_url(raw['repo'])}",
             code=ErrorCode.CONFLICT,
             hint=(
                 f"Fix [build] repo in {toml_rel_fleet} so it names the repo the lock names, "
@@ -257,15 +312,28 @@ def _prepare(cx: Context, cwd: Path, name: str, toml_path: str | None) -> AdoptP
         )
     if not toml_repo and raw.get("repo") and not reposource.same_repo(str(raw["repo"]), origin):
         raise BayError(
-            f"{folder}/{LOCK_FILE} names repo {raw['repo']}, but this checkout's origin is "
-            f"{origin}",
+            f"{folder}/{LOCK_FILE} names repo {_shown_url(raw['repo'])}, but this checkout's "
+            f"origin is {origin}",
             code=ErrorCode.CONFLICT,
             hint="Run bay adopt in a checkout of the repo the lock names.",
         )
     # The repo string is what the box clones from; keep the one the compile
     # used ([build] repo, then the lock), so the compiled build entry does not change.
-    repo = str(toml_repo or raw.get("repo") or origin)
+    stored = toml_repo or raw.get("repo")
+    repo = str(stored or origin)
+    warnings: list[str] = []
+    if not stored and origin != raw_origin:
+        warnings.append(reposource.CREDENTIALS_LEFT_OUT)
+    elif _shown_url(repo) != repo:
+        # The fleet's git history holds it already, and the box may clone with it.
+        warnings.append(
+            f"the repo URL that the fleet stores for {name} has a user part (a user name, a "
+            "password or a token). Bay kept it, because the box may clone with it. If it is a "
+            f"secret, revoke it: take it out of repo in {folder}/{LOCK_FILE}, and use "
+            "[repo_tokens] of bay.fleet.toml for the box"
+        )
 
+    _refuse_unsettled(name, raw)
     frozen = sorted(e for e, r in (raw.get("envs") or {}).items() if (r or {}).get("frozen"))
     if frozen:
         raise BayError(
@@ -301,6 +369,7 @@ def _prepare(cx: Context, cwd: Path, name: str, toml_path: str | None) -> AdoptP
         repo=repo,
         toml_path=rel,
         envs=sorted(doc.get("deploy") or {}),
+        notes=warnings,
     )
     dests: dict[str, str] = {}
 
@@ -545,8 +614,9 @@ def is_adopt_commit(lock: dict[str, Any], env: str, commit: str | None) -> bool:
 
 
 def _lock_diff(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
-    a = json.dumps(before, indent=2).splitlines()
-    b = json.dumps(after, indent=2).splitlines()
+    # For a person to read: a token in a stored repo URL shows as ***.
+    a = reposource.redact_url(json.dumps(before, indent=2)).splitlines()
+    b = reposource.redact_url(json.dumps(after, indent=2)).splitlines()
     return list(difflib.unified_diff(a, b, "bay.lock (before)", "bay.lock (after)", lineterm=""))
 
 
@@ -586,16 +656,17 @@ def _apply(cx: Context, plan: AdoptPlan) -> dict[str, Any]:
         fleet_commit = gitrepo.commit_staged(
             fleet_root,
             [*plan.removals, lock_rel],
-            FLEET_MESSAGE.format(name=plan.name, repo=plan.repo),
+            FLEET_MESSAGE.format(name=plan.name, repo=_shown_url(plan.repo)),
         )
-    except (gitrepo.GitError, lockfile.LockWriteError) as exc:
-        if old_bytes is not None:
-            lock_file.write_bytes(old_bytes)
+    except BaseException as exc:  # also Ctrl-C: never leave a staged removal behind
+        state = _put_back(fleet_root, plan, lock_rel, old_bytes)
+        if not isinstance(exc, gitrepo.GitError | lockfile.LockWriteError | OSError):
+            raise
         raise BayError(
-            f"the app commit {app_commit[:12]} is made, but the fleet commit failed: {exc}",
-            hint="Check `git status` in the fleet. The app commit is local: undo it with "
-            "`git reset --soft HEAD~1` and remove the copied files, or finish the fleet "
-            "side by hand.",
+            f"the app commit {app_commit[:12]} is made, but the fleet commit failed: {exc}. "
+            f"{state}",
+            hint="The app commit is local: undo it with `git reset --soft HEAD~1` in the app "
+            "repo and remove the copied files. Fix the problem, then run bay adopt again.",
         ) from None
     result = _result(plan, check=False)
     result.update(
@@ -608,6 +679,30 @@ def _apply(cx: Context, plan: AdoptPlan) -> dict[str, Any]:
     return result
 
 
+def _put_back(fleet_root: Path, plan: AdoptPlan, lock_rel: str, old_bytes: bytes | None) -> str:
+    """Undo the staged fleet side of an adopt, path by path. Returns one line on the outcome.
+
+    The removed files and the lock come back from the commit before the adopt, in the
+    index and in the work tree. No other path changes. When HEAD moved, the commit was
+    made after all, so nothing is undone.
+    """
+    from bay_cli import fleetsync
+
+    undo = fleetsync.Undo(before=plan.fleet_head, restore=[*plan.removals, lock_rel])
+    done = fleetsync.undo(fleet_root, plan.fleet_head, undo)
+    if done.state == "moved":
+        return "The fleet HEAD moved, so the fleet was left as it is: check it with git status."
+    lock_file = fleet_root / lock_rel
+    if old_bytes is not None and not lock_file.is_file():
+        lock_file.write_bytes(old_bytes)  # a lock that git did not hold yet
+    if done.failed:
+        return (
+            f"These fleet paths could not be put back: {', '.join(done.failed)}. "
+            "Check them with git status."
+        )
+    return "The fleet files are back as they were."
+
+
 def _result(plan: AdoptPlan, *, check: bool) -> dict[str, Any]:
     env = plan.envs[0] if plan.envs else "production"
     shown = _with_commit(plan.lock_after, _PENDING) if check else plan.lock_after
@@ -615,7 +710,7 @@ def _result(plan: AdoptPlan, *, check: bool) -> dict[str, Any]:
         "check": check,
         "project": plan.name,
         "fleet": plan.fleet_name,
-        "repo": plan.repo,
+        "repo": _shown_url(plan.repo),
         "repo_root": str(plan.repo_root),
         "toml_path": plan.toml_path,
         "from_fleet_commit": plan.fleet_head,
@@ -626,7 +721,8 @@ def _result(plan: AdoptPlan, *, check: bool) -> dict[str, Any]:
         "lock_diff": _lock_diff(plan.lock_before, shown),
         "app_commit": None,
         "fleet_commit": None,
-        "notes": [plan_expectation(f"bay plan {env}")],
+        # The last note is the expectation: the CLI prints that one by itself.
+        "notes": [*plan.notes, plan_expectation(f"bay plan {env}")],
         "next": [
             f"bay plan {env}",
             f"bay up {env}",

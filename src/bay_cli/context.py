@@ -20,6 +20,7 @@ Vocabulary:
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -41,6 +42,12 @@ FLEET_NAME_ENV = "BAY_FLEET_NAME"
 
 # Where the CLI keeps the fleets it manages (discovery step 3).
 _FLEETS_DIR = Path(".config") / "bay" / "fleets"
+
+#: A fleet name: the rule of ``bay fleet init`` and of the fleet schema. It is one
+#: folder name, so a cloned app repo cannot select a folder outside the fleets root.
+_FLEET_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+#: ``reason`` of a :class:`FleetSelectionError`: the name is not a fleet name.
+REASON_FLEET_NAME = "fleet_name_invalid"
 
 #: Where a Context came from. Shown by ``bay status`` and ``bay status --json``.
 SOURCE_FLAG = "--fleet"
@@ -182,9 +189,12 @@ class Context:
         if env_fleet:
             return cls._from_fleet_path(Path(env_fleet), SOURCE_ENV)
 
-        in_toml = _fleet_named_by_bay_toml(Path.cwd())
+        in_toml = _bay_toml_with_a_fleet(Path.cwd())
         if in_toml is not None:
-            return cls._from_fleet_path(fleet_dir_for_name(in_toml), SOURCE_BAY_TOML)
+            toml_file, name = in_toml
+            return cls._from_fleet_path(
+                fleet_dir_for_name(name, origin=str(toml_file)), SOURCE_BAY_TOML
+            )
 
         named = _fleet_from_fleets_dir()
         if named is not None:
@@ -214,7 +224,9 @@ class Context:
         Used when a bay.toml names its fleet (``fleet = "<name>"``) and no
         ``--fleet <path>`` was given.
         """
-        return cls._from_fleet_path(fleet_dir_for_name(name), SOURCE_FLEETS_DIR)
+        return cls._from_fleet_path(
+            fleet_dir_for_name(name, origin="the fleet of bay.toml"), SOURCE_FLEETS_DIR
+        )
 
     @classmethod
     def _from_fleet_path(cls, path: Path, source: str) -> Context:
@@ -252,7 +264,13 @@ _NOT_FOUND_HINTS = {
 
 
 def _fleet_named_by_bay_toml(start: Path) -> str | None:
-    """The ``fleet`` of the nearest bay.toml at or above ``start``, or None.
+    """The ``fleet`` of the nearest bay.toml at or above ``start``, or None."""
+    found = _bay_toml_with_a_fleet(start)
+    return found[1] if found is not None else None
+
+
+def _bay_toml_with_a_fleet(start: Path) -> tuple[Path, str] | None:
+    """``(bay.toml, its fleet)`` for the nearest bay.toml at or above ``start``, or None.
 
     A bay.toml that cannot be read, or has no ``fleet`` string, is skipped
     here: ``bay toml validate`` is the place that reports a broken file.
@@ -268,7 +286,7 @@ def _fleet_named_by_bay_toml(start: Path) -> str | None:
         except (OSError, tomllib.TOMLDecodeError):
             return None
         name = doc.get("fleet")
-        return name if isinstance(name, str) and name else None
+        return (candidate, name) if isinstance(name, str) and name else None
     return None
 
 
@@ -343,6 +361,7 @@ def _fleet_from_fleets_dir() -> Path | None:
         return None
     return fleet_dir_for_name(
         name,
+        origin=FLEET_NAME_ENV,
         hint=(
             f"Unset {FLEET_NAME_ENV}, clone the fleet there "
             f"(`bay fleet init {name} --from <url>`), "
@@ -359,8 +378,20 @@ def fleets_root() -> Path:
     return Path.home() / _FLEETS_DIR
 
 
-def fleet_dir_for_name(name: str, *, hint: str | None = None) -> Path:
-    """``~/.config/bay/fleets/<name>``. Raises BayError when it is not a directory."""
+def fleet_dir_for_name(name: str, *, hint: str | None = None, origin: str | None = None) -> Path:
+    """``~/.config/bay/fleets/<name>``. Raises BayError when it is not a directory.
+
+    ``name`` must be a fleet name, not a path: an absolute path or ``../`` would
+    select any folder, and Bay runs code from the folder it selects. ``origin``
+    says where the name comes from, for that error.
+    """
+    if not _FLEET_NAME_RE.fullmatch(name):
+        raise FleetSelectionError(
+            f"{name!r} is not a fleet name" + (f" (from {origin})" if origin else ""),
+            reason=REASON_FLEET_NAME,
+            hint="Use lowercase letters, digits and hyphens, and start with a letter or digit. "
+            "To use a fleet folder by its path, pass --fleet <path>.",
+        )
     candidate = fleets_root() / name
     if not candidate.is_dir():
         raise BayError(

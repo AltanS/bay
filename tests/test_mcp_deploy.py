@@ -99,7 +99,7 @@ def calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[
     log = tmp_path / "calls"
     log.touch()
     monkeypatch.setenv("FAKE_CALLS", str(log))
-    monkeypatch.setattr(tools_deploy, "_cached_infra_choice", lambda _fleet: False)
+    monkeypatch.setattr(tools_deploy, "_cached_infra_choice", lambda *_a, **_k: False)
     script = tmp_path / "fake_bay.py"
     script.write_text(FAKE_BAY)
     set_operation_manager(OperationManager(command=(sys.executable, "-P", str(script))))

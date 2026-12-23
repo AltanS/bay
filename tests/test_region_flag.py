@@ -23,16 +23,19 @@ def test_region_extra_args_no_region_returns_base():
     assert result == ["-e", "foo=bar"]
 
 
-def test_region_extra_args_unknown_region_raises(monkeypatch):
-    monkeypatch.setattr(ops, "_resolve_target_host", lambda cx, region: None)
+def test_region_extra_args_unknown_region_raises():
     with pytest.raises(BayError, match="Unknown region 'xx'"):
         ops._region_extra_args(_CX, "xx", "production", [])
 
 
-def test_region_extra_args_resolves_and_prepends_limit(monkeypatch):
-    monkeypatch.setattr(ops, "_resolve_target_host", lambda cx, region: "10.0.0.1")
-    result = ops._region_extra_args(_CX, "eu", "production", ["-e", "x=y"])
-    assert result == ["-l", "10.0.0.1", "-e", "x=y"]
+def test_region_extra_args_resolves_and_prepends_limit(tmp_path):
+    (tmp_path / "hosts").mkdir()
+    (tmp_path / "hosts" / "production").write_text(
+        "[eu]\n10.0.0.1\n10.0.0.2\n[production:children]\neu\n"
+    )
+    cx = Context.for_fleet_root(tmp_path, tmp_path / ".bay")
+    result = ops._region_extra_args(cx, "eu", "production", ["-e", "x=y"])
+    assert result == ["-l", "eu", "-e", "x=y"]
 
 
 def test_admin_shell_registered():

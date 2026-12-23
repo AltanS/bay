@@ -148,55 +148,66 @@ def _validate_tags(tags: list[str] | None) -> list[str]:
     return list(dict.fromkeys(tags))
 
 
-def _get_control_host(cx: Context, region: str | None = None) -> str | None:
+def _gateway_inventory(cx: Context, env: str) -> tuple[Path, str]:
+    """The inventory file of ``env``, and the group whose children are its regions.
+
+    ``env`` is an inventory (hosts/<env>) or, like for `bay deploy`, a group
+    inside one: then the file that holds the group counts.
+    """
+    direct = cx.inventory(env)
+    if direct.is_file() or not direct.parent.is_dir():
+        return direct, env
+    for path in sorted(direct.parent.iterdir()):
+        if path.is_file() and f"[{env}]" in path.read_text(errors="replace"):
+            return path, path.name
+    return direct, env
+
+
+def _get_control_host(cx: Context, region: str | None = None, env: str = "production") -> str | None:
     """Return the control host for gateway commands, or None for single-server.
 
-    Uses headscale_control_region from access_gateway.yml when available,
-    falling back to the first child group convention.
-    With --region, targets that specific region's host instead.
+    Reads the inventory of ``env``. Uses headscale_control_region from
+    access_gateway.yml when available, falling back to the first child group
+    convention. With --region, targets the first host of that region instead;
+    an unknown region is an error, never "no limit" (that would run the
+    command on every host).
     Returns None for single-server setups (no --limit needed).
     """
-    inventory = cx.inventory("production")
-    if not inventory.exists():
-        return None
+    inventory, parent = _gateway_inventory(cx, env)
+    text = inventory.read_text() if inventory.is_file() else ""
 
-    text = inventory.read_text()
-
-    # Single-server: no children groups, no limit needed
-    if "[production:children]" not in text:
-        return None
-
-    # Two-pass parse: [production:children] may appear before or after group defs
+    # Two-pass parse: [<env>:children] may appear before or after group defs
     # Pass 1: collect children group names
     children: list[str] = []
     in_children = False
     for line in text.splitlines():
-        line = line.strip()
-        if line == "[production:children]":
-            in_children = True
+        line = line.split("#", 1)[0].strip()
+        if line.startswith("["):
+            in_children = line == f"[{parent}:children]"
             continue
-        if in_children:
-            if line.startswith("["):
-                break
-            if line and not line.startswith("#"):
-                children.append(line)
+        if in_children and line and not line.startswith(";"):
+            children.append(line)
 
     # Pass 2: map each child group to its first host
     groups: dict[str, str] = {}  # group_name -> first host IP
     current_group: str | None = None
     for line in text.splitlines():
-        line = line.strip()
+        line = line.split("#", 1)[0].strip()
         if line.startswith("[") and line.endswith("]"):
-            current_group = line[1:-1].split(":")[0]
+            # "[eu:vars]" holds variables, not hosts: its name matches no child.
+            current_group = line[1:-1]
             continue
-        if current_group and current_group in children and line and not line.startswith("#"):
-            if current_group not in groups:
-                groups[current_group] = line.split()[0]
+        if current_group in children and line and not line.startswith(";"):
+            groups.setdefault(current_group, line.split()[0])
 
     if region:
         if region in groups:
             return groups[region]
-        # Unknown region — return None, let ansible fail naturally
+        known = ", ".join(c for c in children if c in groups) or "none, this inventory has no regions"
+        raise BayError(f"Unknown region '{region}' in hosts/{inventory.name}. Regions: {known}")
+
+    # Single-server: no children groups, no limit needed
+    if not children:
         return None
 
     # Prefer explicit headscale_control_region from config
@@ -341,7 +352,7 @@ def _warn_default_deny(acl_file: Path, cx: Context, node_name: str | None, env: 
         rel = acl_file
     alias = node_name or "<device>"
 
-    con.warning(f"Tailnet is DEFAULT-DENY ([bold]{rel}[/bold]) — this device is not reachable yet.")
+    con.warning(f"Tailnet is DEFAULT-DENY ({rel}) — this device is not reachable yet.")
     con.console.print(
         f"\n  Enrollment succeeded, but nothing can reach [bold]{alias}[/bold] until an"
         f"\n  accept rule names it — it won't even appear in [dim]tailscale status[/dim] on your"
@@ -388,7 +399,7 @@ def _report_tagged_enrollment(
         except ValueError:
             rel = acl_file
 
-    con.info(f"Key is stamped with [bold]{tag_list}[/bold] — the device joins already tagged.")
+    con.info(f"Key is stamped with {tag_list} — the device joins already tagged.")
     con.console.print(
         f"\n  Every ACL rule matching {'these tags' if len(tags) > 1 else 'this tag'} applies"
         f"\n  from the moment [bold]{alias}[/bold] joins — there is no window where it is online"
@@ -688,11 +699,16 @@ def _make_backend(
     capability error instead of a traceback from a headscale call that was
     never going to reach a control server. Callers that already validated the
     gateway type may omit `config`.
+
+    An unknown env or region raises here, before any Ansible call.
     """
     gateway_type = (config if config is not None else _get_gateway_config(cx))["access_gateway"]
     if gateway_type != "headscale":
         return NullGatewayBackend(gateway_type)
-    control_host = _get_control_host(cx, region)
+    from bay_cli.commands.ops import _validate_env
+
+    _validate_env(env, cx.fleet_root)
+    control_host = _get_control_host(cx, region, env)
     return LocalHeadscaleBackend(env, cx.framework_root, limit=control_host)
 
 
@@ -759,9 +775,10 @@ def status(
         con.console.print(f"  Server:       {domain}")
         con.console.print(f"  Tailnet CIDR: {cidr_display}")
 
-        # Get node count from remote
+        # Get node count from remote. A wrong --env or --region is an error, a
+        # box that does not answer is "unavailable".
+        backend = _make_backend(cx, env, region)
         try:
-            backend = _make_backend(cx, env, region)
             nodes = backend.list_nodes()
             online = sum(1 for n in nodes if n.get("online", False))
             con.console.print(f"  Nodes:        {online} connected ({len(nodes)} total)")
@@ -940,7 +957,10 @@ def acl_audit(
                 "inert_tags": inert_tags,
             },
             command="gateway.acl.audit",
+            ok=not unknown,
         )
+        if unknown:
+            raise typer.Exit(1)
         return
 
     styles = {
@@ -2064,7 +2084,23 @@ def _read_stack_name(cx: Context) -> str:
     if not stack_name:
         con.error("stack_name is not set in group_vars/all/main.yml.")
         raise typer.Exit(1)
-    return stack_name
+    return str(stack_name)
+
+
+def _namespaced_node_name(name: str, old_user: str, new_user: str, region: str) -> str | None:
+    """The name of a node after the migration, or None when it is not ours to rename.
+
+    Only the prefix changes. A name can hold more than one hyphen
+    (`my-stack-build-box`), so the text after the last one is not the region.
+    The new prefix is tested first: `server` is also a prefix of `server-eu`.
+    """
+    if name == new_user or name.startswith(f"{new_user}-"):
+        return name
+    if name == old_user:
+        return f"{new_user}-{region}" if region else new_user
+    if name.startswith(f"{old_user}-"):
+        return new_user + name[len(old_user):]
+    return None
 
 
 def _read_region(cx: Context, target_region: str | None) -> str:
@@ -2100,8 +2136,9 @@ def migrate_namespace(
 
     By default, migrates from the legacy "server" user to the current
     stack_name. Use --from/--to for custom renames (e.g. after changing
-    stack_name). Safe to run multiple times -- skips resources that
-    already match the target.
+    stack_name). Only the `<from>` prefix of a node name changes; a node
+    with another name is not renamed. Safe to run multiple times -- skips
+    resources that already match the target.
 
     Examples:
 
@@ -2117,6 +2154,16 @@ def migrate_namespace(
     resolved_region = _read_region(cx, region)
     old_user = from_user or "server"
     new_user = to_user or stack_name
+
+    # Both names go into a root shell on the control host.
+    if not to_user and not _USERNAME_RE.match(new_user):
+        con.error(
+            f"stack_name {new_user!r} in group_vars/all/main.yml cannot be a Headscale user name: "
+            "only alphanumeric, hyphens, and underscores allowed. Pass a name with --to."
+        )
+        raise typer.Exit(1)
+    _validate_username(old_user)
+    _validate_username(new_user)
 
     if old_user == new_user:
         con.error(f"Source and target user are the same: '{old_user}'")
@@ -2169,21 +2216,30 @@ def migrate_namespace(
     node_actions: list[tuple[dict, str, str]] = []  # (node, action, target_name)
     for node in vps_nodes:
         current_name = node.get("given_name") or node.get("name", "")
-        # Extract region from current name (format: {prefix}-{region})
-        if "-" in current_name:
-            node_region = current_name.rsplit("-", 1)[1]
-        else:
-            node_region = resolved_region or ""
-        target_name = f"{new_user}-{node_region}" if node_region else new_user
-        # Same gate as `nodes rename`: a name we are about to SET is
-        # interpolated into a root shell by gateway_backend.rename_node. The
-        # region half comes from an existing node's given_name, so it is not
-        # operator-typed at this point. Consistency, not a known hole.
-        _validate_node_name(target_name)
-        if current_name != target_name:
-            node_actions.append((node, "rename", target_name))
-        else:
+        target_name = _namespaced_node_name(current_name, old_user, new_user, resolved_region)
+        if target_name is None:
+            node_actions.append((node, "foreign", current_name))
+        elif target_name == current_name:
             node_actions.append((node, "skip", target_name))
+        else:
+            # Same gate as `nodes rename`: a name we are about to SET goes into
+            # a root shell in gateway_backend.rename_node.
+            _validate_node_name(target_name)
+            node_actions.append((node, "rename", target_name))
+
+    # A node name is unique in the tailnet. Stop before the first change when two
+    # nodes would get one name, also when the other node belongs to another user.
+    renamed = {id(node): target for node, action, target in node_actions if action == "rename"}
+    final_names = [
+        renamed.get(id(n)) or n.get("given_name") or n.get("name", "") for n in nodes_data
+    ]
+    clashes = sorted({target for target in renamed.values() if final_names.count(target) > 1})
+    if clashes:
+        con.error(
+            f"More than one node would be named {', '.join(clashes)}. Nothing was changed. "
+            "Rename one of them first with 'bay gateway rename-node'."
+        )
+        raise typer.Exit(1)
 
     # Print plan
     con.header("Gateway Namespace Migration" + (" (dry-run)" if dry_run else ""))
@@ -2209,6 +2265,11 @@ def migrate_namespace(
         if action == "rename":
             con.console.print(f"  Node:  [bold]{current_name}[/bold] -> [bold]{target_name}[/bold]")
             nothing_to_do = False
+        elif action == "foreign":
+            con.console.print(
+                f"  Node:  [dim]'{current_name}' not renamed -- its name does not start with "
+                f"'{old_user}'[/dim]"
+            )
         else:
             con.console.print(f"  Node:  [dim]'{current_name}' already matches target -- nothing to do[/dim]")
 

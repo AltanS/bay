@@ -340,6 +340,12 @@ class TestCliNonzeroExit:
     fails, so `bay deploy` (which calls it post-deploy) surfaces
     user-visible outages loud."""
 
+    @pytest.fixture(autouse=True)
+    def _any_env(self):
+        """The fleet here is made up: it has no hosts/testing to check."""
+        with patch("bay_cli.commands.healthcheck._validate_env"):
+            yield
+
     def test_healthcheck_nonzero_on_failure(self):
         import typer.testing
 
@@ -532,6 +538,12 @@ class TestHealthcheckPathWiring:
 class TestOutputProbedUrl:
     """Verify the rich console + JSON output surfaces the probed URL when
     `healthcheck_path` is set, and falls back to the bare domain when not."""
+
+    @pytest.fixture(autouse=True)
+    def _any_env(self):
+        """The fleet here is made up: it has no hosts/testing to check."""
+        with patch("bay_cli.commands.healthcheck._validate_env"):
+            yield
 
     @staticmethod
     def _run_cli(results: list[CheckResult], json_mode: bool = False):
@@ -1067,6 +1079,12 @@ class TestReadinessNoteRendering:
     """A 90s window is wide enough to absorb a cold start silently. The
     console prints what it absorbed so a service creeping toward the ceiling
     stays visible instead of reading as instantly-green."""
+
+    @pytest.fixture(autouse=True)
+    def _any_env(self):
+        """The fleet here is made up: it has no hosts/testing to check."""
+        with patch("bay_cli.commands.healthcheck._validate_env"):
+            yield
 
     def test_note_omitted_for_first_attempt_pass(self):
         r = CheckResult(

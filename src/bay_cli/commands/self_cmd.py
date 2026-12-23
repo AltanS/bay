@@ -37,7 +37,9 @@ def _update_help() -> str:
         "Move this machine to the newest Bay release, or to the tag given by --to.\n\n"
         "Fetches the tags, checks out the target tag, syncs the Python and Ansible\n"
         "dependencies, installs the CLI again (`uv tool install --editable`), and\n"
-        "prints the old and the new version. Refuses when the checkout has edits.\n\n"
+        "prints the old and the new version. Refuses when the checkout has edits.\n"
+        "At the target tag already, it still syncs and installs, so a failed update\n"
+        "can be run again.\n\n"
         "Examples:\n\n"
         "    bay self update\n\n"
         f"    bay self update --to {tag}"
@@ -114,14 +116,14 @@ def update(
             raise BayError("the Bay checkout has no tags")
         target = latest
 
-    if old == target:
-        console.success(f"Already at {target}")
-        return
-
-    runner.run(
-        ["git", "-C", str(root), "-c", "advice.detachedHead=false", "checkout", "--quiet", target],
-        message=f"Checking out {target}...",
-    )
+    # Only the checkout is skipped at the target. The steps below run again, so
+    # an update whose dependency sync failed is repaired by the next run.
+    if old != target:
+        runner.run(
+            ["git", "-C", str(root), "-c", "advice.detachedHead=false", "checkout", "--quiet",
+             target],
+            message=f"Checking out {target}...",
+        )
     ansible.sync_deps(root)
     _install_tool(root)
 
@@ -130,7 +132,10 @@ def update(
     if console.is_json_mode():
         console.emit_result({"old": old, "new": new, "skills": skills}, command="self update")
         return
-    console.success(f"Updated Bay: {old} -> {new}")
+    if old == target:
+        console.success(f"Already at {target}, dependencies checked")
+    else:
+        console.success(f"Updated Bay: {old} -> {new}")
     for line in skills:
         detail = f" ({line['detail']})" if line.get("detail") and line["result"] != "written" else ""
         typer.echo(f"skill {line['result']}: {line['harness']} {line['path']}{detail}")

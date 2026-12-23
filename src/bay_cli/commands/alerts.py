@@ -47,6 +47,19 @@ app = typer.Typer(help="Inspect and configure Bay's alert surface.", no_args_is_
 
 _LEVELS = ("debug", "info", "warn", "critical")
 
+#: Alerts that Ansible sends from the control node (alert_channel/tasks/send_alert.yml).
+#: That sender reads ``alerts_disabled`` only, not the mute file on the host, so a
+#: timed mute does not stop them.
+_CONTROL_NODE_IDS = frozenset(
+    {
+        "backup.restore_test_failed",
+        "deploy.complete",
+        "deploy.failed",
+        "restore.completed",
+        "restore.failed",
+    }
+)
+
 
 # ── Registry access ──────────────────────────────────────────────────────
 
@@ -109,8 +122,15 @@ def _load_config(cx: Context) -> dict[str, Any]:
     path = _config_path(cx)
     if not path.is_file():
         return {}
-    with path.open() as handle:
-        data = _yaml().load(handle)
+    text = path.read_text()
+    if text.lstrip().startswith("$ANSIBLE_VAULT"):
+        # Read as YAML it looks empty, and the next write would replace it.
+        raise BayError.config(
+            f"{path} is encrypted, so Bay cannot read or change it",
+            hint="Decrypt it, and keep the secret values in secrets.yml. alerts.yml only "
+            "names them.",
+        )
+    data = _yaml().load(text)
     return data if isinstance(data, dict) else {}
 
 
@@ -127,8 +147,35 @@ def _recipients(config: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _disabled(config: dict[str, Any]) -> list[str]:
+    """alerts_disabled: the permanent mutes. A deploy bakes them in; they never expire."""
     value = config.get("alerts_disabled") or []
     return list(value) if isinstance(value, list) else []
+
+
+def _timed(config: dict[str, Any]) -> tuple[list[str], int]:
+    """``(alert_policy_mute, alert_policy_mute_until)``: the timed mutes and their one expiry."""
+    value = config.get("alert_policy_mute") or []
+    until = config.get("alert_policy_mute_until") or 0
+    try:
+        when = int(until)
+    except (TypeError, ValueError):
+        raise BayError.config(
+            f"alert_policy_mute_until is not a number of seconds: {until!r}",
+            hint="Correct it in group_vars/all/alerts.yml.",
+        ) from None
+    return (list(value) if isinstance(value, list) else []), when
+
+
+def _timed_now(config: dict[str, Any]) -> tuple[set[str], int]:
+    """The timed mutes that work right now (without the control-node alerts), and the expiry."""
+    ids, until = _timed(config)
+    if until <= int(time.time()):
+        return set(), until
+    return set(ids) - _CONTROL_NODE_IDS, until
+
+
+def _when(epoch: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(epoch)).strip()
 
 
 def _enabled(config: dict[str, Any]) -> list[str]:
@@ -160,12 +207,19 @@ def list_alerts(
     level: str = typer.Option(None, "--level", help="Only alerts at or above this level."),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output."),
 ) -> None:
-    """Show every alert with its effective per-recipient state."""
+    """Show every alert with its effective per-recipient state.
+
+    `muted` is a permanent mute (alerts_disabled). `muted (timed)` is a mute
+    of `disable --for` that has not expired. In JSON both have the state
+    `muted`; `mute` is `permanent` or `timed`, and `muted_until` is the
+    expiry of a timed one.
+    """
     registry = _load_registry()
     cx = context_from(ctx)
     config = _load_config(cx)
     recipients = _recipients(config)
     muted = set(_disabled(config))
+    timed, until = _timed_now(config)
     forced = set(_enabled(config))
     resolver = _alert_module()
 
@@ -185,7 +239,8 @@ def list_alerts(
         alert_level = entry.get("level", "info")
         if level and _level_rank(alert_level) < _level_rank(level):
             continue
-        if alert_id in muted:
+        mute = "permanent" if alert_id in muted else "timed" if alert_id in timed else None
+        if mute:
             delivered_to: list[str] = []
             state = "muted"
         else:
@@ -206,6 +261,8 @@ def list_alerts(
                 "id": alert_id,
                 "level": alert_level,
                 "state": state,
+                "mute": mute,
+                "muted_until": until if mute == "timed" else None,
                 "recipients": delivered_to,
                 "summary": entry.get("summary", ""),
             }
@@ -225,9 +282,10 @@ def list_alerts(
         )
     for row in rows:
         target = ", ".join(row["recipients"]) if row["recipients"] else "—"
-        console.info(
-            f"{row['id']:<38} {row['level']:<9} {row['state']:<13} {target}"
-        )
+        shown = "muted (timed)" if row["mute"] == "timed" else row["state"]
+        console.info(f"{row['id']:<38} {row['level']:<9} {shown:<13} {target}")
+    if timed:
+        console.info(f"The timed mutes end at {_when(until)}.")
 
 
 # ── enable / disable ─────────────────────────────────────────────────────
@@ -266,7 +324,12 @@ def disable_alert(
         False, "--permanent", help="Mute with no expiry (discouraged)."
     ),
 ) -> None:
-    """Mute one or more alerts."""
+    """Mute one or more alerts.
+
+    --for writes a timed mute (alert_policy_mute), which ends by itself. All
+    timed mutes share one expiry: the later one wins, and the command prints
+    it. --permanent writes alerts_disabled, which never ends.
+    """
     registry = _load_registry()
     cx = context_from(ctx)
     config = _load_config(cx)
@@ -279,23 +342,55 @@ def disable_alert(
             "a mute set during an incident and forgotten looks exactly like a "
             "broken emitter."
         )
+    if for_ and permanent:
+        raise BayError("Pass --for or --permanent, not both.")
 
     disabled = _disabled(config)
-    for alert_id in matched:
-        if alert_id not in disabled:
-            disabled.append(alert_id)
-    config["alerts_disabled"] = sorted(disabled)
-
     if for_:
-        config["alert_policy_mute"] = sorted(disabled)
-        config["alert_policy_mute_until"] = int(time.time()) + _parse_duration(for_)
-    elif permanent:
+        now = int(time.time())
+        wanted = now + _parse_duration(for_)
+        timed, until = _timed(config)
+        if until <= now:
+            timed = []  # that window is over: a new one must not revive its IDs
+        # One expiry serves all IDs. An empty list has no window to keep.
+        end = max(until, wanted) if timed else wanted
+        config["alert_policy_mute"] = sorted(set(timed) | set(matched))
+        config["alert_policy_mute_until"] = end
+        _save_config(cx, config)
+        console.success(
+            f"Muted {len(matched)} alert(s) until {_when(end)}: {', '.join(matched)}"
+        )
+        others = sorted(set(timed) - set(matched))
+        if timed and end > wanted:
+            console.warning(
+                "All timed mutes share one expiry. The present one is later than --for "
+                f"{for_}, so it stays."
+            )
+        elif others and end > until:
+            console.warning(
+                f"All timed mutes share one expiry, so these are now muted longer too: "
+                f"{', '.join(others)}"
+            )
+        always = [a for a in matched if a in disabled]
+        if always:
+            console.warning(
+                f"Also muted permanently, so the expiry does not end it: {', '.join(always)}. "
+                "Run `bay alerts enable <id>` first for a timed mute only."
+            )
+        control = [a for a in matched if a in _CONTROL_NODE_IDS and a not in disabled]
+        if control:
+            console.warning(
+                f"A timed mute does not stop {', '.join(control)}: Ansible sends it from the "
+                "control node, which reads alerts_disabled only. Use --permanent, then "
+                "`bay alerts enable <id>`."
+            )
+    else:
+        config["alerts_disabled"] = sorted(set(disabled) | set(matched))
         console.warning(
             "Permanent mute: this alert will never fire again until re-enabled."
         )
-
-    _save_config(cx, config)
-    console.success(f"Muted {len(matched)} alert(s): {', '.join(matched)}")
+        _save_config(cx, config)
+        console.success(f"Muted {len(matched)} alert(s): {', '.join(matched)}")
     _apply_hint()
 
 
@@ -304,18 +399,19 @@ def enable_alert(
     ctx: typer.Context,
     pattern: str = typer.Argument(..., help="Alert ID or glob, e.g. 'log.*'."),
 ) -> None:
-    """Un-mute one or more alerts."""
+    """Un-mute one or more alerts, timed and permanent."""
     registry = _load_registry()
     cx = context_from(ctx)
     config = _load_config(cx)
     matched = set(_match_ids(registry, pattern))
 
-    disabled = [a for a in _disabled(config) if a not in matched]
-    config["alerts_disabled"] = sorted(disabled)
+    if "alerts_disabled" in config:
+        config["alerts_disabled"] = sorted(a for a in _disabled(config) if a not in matched)
     if "alert_policy_mute" in config:
-        config["alert_policy_mute"] = sorted(
-            a for a in config.get("alert_policy_mute") or [] if a not in matched
-        )
+        left = sorted(a for a in _timed(config)[0] if a not in matched)
+        config["alert_policy_mute"] = left
+        if not left:
+            config["alert_policy_mute_until"] = 0
 
     _save_config(cx, config)
     console.success(f"Un-muted {len(matched)} alert(s): {', '.join(sorted(matched))}")
@@ -363,30 +459,36 @@ def doctor(ctx: typer.Context) -> None:
                 f"({entry.get('min_level', 'info')}) — this recipient is dead config"
             )
 
-    # Active mutes, with age and remaining TTL. A forgotten mute is GH#33 with
-    # extra steps, so it must be visible rather than merely stored.
-    until = int(config.get("alert_policy_mute_until") or 0)
-    mutes = _disabled(config)
-    if mutes:
-        now = int(time.time())
-        if until and until > now:
-            remaining = until - now
+    # Mutes, with the remaining TTL of the timed ones. A forgotten mute is GH#33
+    # with extra steps, so it must be visible rather than merely stored.
+    # The two lists are apart: the expiry never ends an ID in alerts_disabled.
+    permanent = _disabled(config)
+    timed, until = _timed(config)
+    if timed:
+        remaining = until - int(time.time())
+        if remaining > 0:
             console.warning(
-                f"{len(mutes)} active mute(s), expiring in {remaining // 3600}h "
-                f"{(remaining % 3600) // 60}m: {', '.join(mutes)}"
-            )
-        elif until and until <= now:
-            console.info(
-                f"{len(mutes)} mute(s) listed but expired — they are inert. "
-                f"Run `bay alerts enable '*'` to clear the list."
+                f"{len(timed)} timed mute(s), expiring in {remaining // 3600}h "
+                f"{(remaining % 3600) // 60}m: {', '.join(timed)}"
             )
         else:
+            console.info(
+                f"{len(timed)} timed mute(s) expired, they are inert: {', '.join(timed)}"
+            )
+    if permanent:
+        problems.append(
+            f"{len(permanent)} PERMANENT mute(s) with no expiry: {', '.join(permanent)}"
+        )
+    # An older Bay wrote the IDs of `disable --for` into both lists.
+    for alert_id in permanent:
+        if alert_id in timed:
             problems.append(
-                f"{len(mutes)} PERMANENT mute(s) with no expiry: {', '.join(mutes)}"
+                f"{alert_id} has a timed mute, but it is in alerts_disabled too, so it stays "
+                f"muted after the expiry. Run `bay alerts enable {alert_id}`"
             )
 
-    # Unknown IDs in the mute list.
-    for alert_id in mutes:
+    # Unknown IDs in the mute lists.
+    for alert_id in sorted({*permanent, *timed}):
         if alert_id not in registry:
             problems.append(f"Muted alert {alert_id!r} is not in the registry")
 
@@ -423,7 +525,7 @@ def test_alert(
 
     cx = context_from(ctx)
     config = _load_config(cx)
-    muted = set(_disabled(config))
+    muted = set(_disabled(config)) | _timed_now(config)[0]
     forced = set(_enabled(config))
     resolver = _alert_module()
 

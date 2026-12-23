@@ -14,7 +14,8 @@ A remove is a plan like any other (``docs/plan.md``, "bay remove"):
    and deployed. The reconciler removes every container that is no longer in
    the compiled file. Then the receipt is read. Only when it confirms that
    the containers are gone is the env record deleted from the lock; when no
-   env is left, ``projects/<name>/`` is removed from the fleet with
+   env is left (in the lock, and in bay.toml at the pin), ``projects/<name>/``
+   is removed from the fleet with
    ``git rm``. Otherwise the env record stays with ``result: failed`` and the
    command exits 1: run ``bay remove`` again.
 
@@ -200,6 +201,14 @@ def _project_docs(proj: planmod.ProjectRef) -> list[dict[str, Any]]:
         if doc:
             docs.append(doc)
     return docs
+
+
+def _declared_envs(proj: planmod.ProjectRef, commit: str | None) -> set[str] | None:
+    """The ``[deploy.*]`` tables of bay.toml at ``commit``. None: it cannot be read."""
+    doc = planmod.doc_at(proj, commit)
+    if doc is None:
+        return None
+    return {str(e) for e in doc.get("deploy") or {}}
 
 
 def _active(entries: list[dict[str, Any]], names: set[str]) -> set[str]:
@@ -572,11 +581,6 @@ def make_remove_plan(
                     cx, box_envs, services_file, checker, steps, name, all_names, blockers, notes,
                     comp.owners,
                 )
-    if state.is_git and planmod.tailnet_step(cx, fleet_doc) is not None:
-        blockers.append(
-            "the tailnet allowlist in bay.fleet.toml changed since the last fleet commit; "
-            "apply it with bay up first"
-        )
     if not box_check:
         notes.append(
             "the steps come from the compiled files and the receipt alone; "
@@ -853,6 +857,9 @@ def _apply_remove(
                     **fleetsync.claim_fields(),
                 }
             )
+            applymod.set_claimed_boxes(
+                record, applymod._env_boxes(cx, str(row["box_env"])) if row["box_env"] else []
+            )
             envs[row["env"]] = record
         lockfile.write(proj.lock_file, lock)
 
@@ -953,9 +960,26 @@ def _apply_remove(
     removed_files: list[str] = []
     receipt_commit = fleet_commit
     folder = f"{PROJECTS_DIR}/{name}"
-    remaining = sorted(set(lock.get("envs") or {}) - set(confirmed))
+    # The envs that stay: those of the lock, and those bay.toml declares at the pin. A
+    # deploy of the whole box env can start an env that has no lock record yet, and
+    # without the folder the next bay up removes its containers.
+    declared = set() if whole else _declared_envs(proj, rm.get("commit") or lock.get("commit"))
+    remaining = sorted((set(lock.get("envs") or {}) | (declared or set())) - set(confirmed))
+    keep_note: str | None = None
+    if not whole and not unconfirmed:
+        if declared is None:
+            keep_note = (
+                f"{folder}/ stays in the fleet: Bay cannot read {proj.toml_path} at the pinned "
+                "commit, so it cannot tell if another environment still runs. To take the "
+                f"whole project out, run bay remove {name}"
+            )
+        elif remaining and not set(lock.get("envs") or {}) - set(confirmed):
+            keep_note = (
+                f"{folder}/ stays in the fleet: {proj.toml_path} still declares "
+                f"{', '.join(remaining)}. To take the whole project out, run bay remove {name}"
+            )
     try:
-        if not unconfirmed and (whole or not remaining):
+        if not unconfirmed and (whole or not (remaining or keep_note)):
             removed_files = gitrepo.tracked_files(cx.fleet_root, folder)
             if removed_files:
                 receipt_commit = gitrepo.remove_and_commit(
@@ -997,6 +1021,8 @@ def _apply_remove(
     notes = planmod.repair_notes(plan) + [
         f"{e}: not confirmed: {why}" for e, why in sorted(unconfirmed.items())
     ]
+    if keep_note:
+        notes.append(keep_note)
     if unconfirmed:
         notes.append(
             f"the lock keeps {', '.join(sorted(unconfirmed))} with result failed; "

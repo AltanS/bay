@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from bay_cli.errors import BayError
+
+# The header line of a host that ran the command: "box-1 | CHANGED | rc=0 >>".
+# Only a whole line counts: "rc=0" can also be part of the command output.
+_RAN_HEADER_RE = re.compile(r"^\S+ \| (?:SUCCESS|CHANGED) \| rc=0 >>[ \t\r]*$", re.MULTILINE)
 
 
 class LocalHeadscaleBackend:
@@ -18,8 +24,16 @@ class LocalHeadscaleBackend:
         self._limit = limit
 
     def _exec(self, cmd: str, *, message: str = "", check: bool = True) -> str:
-        """Run a docker exec command and return extracted output."""
-        from bay_cli.commands.gateway import _extract_output_from_ansible, _run_on_host
+        """Run a docker exec command and return extracted output.
+
+        Ansible exits 0 when its pattern or limit matches no host. That is an
+        error here, else a key that nobody expired would count as expired.
+        """
+        from bay_cli.commands.gateway import (
+            _extract_output_from_ansible,
+            _run_on_host,
+            _strip_ansi,
+        )
 
         result = _run_on_host(
             self._env,
@@ -29,6 +43,12 @@ class LocalHeadscaleBackend:
             limit=self._limit,
             check=check,
         )
+        if check and not _RAN_HEADER_RE.search(_strip_ansi(result.stdout or "")):
+            where = f"'{self._env}'" + (f" (limit {self._limit})" if self._limit else "")
+            raise BayError.remote(
+                f"The headscale command ran on no host of {where}, so nothing was read or changed",
+                hint="Check --env and --region against the files in hosts/.",
+            )
         return _extract_output_from_ansible(result.stdout or "")
 
     def _exec_json(self, cmd: str, *, message: str = "") -> list[dict]:
@@ -45,6 +65,9 @@ class LocalHeadscaleBackend:
         return self._exec_json(cmd, message="Fetching users...")
 
     def create_user(self, name: str) -> None:
+        from bay_cli.commands.gateway import _validate_username
+
+        _validate_username(name)
         cmd = f"docker exec headscale headscale users create {name}"
         self._exec(cmd, message=f"Creating user {name}...")
 
@@ -58,6 +81,10 @@ class LocalHeadscaleBackend:
         raise _user_not_found(name)
 
     def rename_user(self, old_name: str, new_name: str) -> None:
+        from bay_cli.commands.gateway import _validate_username
+
+        _validate_username(old_name)
+        _validate_username(new_name)
         user_id = self.get_user_id(old_name)
         cmd = f"docker exec headscale headscale users rename --identifier {user_id} --new-name {new_name}"
         self._exec(cmd, message="Renaming user...")
@@ -131,7 +158,13 @@ class LocalHeadscaleBackend:
         return self._exec_json(cmd, message="Fetching routes...")
 
     def approve_routes(self, node_id: int, routes_csv: str) -> None:
-        cmd = f"docker exec headscale headscale nodes approve-routes -i {node_id} -r {routes_csv}"
+        """Set the approved routes of a node. An empty list removes them all.
+
+        shlex.quote gives `-r ''` for the empty list. Headscale reads that as
+        "remove all approved routes"; `-r` with no value is an error.
+        """
+        routes = shlex.quote(routes_csv)
+        cmd = f"docker exec headscale headscale nodes approve-routes -i {node_id} -r {routes}"
         self._exec(cmd, message="Updating routes...")
 
 

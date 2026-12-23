@@ -562,15 +562,15 @@ class Deploys:
     def live(self, check: str, **arguments: Any) -> dict[str, Any]:
         return self.run(check_only=False, check_operation_id=check, **arguments)
 
-    def cache(self, choice: bool | None) -> None:
+    def cache(self, choice: bool | None, env: str = "production") -> None:
         """What the real ``bay deploy`` leaves behind when it chooses."""
         folder = cache_dir_for(self.fleet)
         if choice is None:
-            ops._invalidate_rig_cache(folder)
+            ops._invalidate_rig_cache(folder, env=env)
             return
         version = read_installed_version(package_root()) or "unknown"
         ref = ops._consumer_ref(self.fleet)
-        ops._write_rig_cache(folder, choice, version=version, consumer_ref=ref)
+        ops._write_rig_cache(folder, choice, version=version, consumer_ref=ref, env=env)
 
     @property
     def calls(self) -> list[list[str]]:

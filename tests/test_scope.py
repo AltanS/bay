@@ -343,7 +343,8 @@ def test_the_playbook_argv_has_a_limit_exactly_when_scoped(
         monkeypatch, world, {"hosts": ["192.0.2.12"], "boxes": ["box-1"]}
     )
     assert _no_report_dir(limited) == _no_report_dir(whole) + scopemod.limit_args(["192.0.2.12"])
-    assert health["groups"] == set()  # box-1 has no group in the one-box fleet
+    # box-1 has no group in the one-box fleet, so its env is its region.
+    assert health["groups"] == {"production"}
 
 
 def test_the_box_check_and_the_receipt_read_take_the_hosts(

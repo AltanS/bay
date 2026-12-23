@@ -17,6 +17,9 @@ What a service needs (``services.yml``, services and accessories alike):
   A plain value, or a reference to a non-``secrets`` variable, is not a
   vault name and is not checked.
 
+Only the entries of the env count: an entry with ``regions`` needs its
+secrets only in an env that has one of those groups (:func:`env_groups`).
+
 What the fleet holds: the keys of the ``secrets:`` mapping in
 ``group_vars/<env>/secrets.yml`` (or the file's top-level keys when it has no
 ``secrets:`` mapping, the same reading ``bay validate`` uses). When the env
@@ -27,6 +30,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,6 +147,155 @@ def _load_services(cx: Context) -> tuple[dict[str, Any], dict[str, Any]]:
     return dict(data.get("services") or {}), dict(data.get("accessories") or {})
 
 
+# ── Which entries belong to an env ──────────────────────────────────────
+
+
+def read_inventory(path: Path) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """``({group: [hosts]}, {group: [child groups]})`` of one INI inventory file.
+
+    Every section name is a key of one of the two maps, also when it is empty.
+    """
+    hosts: dict[str, list[str]] = {}
+    children: dict[str, list[str]] = {}
+    name = kind = ""
+    for raw in path.read_text(errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            name, _, kind = line[1:-1].strip().partition(":")
+            if kind == "children":
+                children.setdefault(name, [])
+            elif not kind:
+                hosts.setdefault(name, [])
+            continue
+        if kind == "children":
+            children[name].append(line.split()[0])
+        elif name and not kind:
+            hosts[name].append(line.split()[0])
+    return hosts, children
+
+
+def inventory_for(root: Path, env: str) -> Path | None:
+    """``hosts/<env>``, else the first inventory file that has a group ``env``."""
+    hosts_dir = root / "hosts"
+    if (hosts_dir / env).is_file():
+        return hosts_dir / env
+    if not hosts_dir.is_dir():
+        return None
+    for path in sorted(hosts_dir.iterdir()):
+        if not path.is_file():
+            continue
+        hosts, children = read_inventory(path)
+        if env in hosts or env in children or any(env in kids for kids in children.values()):
+            return path
+    return None
+
+
+def child_groups(root: Path, env: str) -> list[str]:
+    """The groups listed under ``[<env>:children]``: the regions of the env."""
+    path = inventory_for(root, env)
+    if path is None:
+        return []
+    return list(dict.fromkeys(read_inventory(path)[1].get(env, [])))
+
+
+def group_tree(children: Mapping[str, list[str]], group: str) -> list[str]:
+    """``group`` and every group below it."""
+    found = [group]
+    for name in found:
+        found.extend(c for c in children.get(name, []) if c not in found)
+    return found
+
+
+def _parent_groups(children: Mapping[str, list[str]], group: str) -> list[str]:
+    """Every group above ``group``, the top one first."""
+    found: list[str] = []
+    frontier = [group]
+    for name in frontier:
+        for parent, kids in children.items():
+            if name in kids and parent not in frontier:
+                frontier.append(parent)
+                found.insert(0, parent)
+    return found
+
+
+def _box_groups(root: Path, env: str) -> list[str | None]:
+    """The ``group`` of each box of ``bay.fleet.toml`` with this ``env``."""
+    from bay_cli.fleet import FLEET_FILE
+
+    try:
+        doc = tomllib.loads((root / FLEET_FILE).read_text())
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return []
+    boxes = doc.get("boxes")
+    if not isinstance(boxes, Mapping):
+        return []
+    return [
+        str(box["group"]) if box.get("group") else None
+        for box in boxes.values()
+        if isinstance(box, Mapping) and box.get("env") == env
+    ]
+
+
+def env_groups(root: Path, env: str) -> set[str] | None:
+    """Every Ansible group that a host of ``env`` is in, plus ``env`` itself.
+
+    From the inventory and from the box groups of ``bay.fleet.toml``. None when
+    neither says anything about ``env``: the caller then keeps every entry.
+    """
+    boxes = _box_groups(root, env)
+    path = inventory_for(root, env)
+    if path is None and not boxes:
+        return None
+    groups = {env, *(g for g in boxes if g)}
+    if path is not None:
+        hosts, children = read_inventory(path)
+        below = group_tree(children, env)
+        members = {h for g in below for h in hosts.get(g, [])}
+        if env not in hosts and env not in children:
+            # hosts/<env> without a group of that name: the file is the env.
+            members = {h for names in hosts.values() for h in names}
+        groups.update(below)
+        groups.update(_parent_groups(children, env))
+        for name in {*hosts, *children}:
+            if members & {h for g in group_tree(children, name) for h in hosts.get(g, [])}:
+                groups.add(name)
+    groups.discard("all")
+    return groups
+
+
+def env_chains(root: Path, env: str) -> list[list[str]]:
+    """The ``group_vars`` layers of ``env`` in Ansible order, one list per box group.
+
+    ``all``, then the groups above ``env``, then ``env``, then the box group.
+    A later layer replaces a key of an earlier one.
+    """
+    path = inventory_for(root, env)
+    parents = _parent_groups(read_inventory(path)[1], env) if path is not None else []
+    base = list(dict.fromkeys(["all", *parents, env]))
+    boxes: list[str | None] = _box_groups(root, env) or list(child_groups(root, env))
+    leaves = dict.fromkeys(g for g in boxes if g and g not in base)
+    chains = [[*base, leaf] for leaf in leaves]
+    if not chains or any(g is None or g in base for g in boxes):
+        chains.append(base)
+    return chains
+
+
+def entries_for_groups(
+    entries: Mapping[str, Any] | None, groups: set[str] | None
+) -> dict[str, Any]:
+    """The entries that run on one of ``groups``. No ``regions`` means every env."""
+    if groups is None:
+        return dict(entries or {})
+    return {
+        name: entry
+        for name, entry in (entries or {}).items()
+        if not (isinstance(entry, Mapping) and entry.get("regions"))
+        or groups & {str(r) for r in entry["regions"]}
+    }
+
+
 # ── What the vault holds ────────────────────────────────────────────────
 
 
@@ -221,14 +374,17 @@ def compare(required: Mapping[str, list[str]], held: set[str]) -> list[MissingSe
 
 
 def missing_secrets(cx: Context, env: str, *, held: set[str] | None = None) -> list[MissingSecret]:
-    """Every secret name the fleet's services need that ``env``'s vault lacks.
+    """Every secret name the services of ``env`` need that its vault lacks.
 
     ``held`` skips the decryption when the caller already has the names (for
     example ``bay validate``, which decrypts every vault file once). Raises
     :class:`SecretsUncheckable` when the vault cannot be read.
     """
     services, accessories = _load_services(cx)
-    required = required_secrets(services, accessories)
+    groups = env_groups(cx.fleet_root, env)
+    required = required_secrets(
+        entries_for_groups(services, groups), entries_for_groups(accessories, groups)
+    )
     if not required:
         return []
     if held is None:

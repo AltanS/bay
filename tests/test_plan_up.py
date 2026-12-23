@@ -3918,6 +3918,7 @@ def test_move_stops_before_old_box_when_new_box_deploy_fails(
     edge.mkdir()
     shutil.copy2(world["fleet"] / "group_vars" / "production" / "secrets.yml", edge)
     commit_all(world["fleet"], "two box envs")
+    _recompile(world, "compile two box envs")  # the entries name their box env now
     edit_app(world, 'needs = ["postgres"]\n', "")
     edit_app(world, VOLUME_MOUNT, "")
     do_up(world)
@@ -4202,12 +4203,14 @@ def test_branch_mode_up_never_moves_code_backwards(
     assert plan["code"] == {"keep": ["webapp"]}
     assert any(n.startswith("webapp runs code newer than") for n in up["notes"])
 
-    # Pin mode is not affected: code follows the pin, backwards included.
+    # Pin mode: code follows the pin, backwards included, but only with an approval.
     edit_app(world, "[deploy.production]\n", '[deploy.production]\ntrack = "pin"\n')
     pin = git(world["app"], "rev-parse", "HEAD")
     later = _push_code(world, "v3")
     _stamp(box, "webapp", later)
-    assert do_up(world, at=pin)["result"] == "ok"
+    with pytest.raises(applymod.Refused, match="no approval"):
+        do_up(world, at=pin)
+    assert do_up(world, at=pin, force=True, reason="back to the pin")["result"] == "ok"
     assert seen[-1] == {"webapp": {"commit": pin, "strict": True}}
 
 
@@ -6419,6 +6422,7 @@ def test_a_claim_on_the_old_box_env_of_a_move_blocks(
     edge.mkdir()
     shutil.copy2(world["fleet"] / "group_vars" / "production" / "secrets.yml", edge)
     commit_all(world["fleet"], "two box envs")
+    _recompile(world, "compile two box envs")  # the entries name their box env now
     edit_app(world, 'needs = ["postgres"]\n', "")
     edit_app(world, VOLUME_MOUNT, "")
     do_up(world)

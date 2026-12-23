@@ -25,8 +25,9 @@ class HostEntry:
         return self.variables.get("ansible_host", self.name)
 
     def to_line(self) -> str:
+        """The line of a NEW host. A host that was read keeps its original text."""
         if self.variables:
-            vars_str = " ".join(f"{k}={v}" for k, v in self.variables.items())
+            vars_str = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in self.variables.items())
             return f"{self.name} {vars_str}"
         return self.name
 
@@ -39,10 +40,11 @@ _LINE_RE = re.compile(r"^\[([^\]]+)\]\s*$")
 class _Line:
     """A single line in the inventory file."""
 
-    kind: str  # "group", "children", "host", "comment", "blank"
-    raw: str  # original text (for comments/blanks)
-    group: str = ""  # group name (for group/children lines)
+    kind: str  # "group", "children", "child", "host", "comment", "blank"
+    raw: str  # the text that is written back, for every kind
+    group: str = ""  # group name (for group/children lines; the parent for a child line)
     host: HostEntry | None = None  # parsed host (for host lines)
+    child: str = ""  # child group name (for child lines)
 
 
 class InventoryConfig:
@@ -57,6 +59,8 @@ class InventoryConfig:
         self._original_lines: list[_Line] = []
         self._working_lines: list[_Line] = []
         self._loaded = False
+        self._newline = "\n"
+        self._final_newline = True
 
     def load(self, path: Path) -> None:
         """Parse an INI inventory file."""
@@ -64,7 +68,14 @@ class InventoryConfig:
             raise BayError(f"Inventory file not found: {path}")
 
         self._path = path
-        self._original_lines = self._parse(path.read_text())
+        with path.open(encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        # Line ends are written back as they were read. With mixed line ends the
+        # "\r" stays in the raw text of its line.
+        crlf = text.count("\r\n")
+        self._newline = "\r\n" if crlf and crlf == text.count("\n") else "\n"
+        self._final_newline = not text or text.endswith(self._newline)
+        self._original_lines = self._parse(text)
         self._working_lines = copy.deepcopy(self._original_lines)
         self._loaded = True
 
@@ -72,7 +83,11 @@ class InventoryConfig:
         lines: list[_Line] = []
         current_group = ""
 
-        for raw_line in text.splitlines():
+        raw_lines = text.split(self._newline)
+        if raw_lines[-1] == "":
+            raw_lines.pop()
+
+        for raw_line in raw_lines:
             stripped = raw_line.strip()
 
             if not stripped:
@@ -95,10 +110,17 @@ class InventoryConfig:
                     lines.append(_Line(kind="group", raw=raw_line, group=group_spec))
                 continue
 
-            # Host line (supports quoted values like ansible_ssh_common_args='-o ProxyJump=...')
-            if not current_group.endswith((":vars", ":children")):
+            if current_group.endswith(":children"):
+                child = stripped.split("#", 1)[0].strip()
+                parent = current_group[: -len(":children")]
+                lines.append(_Line(kind="child", raw=raw_line, group=parent, child=child))
+                continue
+
+            # Host line (supports quoted values like ansible_ssh_common_args='-o ProxyJump=...'
+            # and a comment at the end of the line, as Ansible does)
+            if not current_group.endswith(":vars"):
                 try:
-                    tokens = shlex.split(stripped)
+                    tokens = shlex.split(stripped, comments=True)
                 except ValueError:
                     tokens = []
                 if tokens and "=" not in tokens[0] and all("=" in t for t in tokens[1:]):
@@ -113,7 +135,7 @@ class InventoryConfig:
                     )
                     continue
 
-            # Fallback: treat as comment (or group:vars / group:children body)
+            # Fallback: treat as comment (or group:vars body)
             lines.append(_Line(kind="comment", raw=raw_line))
 
         return lines
@@ -148,19 +170,11 @@ class InventoryConfig:
         """Return parent -> [child groups] mapping."""
         self._ensure_loaded()
         result: dict[str, list[str]] = {}
-        current_parent = ""
-        in_children = False
-
         for line in self._working_lines:
             if line.kind == "children":
-                current_parent = line.group
-                result[current_parent] = []
-                in_children = True
-            elif line.kind == "group":
-                in_children = False
-            elif in_children and line.kind == "host" and line.host:
-                # In children section, "hosts" are actually child group names
-                result[current_parent].append(line.host.name)
+                result.setdefault(line.group, [])
+            elif line.kind == "child":
+                result[line.group].append(line.child)
 
         return result
 
@@ -239,19 +253,21 @@ class InventoryConfig:
         path_str = str(self._path or "inventory")
 
         diff_lines = difflib.unified_diff(
-            original.splitlines(keepends=True),
-            working.splitlines(keepends=True),
+            original.splitlines(),
+            working.splitlines(),
             fromfile=path_str,
             tofile=path_str,
+            lineterm="",
         )
-        return "".join(diff_lines)
+        return "".join(f"{line}\n" for line in diff_lines)
 
     def save(self) -> None:
         """Write the working copy back to the inventory file."""
         self._ensure_loaded()
         if self._path is None:
             raise BayError("No inventory file loaded")
-        self._path.write_text(self._render(self._working_lines))
+        with self._path.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(self._render(self._working_lines))
 
     def has_changes(self) -> bool:
         """Check if there are unsaved changes."""
@@ -282,14 +298,8 @@ class InventoryConfig:
         return last_host_idx
 
     def _render(self, lines: list[_Line]) -> str:
-        """Render lines back to text."""
-        result: list[str] = []
-        for line in lines:
-            if line.kind == "host" and line.host:
-                result.append(line.host.to_line())
-            else:
-                result.append(line.raw)
-        text = "\n".join(result)
-        if text and not text.endswith("\n"):
-            text += "\n"
-        return text
+        """Render lines back to text, byte for byte for every line nobody changed."""
+        if not lines:
+            return ""
+        text = self._newline.join(line.raw for line in lines)
+        return text + self._newline if self._final_newline else text

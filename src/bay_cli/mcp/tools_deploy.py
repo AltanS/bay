@@ -370,7 +370,7 @@ def _require_fresh(check: OperationSnapshot) -> None:
         )
 
 
-def _cached_infra_choice(fleet_dir: Path) -> bool | None:
+def _cached_infra_choice(fleet_dir: Path, env: str | None = None) -> bool | None:
     """What ``bay deploy`` would decide about the infrastructure roles without asking a box.
     None: it would ask, so the answer is open."""
     from bay_cli.commands.ops import _consumer_ref, _read_rig_cache
@@ -379,11 +379,13 @@ def _cached_infra_choice(fleet_dir: Path) -> bool | None:
 
     version = read_installed_version(package_root()) or "unknown"
     return _read_rig_cache(
-        cache_dir_for(fleet_dir), version=version, consumer_ref=_consumer_ref(fleet_dir)
+        cache_dir_for(fleet_dir), version=version, consumer_ref=_consumer_ref(fleet_dir), env=env
     )
 
 
-def _checked_infra_choice(check: OperationSnapshot, fleet_dir: Path) -> bool:
+def _checked_infra_choice(
+    check: OperationSnapshot, fleet_dir: Path, env: str | None = None
+) -> bool:
     """Whether the live run includes the infrastructure roles: as its check run did.
 
     ``bay deploy`` decides that for itself, each time. "Yes" can be passed on as ``--rig``.
@@ -396,7 +398,7 @@ def _checked_infra_choice(check: OperationSnapshot, fleet_dir: Path) -> bool:
             "infrastructure roles",
             CHECK_REQUIRED,
         )
-    if not check.infra_roles and _cached_infra_choice(fleet_dir) is not False:
+    if not check.infra_roles and _cached_infra_choice(fleet_dir, env=env) is not False:
         raise _needs_check(
             "the check run left out the infrastructure roles, and a live run could now "
             "include them",
@@ -500,7 +502,7 @@ def _deploy(args: Mapping[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if not check_only:
         check = _require_check(args.get("check_operation_id"), fleet_dir, request, ctx)
         if playbook == "deploy" and not rig and not tags:
-            rig = _checked_infra_choice(check, fleet_dir)
+            rig = _checked_infra_choice(check, fleet_dir, env=env)
         _require_no_pull(fleet_dir)
 
     # Ansible's own option, so it stands after the env, where bay hands arguments on.

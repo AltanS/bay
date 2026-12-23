@@ -346,7 +346,7 @@ def _run_reset(monkeypatch, *, keep_history=False, existing=None):
 
     cx = SimpleNamespace(framework_root=Path("/unused"), fleet_root=Path("/unused"))
     monkeypatch.setattr(build, "context_from", lambda ctx: cx)
-    monkeypatch.setattr(build, "_is_multi_region", lambda cx: False)
+    monkeypatch.setattr(build, "_is_multi_region", lambda *a: False)
     monkeypatch.setattr(build, "_read_telegram_creds", lambda cx, env: ("", ""))
     monkeypatch.setattr(build, "_fetch_single_state", lambda *a, **k: existing)
     monkeypatch.setattr(ops, "_validate_env", lambda env, root: None)
@@ -444,7 +444,7 @@ class TestStatusInvalidStateFile:
 
         cx = SimpleNamespace(framework_root=tmp_path, fleet_root=tmp_path)
         monkeypatch.setattr(build, "context_from", lambda ctx: cx)
-        monkeypatch.setattr(build, "_is_multi_region", lambda cx: False)
+        monkeypatch.setattr(build, "_is_multi_region", lambda *a: False)
         monkeypatch.setattr(ops, "_validate_env", lambda env, root: None)
         monkeypatch.setattr(ops, "_read_stack_name", lambda root: "stk")
         monkeypatch.setattr(ops, "_resolve_target_host", lambda *a, **k: None)

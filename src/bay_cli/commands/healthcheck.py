@@ -13,10 +13,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import typer
+import yaml
 
-from bay_cli import console
-from bay_cli.context import context_from
+from bay_cli import console, secrets_check
+from bay_cli.commands.ops import _validate_env
 from bay_cli.config import StackConfig
+from bay_cli.context import context_from
+from bay_cli.errors import BayError
 from bay_cli.healthcheck import (
     CheckResult,
     render_results,
@@ -46,6 +49,33 @@ def _emit_rich(env: str, consumer: str, results: list[CheckResult]) -> None:
     )
 
 
+def _region_vars(
+    cfg: StackConfig, root: Path, env: str, groups: set[str] | None
+) -> dict[str, dict[str, str]]:
+    """The domain variables of ``env``'s regions only, for templated domains."""
+    found = cfg.resolve_region_vars(env)
+    if groups is None:
+        return found
+    mine = {name: values for name, values in found.items() if name in groups}
+    if mine:
+        return mine
+    # Every region folder belongs to another env: read all, then the env.
+    merged: dict[str, str] = {}
+    for folder in ("all", env):
+        main_yml = root / "group_vars" / folder / "main.yml"
+        if not main_yml.is_file():
+            continue
+        try:
+            data = yaml.safe_load(main_yml.read_text())
+        except yaml.YAMLError:
+            continue
+        if isinstance(data, dict):
+            merged.update(
+                {k: str(v) for k, v in data.items() if type(v) in (str, int, float)}
+            )
+    return {name: merged for name in groups} if merged else {}
+
+
 def healthcheck(
     ctx: typer.Context,
     env: str = typer.Argument(..., help="Target environment (e.g. 'production', 'testing')."),
@@ -65,6 +95,9 @@ def healthcheck(
     ),
 ) -> None:
     """Hit every public service's domains and report reachability.
+
+    Only the services of the env are probed: those without `regions`, and
+    those with one of the env's groups. An unknown env or --service fails.
 
     Exit code is non-zero if any service returns 4xx/5xx, times out,
     or has a TLS error. Skipped services (VPN-only) don't count against
@@ -88,17 +121,36 @@ def healthcheck(
     # Consumer name for the header — use the root dir's folder name.
     consumer = Path(root).name
 
+    _validate_env(env, root)
+
     cfg = StackConfig(root)
     services = cfg.get_services()
-    if not services:
-        console.warning("No services defined in services.yml — nothing to check.")
+    groups = secrets_check.env_groups(root, env)
+    placed = secrets_check.entries_for_groups(services, groups)
+    if service_filter is not None and service_filter not in placed:
+        if service_filter in services:
+            raise BayError(
+                f"Service '{service_filter}' does not run on env '{env}'",
+                hint="Its `regions` hold no group of this env.",
+            )
+        available = ", ".join(sorted(placed))
+        raise BayError(
+            f"Service '{service_filter}' not found in services.yml",
+            hint=f"Services of {env}: {available}" if available else None,
+        )
+    if not placed:
+        console.warning(
+            f"No services of env '{env}' in services.yml — nothing to check."
+        )
+        if console.is_json_mode():
+            _emit_json(env, [])
         raise typer.Exit(code=0)
 
     results = run_healthcheck(
-        services,
+        placed,
         include_vpn=include_vpn,
         only=service_filter,
-        region_vars=cfg.resolve_region_vars(env),
+        region_vars=_region_vars(cfg, root, env, groups),
     )
 
     if console.is_json_mode():

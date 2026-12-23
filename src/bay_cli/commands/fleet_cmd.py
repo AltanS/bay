@@ -27,7 +27,7 @@ from bay_cli.fleet import FLEET_FILE
 
 app = typer.Typer(help="Create, clone, link and list the fleets on this machine.", no_args_is_help=True)
 
-_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 
 _FLEET_TEMPLATE = """\
 # {file}: the fleet file. You edit it by hand; `bay compile` reads it.

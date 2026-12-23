@@ -1,7 +1,8 @@
 """Unit tests for the ``server add`` CLI command.
 
 Tests cover dry-run diff, JSON output, idempotency, cross-region conflict
-detection, auto-creation of region group_vars, and single-server replacement.
+detection, the group_vars stub of an existing region, and single-server
+replacement.
 """
 
 from __future__ import annotations
@@ -171,7 +172,7 @@ class TestConflictDifferentRegion:
         assert result.exception.code.value == "CONFLICT"
 
 
-# ── 5. Auto-create group_vars for new region ─────────────────────────────
+# ── 5. group_vars stub for a region without one ─────────────────────────────
 
 
 class TestAutoCreateGroupVars:
@@ -180,9 +181,10 @@ class TestAutoCreateGroupVars:
     def test_group_vars_created_with_domain_stub(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Single-server inventory; we'll add with a new region which will
-        # cause the inventory to gain a new group section.
-        _write_inventory(tmp_path, "[production]\n1.2.3.4\n")
+        # The region is a child group already, but has no group_vars yet.
+        _write_inventory(
+            tmp_path, "[production:children]\neu-west\n\n[eu-west]\n1.2.3.4\n"
+        )
         _write_main_yml(tmp_path, domain_base="example.com")
         _patch_server_module(monkeypatch, tmp_path)
 

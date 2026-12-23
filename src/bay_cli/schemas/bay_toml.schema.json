@@ -143,8 +143,8 @@
     },
     "health": {
       "type": "string",
-      "pattern": "^(none|/.*)$",
-      "x-messages": { "pattern": "must be a path that starts with / or the word none" }
+      "pattern": "^(none|/[^\\s`]*)$",
+      "x-messages": { "pattern": "must be a path that starts with / (no space, line break or backtick) or the word none" }
     },
     "replicas": {
       "type": "integer",
@@ -242,8 +242,8 @@
     },
     "url_path": {
       "type": "string",
-      "pattern": "^/",
-      "x-messages": { "pattern": "must start with /" }
+      "pattern": "^/[A-Za-z0-9._~%+/*-]*$",
+      "x-messages": { "pattern": "must start with / and hold only letters, digits and . _ ~ % + / * -" }
     },
     "path_list": {
       "type": "array",

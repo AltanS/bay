@@ -274,12 +274,15 @@ def test_self_update_refuses_a_checkout_with_edits(checkout: tuple[Path, list[st
     assert steps == []
 
 
-def test_self_update_when_already_current_does_nothing(checkout: tuple[Path, list[str]]) -> None:
+def test_self_update_when_already_current_checks_the_dependencies(
+    checkout: tuple[Path, list[str]],
+) -> None:
+    """Only the checkout is skipped, so an update whose sync failed can be run again."""
     _, steps = checkout
     result = runner.invoke(cli.app, ["self", "update", "--to", "v1.0.0"])
     assert result.exit_code == 0
     assert "Already at v1.0.0" in result.output
-    assert steps == []
+    assert steps == ["deps framework", "install framework"]
 
 
 # ── the fleet line ──────────────────────────────────────────────────────────

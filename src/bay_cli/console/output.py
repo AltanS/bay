@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 from rich.console import Console
+from rich.markup import escape
 
 console = Console()
 
@@ -42,11 +43,16 @@ def is_yes_mode() -> bool:
 
 
 def _buffer_or_print(prefix: str, msg: str, style: str) -> None:
-    """Buffer in JSON mode, print Rich in human mode."""
+    """Buffer in JSON mode, print Rich in human mode.
+
+    ``msg`` is text, never markup: it often holds foreign text (a path, a
+    child's error), and ``[/opt/x]`` in it would raise ``MarkupError``. The
+    JSON buffer gets it as it is.
+    """
     if _json_mode:
         _message_buffer.append(f"{prefix} {msg}")
     else:
-        console.print(f"  [{style}]{prefix}[/{style}] {msg}")
+        console.print(f"  [{style}]{prefix}[/{style}] {escape(str(msg))}", emoji=False)
 
 
 def success(msg: str) -> None:
@@ -67,19 +73,20 @@ def info(msg: str) -> None:
 
 def header(msg: str) -> None:
     if not _json_mode:
-        console.print(f"\n[bold]{msg}[/bold]")
+        console.print(f"\n[bold]{escape(str(msg))}[/bold]", emoji=False)
 
 
-def emit_result(data: dict, *, command: str = "") -> None:
+def emit_result(data: dict, *, command: str = "", ok: bool = True) -> None:
     """Emit a structured result.
 
-    In JSON mode, prints ``{"ok": true, ...}`` to stdout.
+    In JSON mode, prints ``{"ok": <ok>, ...}`` to stdout. Pass ``ok=False``
+    when the command has a full result to show but exits non-zero.
     In human mode, this is a no-op (callers use Rich separately).
     """
     if not _json_mode:
         return
     result = {
-        "ok": True,
+        "ok": ok,
         "command": command,
         "data": data,
         "messages": list(_message_buffer),

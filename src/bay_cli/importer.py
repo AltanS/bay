@@ -880,12 +880,24 @@ class _Importer:
 
         services: dict[str, Any] = {}
         for m in extras:
-            lvl = self._level(plan, m, m.key, is_web=False, main_key=primary.key)
-            services[m.service] = lvl["doc"]
             adopted = lock["envs"][names[primary.env]]["adopted"]
+            lvl = self._level(
+                plan,
+                m,
+                m.key,
+                is_web=False,
+                main_key=primary.key,
+                volumes=adopted.get("volumes"),
+            )
+            services[m.service] = lvl["doc"]
             for k, v in lvl["adopted"].items():
                 if isinstance(v, dict):
-                    adopted.setdefault(k, {}).update(v)
+                    have = adopted.setdefault(k, {})
+                    for name, value in v.items():
+                        if have.setdefault(name, value) != value:
+                            self.flags.append(
+                                f"{m.key}: {k}.{name} {value} differs from {have[name]}"
+                            )
                 elif k not in adopted:
                     adopted[k] = v
                 elif adopted[k] != v:
@@ -938,8 +950,13 @@ class _Importer:
         is_web: bool,
         main_key: str | None = None,
         injected: dict[str, str] | None = None,
+        volumes: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Map one container to a bay.toml level, its deploy table and its adopted names."""
+        """Map one container to a bay.toml level, its deploy table and its adopted names.
+
+        ``volumes``: the volume keys (key: real name) that the project already uses in
+        this environment.
+        """
         svc = m.svc
         where = f"services.{key}"
         box = self._box(svc, key)
@@ -1121,7 +1138,9 @@ class _Importer:
             )
 
         # mounts
-        mounts, adopted_vols, adopted_files = self._mounts(svc, plan.name, key, box, where)
+        mounts, adopted_vols, adopted_files = self._mounts(
+            svc, plan.name, key, box, where, volumes or {}
+        )
         if mounts:
             doc["mounts"] = mounts
         if adopted_vols:
@@ -1293,8 +1312,38 @@ class _Importer:
         hit = self.main_of.get(key)
         return hit[0] if hit else None
 
+    def _volume_key(self, vkey: str, name: str, used: dict[str, str], where: str) -> str:
+        """The mount key of the volume ``name``: ``vkey``, unless another volume has it.
+
+        One key is one volume in the lock. When ``vkey`` already means another real
+        volume, two containers would share it and one would lose its data, so the full
+        volume name is the key (with a number when that is taken or not a valid key),
+        and a FLAG names both volumes.
+        """
+        other = used.get(vkey, name)
+        if other == name:
+            return vkey
+        full = name.lower()
+        key = next((k for k, v in used.items() if v == name), "")
+        if not key:
+            stem = full if _VOLUME_KEY_RE.match(full) else vkey
+            key, n = stem, 2
+            while key in used:
+                key, n = f"{stem}-{n}", n + 1
+        self.flags.append(
+            f"{where}.volumes: {name} and {other} would both get the volume key {vkey}; "
+            f"{name} is written as {key}"
+        )
+        return key
+
     def _mounts(
-        self, svc: dict[str, Any], project: str, key: str, box: str, where: str
+        self,
+        svc: dict[str, Any],
+        project: str,
+        key: str,
+        box: str,
+        where: str,
+        used: dict[str, str],
     ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
         mounts: list[dict[str, Any]] = []
         vols: dict[str, str] = {}
@@ -1353,6 +1402,7 @@ class _Importer:
                     vkey = name[len(p) :]
                     break
             vkey = vkey.lower() if _VOLUME_KEY_RE.match(vkey.lower()) else "data"
+            vkey = self._volume_key(vkey, name, {**used, **vols}, where)
             # The old YAML fleet backed up no volume. backup = false keeps
             # that, so the import compiles to the same file; drop it to
             # start volume backups.

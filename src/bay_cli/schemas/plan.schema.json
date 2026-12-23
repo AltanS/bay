@@ -398,7 +398,11 @@
       "properties": {
         "commit": { "$ref": "#/$defs/commit_or_null" },
         "toml_sha256": { "$ref": "#/$defs/sha256_or_null" },
-        "dirty": { "type": ["boolean", "null"] }
+        "dirty": { "type": ["boolean", "null"] },
+        "services_sha256": {
+          "description": "The digest of the services file that bay up writes, without its header line. An approval holds only for this content. null: the compile failed. Not in projects[], and missing in a plan that an older Bay made.",
+          "$ref": "#/$defs/sha256_or_null"
+        }
       }
     },
     "pinned": {
@@ -422,7 +426,7 @@
         },
         "container": { "type": ["string", "null"] },
         "resource": {
-          "description": "For a move step: \"<from box> -> <to box>\".",
+          "description": "For a move step: \"<from box> -> <to box>\". For an image step with no container: \"<pinned commit> -> <wanted commit>\" (WANTED is not newer than the pin).",
           "type": ["string", "null"]
         },
         "project": {

@@ -157,15 +157,17 @@ def _hash_argon2(password: str) -> None:  # kept-argo: argon2 lib name, substrin
         )
         result = ph.hash(password)
     except ImportError:
-        # Fall back to uv run --with
+        # Fall back to uv run --with. The password goes in on stdin: an argument
+        # is readable in /proc/<pid>/cmdline and is part of the error message.
         r = runner.run(
             [
                 "uv", "run", "--with", "argon2-cffi", "python3", "-c",  # kept-argo: argon2 lib name, substring match only, not a rename
-                "from argon2 import PasswordHasher, Type; "  # kept-argo: argon2 lib name, substring match only, not a rename
+                "import sys; from argon2 import PasswordHasher, Type; "  # kept-argo: argon2 lib name, substring match only, not a rename
                 "ph = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4, hash_len=32, type=Type.ID); "
-                f"print(ph.hash({password!r}))",
+                "print(ph.hash(sys.stdin.read()))",
             ],
             message="Hashing password...",
+            input=password,
         )
         result = r.stdout.strip()
 
@@ -189,10 +191,11 @@ def _hash_bcrypt(password: str) -> None:
         r = runner.run(
             [
                 "uv", "run", "--with", "bcrypt", "python3", "-c",
-                "import bcrypt; "
-                f"print(bcrypt.hashpw({password!r}.encode(), bcrypt.gensalt(rounds=12)).decode())",
+                "import sys, bcrypt; "
+                "print(bcrypt.hashpw(sys.stdin.read().encode(), bcrypt.gensalt(rounds=12)).decode())",
             ],
             message="Hashing password...",
+            input=password,
         )
         result = r.stdout.strip()
 

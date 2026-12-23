@@ -159,8 +159,10 @@ def _resolve_build_server(env: str, cx: Context) -> str:
     hostvars = data.get("_meta", {}).get("hostvars", {})
     seen: set[str] = set()
     for vars_dict in hostvars.values():
-        if "build_server" in vars_dict:
-            seen.add(str(vars_dict["build_server"]))
+        value = vars_dict.get("build_server")
+        # An empty value is "not set": as a --limit it would mean every host.
+        if value is not None and str(value).strip():
+            seen.add(str(value).strip())
 
     if not seen:
         raise BayError(
@@ -254,6 +256,8 @@ def prune(
     limit: str | None = None
     if target == "build":
         limit = _resolve_build_server(env, cx)
+        if not limit:
+            raise BayError("`build_server` is empty", hint="Set it, or use --target all")
         console.info(f"Targeting build_server: {limit}")
     else:
         console.warning("Targeting ALL hosts in env — use --target build for the common case")

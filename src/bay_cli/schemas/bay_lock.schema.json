@@ -82,6 +82,13 @@
           "description": "Since 2.12: an opaque name of the process that set result pending: <machine>:<pid namespace>:<pid>:<start time>, where machine is a salted hash of /etc/machine-id. Only that machine can tell that the run is gone; empty when it could not be read. Removed with claimed_by.",
           "type": "string"
         },
+        "claimed_boxes": {
+          "description": "While result is pending: every box that the `bay up` deploys, which is the boxes of its scope and the old box of a move (it can be in another box env). The claim covers each box env that holds one of them. A record with no list (written by an older Bay) claims the box env of its box. Removed with claimed_by.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/name" }
+        },
         "half_boxes": {
           "description": "Since 2.18.1: while result is pending or failed, the boxes that still need a deploy (the run failed there or did not reach them). A later bay up drops a box only when its scope covered that box and the box passed. A pending or failed record with no list (written before 2.18.1) waits for every box of its box env. Removed when result is ok.",
           "type": "array",

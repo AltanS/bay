@@ -97,7 +97,8 @@ def test_disable_with_duration_records_a_ttl(consumer):
     before = int(time.time())
     alerts.disable_alert(_c(consumer), pattern="deploy.complete", for_="2h", permanent=False)
     config = alerts._load_config(consumer)
-    assert config["alerts_disabled"] == ["deploy.complete"]
+    assert config["alert_policy_mute"] == ["deploy.complete"]
+    assert "alerts_disabled" not in config  # that list never expires
     assert config["alert_policy_mute_until"] >= before + 7200
 
 
@@ -110,7 +111,7 @@ def test_disable_permanent_is_allowed_but_explicit(consumer):
 
 def test_disable_accepts_a_glob(consumer):
     alerts.disable_alert(_c(consumer), pattern="host.disk_*", for_="1h", permanent=False)
-    assert alerts._load_config(consumer)["alerts_disabled"] == [
+    assert alerts._load_config(consumer)["alert_policy_mute"] == [
         "host.disk_page", "host.disk_recovered", "host.disk_warn"]
 
 
@@ -122,7 +123,8 @@ def test_disable_rejects_an_unknown_id(consumer):
 def test_enable_removes_the_mute(consumer):
     alerts.disable_alert(_c(consumer), pattern="deploy.complete", for_="1h", permanent=False)
     alerts.enable_alert(_c(consumer), pattern="deploy.complete")
-    assert alerts._load_config(consumer)["alerts_disabled"] == []
+    config = alerts._load_config(consumer)
+    assert config["alert_policy_mute"] == [] and config["alert_policy_mute_until"] == 0
 
 
 @pytest.mark.parametrize("text,seconds", [("90", 90), ("30m", 1800), ("2h", 7200), ("7d", 604800)])

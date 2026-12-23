@@ -305,6 +305,7 @@ class SyncError(BayError):
         hint: str | None = None,
         paths: Sequence[str] = (),
         undo_failed: Sequence[str] | None = None,
+        claim_unknown: bool = False,
     ) -> None:
         super().__init__(message, code=ErrorCode.CONFLICT, hint=hint)
         self.reason = reason
@@ -314,6 +315,9 @@ class SyncError(BayError):
         self.paths = list(paths)
         #: A refused claim: the paths its undo could not put back (None: no undo ran).
         self.undo_failed = list(undo_failed) if undo_failed is not None else None
+        #: The claim push may be on the remote and Bay could not check it: no undo ran,
+        #: and none may run later (:func:`claim`).
+        self.claim_unknown = claim_unknown
 
     @property
     def exit_code(self) -> int:
@@ -494,11 +498,17 @@ def upstream_target(repo: Path) -> tuple[str, str] | None:
     return remote, target
 
 
+#: The problem :func:`push_upstream` returns for a push that ran out of time. The remote
+#: may hold the commits then: no caller may read it as "refused" without a check.
+PUSH_TIMED_OUT = "git push timed out"
+
+
 def push_upstream(repo: Path) -> tuple[bool, str | None]:
     """``git push <remote> HEAD:<branch>`` to the branch ``@{u}`` names. ``(pushed, problem)``.
 
     The remote and the branch are named on the command line (:func:`upstream_target`).
     A ``remote.<name>.pushurl`` still applies: :func:`landed` checks the result.
+    The problem of a push that timed out is :data:`PUSH_TIMED_OUT`.
     """
     target = upstream_target(repo)
     if target is None:
@@ -506,7 +516,7 @@ def push_upstream(repo: Path) -> tuple[bool, str | None]:
     remote, ref = target
     proc = gitrepo._run(repo, "push", "--quiet", remote, f"HEAD:{ref}", timeout=120)
     if proc is None:
-        return False, "git push timed out"
+        return False, PUSH_TIMED_OUT
     if proc.returncode != 0:
         return False, gitrepo.git_detail(str(proc.stderr)) or "git push failed"
     return True, None
@@ -1171,6 +1181,18 @@ def _newest_remote(repo: Path) -> tuple[int, str]:
     return count, f'{sha} "{subject}"' if sha else "unknown"
 
 
+def cannot_tell(repo: Path, commit: str, before: str | None, problem: str, again: str) -> str:
+    """What to check when a claim push may be on the remote and the fetch to check it failed."""
+    return (
+        f"Bay cannot tell if fleet commit {commit[:12]} reached the remote ({problem}), so it "
+        "undid nothing. Nothing was deployed. "
+        f"Check with `git -C {repo} fetch` and `git -C {repo} branch -r --contains "
+        f"{commit[:12]}`. If the remote holds it, run `{again}` again on this machine: it "
+        f"repairs this host's own stopped run. If not, `git -C {repo} reset --keep "
+        f"{(before or '')[:12]}` puts the fleet back."
+    )
+
+
 def claim(
     repo: Path,
     commit: str,
@@ -1179,13 +1201,18 @@ def claim(
     again: str,
     say: Echo,
 ) -> None:
-    """Push the fleet commit before the deploy. Raises :class:`SyncError` after an undo.
+    """Push the fleet commit before the deploy. Raises :class:`SyncError` when it is not claimed.
 
     The push names the remote and the branch of ``@{u}`` (:func:`push_upstream`).
     After every push, also one that reports success, a fetch checks that the
     tracked branch holds ``commit`` (:func:`landed`). Only then is the claim
     made. A refused push whose commit the remote already holds (a timeout hid
     it) goes on too.
+
+    A claim that did not land is undone first (:func:`undo`). One case is not:
+    the push worked or timed out, and the fetch failed. The remote may hold the
+    claim then, so the local commit stays, and the error says what to check
+    (:func:`cannot_tell`, ``claim_unknown``).
     """
     pushed, problem = push_upstream(repo)
     held, fetch_problem = landed(repo, commit)
@@ -1195,6 +1222,14 @@ def claim(
         else:
             say(f"fleet: the push said `{problem}`, but the remote has the commit; going on")
         return
+    if fetch_problem is not None and (pushed or problem == PUSH_TIMED_OUT):
+        raise SyncError(
+            "Stopped before the box was touched. "
+            + cannot_tell(repo, commit, plan.before, fetch_problem, again),
+            reason=REASON_UNREACHABLE,
+            next_cmd=again,
+            claim_unknown=True,
+        )
     count = 0
     next_cmd: str | None = again
     if fetch_problem is not None:

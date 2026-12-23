@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import io
 import os
+import re
+import shutil
 import sys
 import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
@@ -13,12 +20,127 @@ import yaml
 
 from bay_cli import ansible, console
 from bay_cli.context import Context, context_from
-from bay_cli.errors import BayError
+from bay_cli.errors import BayError, ErrorCode
 
 if TYPE_CHECKING:
     from bay_cli import fleetsync
 
 app = typer.Typer(help="Manage encrypted secrets (ansible-vault).")
+
+
+#: How long a vault write waits for another run on the same fleet. One write takes
+#: seconds, so parallel ``bay vault set`` calls queue instead of failing.
+LOCK_WAIT_SECONDS = 60.0
+
+
+@contextlib.contextmanager
+def _vault_lock(cx: Context, vault_file: Path, verb: str) -> Iterator[None]:
+    """One writer at a time for a vault: read, change, write and commit in one hold.
+
+    A git fleet takes the fleet's run lock, so a ``bay up`` is kept apart too. A
+    fleet that is no git repo takes a ``flock`` on the folder of the vault file
+    (the file itself is replaced by the write, so a lock on it would not hold).
+    """
+    from bay_cli import fleetsync
+
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    with contextlib.ExitStack() as stack:
+        while True:
+            try:
+                holder = stack.enter_context(fleetsync.run_lock(cx.fleet_root, verb))
+                break
+            except fleetsync.SyncError as exc:
+                if exc.reason != fleetsync.REASON_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        if holder is None:
+            folder = vault_file.resolve().parent
+            fd = os.open(folder if folder.is_dir() else cx.fleet_root, os.O_RDONLY)
+            stack.callback(os.close, fd)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise BayError(
+                            f"another run is writing in {vault_file.parent}",
+                            hint="Wait for that run to finish, then run the command again.",
+                        ) from None
+                    time.sleep(0.1)
+        yield
+
+
+def _temp_beside(vault_file: Path) -> Path:
+    """An empty hidden file in the folder of the vault: Ansible does not load it."""
+    fd, name = tempfile.mkstemp(prefix=f".{vault_file.name}.", suffix=".tmp", dir=vault_file.parent)
+    os.close(fd)
+    return Path(name)
+
+
+def _yaml_problem(env: str, exc: Exception) -> BayError:
+    """A YAML error of a decrypted vault, without its text: that quotes the bad line."""
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    where = f" at line {mark.line + 1}" if mark is not None else ""
+    return BayError.config(
+        f"the decrypted vault of {env} is not valid YAML{where}; nothing was written",
+        hint=f"Look at that line with: bay vault edit {env}",
+    )
+
+
+def _with_secret(text: str, env: str, key: str, value: str) -> str:
+    """The vault YAML ``text`` with ``secrets.<key>`` set. Comments and the other lines stay.
+
+    ruamel keeps the comments but writes YAML 1.2, and Ansible reads YAML 1.1:
+    there a plain ``yes`` or ``012`` is not text. So the value is always quoted,
+    and the result is read back the way Ansible reads it before it is used.
+    """
+    from ruamel.yaml import YAML
+    from ruamel.yaml.comments import CommentedMap
+    from ruamel.yaml.error import YAMLError as RuamelError
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString
+
+    rt = YAML()
+    rt.preserve_quotes = True
+    rt.width = 4096
+    rt.explicit_start = re.search(r"^---\s*$", text, re.MULTILINE) is not None
+    try:
+        before = yaml.safe_load(text)
+        data = rt.load(text)
+    except (yaml.YAMLError, RuamelError) as exc:
+        raise _yaml_problem(env, exc) from None
+    head = ""
+    if data is None:
+        # Empty, or comments only: those lines stay above the new mapping.
+        before, data, head = {}, CommentedMap(), text.rstrip()
+        rt.explicit_start = False
+    if not isinstance(data, dict) or not isinstance(data.get("secrets") or {}, dict):
+        raise BayError.config(
+            f"the vault of {env} must be a mapping with a `secrets:` mapping in it",
+            hint=f"Correct it with: bay vault edit {env}",
+        )
+    if not data.get("secrets"):
+        data["secrets"] = CommentedMap()
+    # A usual name stays unquoted. `NO` or `1` is not text in YAML 1.1.
+    plain = re.fullmatch(r"\w+", key) is not None and isinstance(yaml.safe_load(key), str)
+    name = key if plain or key in data["secrets"] else DoubleQuotedScalarString(key)
+    data["secrets"][name] = DoubleQuotedScalarString(value)
+
+    buf = io.StringIO()
+    rt.dump(data, buf)
+    out = f"{head}\n{buf.getvalue()}" if head else buf.getvalue()
+    wanted = {**before, "secrets": {**(before.get("secrets") or {}), key: value}}
+    try:
+        same = yaml.safe_load(out) == wanted
+    except yaml.YAMLError:
+        same = False
+    if not same:
+        raise BayError(
+            f"Bay cannot change the vault of {env} without a change to another value; "
+            "nothing was written",
+            hint=f"Set it by hand with: bay vault edit {env}",
+        )
+    return out
 
 
 def _vault_file(cx: Context, env: str, file: str | None) -> str:
@@ -135,9 +257,43 @@ def edit(
     """
     cx = context_from(ctx)
     st = _prepare_vault_sync(cx, offline=offline)
-    target = _vault_file(cx, env, file)
-    ansible.vault_cmd("edit", target, bay_dir=cx.framework_root)
-    _finalize_vault_sync(cx, env, Path(target), st, commit=commit, no_push=no_push)
+    target = Path(_vault_file(cx, env, file))
+    if not target.is_file():
+        # ansible-vault says what is wrong.
+        ansible.vault_cmd("edit", str(target), bay_dir=cx.framework_root)
+        _finalize_vault_sync(cx, env, target, st, commit=commit, no_push=no_push)
+        return
+
+    # The editor can be open for a long time, so no lock is held then. It works on
+    # a copy (encrypted), and only the write back is locked.
+    real = target.resolve()
+    copy = _temp_beside(real)
+    edited = False
+    try:
+        original = real.read_bytes()
+        copy.write_bytes(original)
+        ansible.vault_cmd("edit", str(copy), bay_dir=cx.framework_root)
+        edited = copy.read_bytes() != original
+        with _vault_lock(cx, real, "vault edit"):
+            if edited:
+                if real.read_bytes() != original:
+                    raise BayError(
+                        f"{target} changed while the editor was open; your edit was not written",
+                        code=ErrorCode.CONFLICT,
+                        hint=f"Run `bay vault edit {env}` again.",
+                    )
+                shutil.copymode(real, copy)
+                os.replace(copy, real)
+            _finalize_vault_sync(cx, env, target, st, commit=commit, no_push=no_push)
+    finally:
+        if not edited:
+            copy.unlink(missing_ok=True)
+        elif copy.exists():
+            # Not written (a newer vault, or a busy fleet): never throw the work away.
+            console.warning(
+                f"Your edit is kept, encrypted, in {copy}. Read it with "
+                f"`bay vault view {env} --file {copy}`, and delete it when you are done."
+            )
 
 
 @app.command()
@@ -234,7 +390,8 @@ def set_key(
 ) -> None:
     """Set one secret key non-interactively (decrypt, modify, re-encrypt).
 
-    Writes under the `secrets:` dict, creating it if missing. Mind the
+    Writes under the `secrets:` dict, creating it if missing. Comments in the
+    file stay. Parallel runs wait for each other. Mind the
     casing convention (see `bay vault edit --help`).
 
     Prefer stdin. A value passed as an argument lands in the operator's shell
@@ -274,50 +431,53 @@ def set_key(
         )
 
     cx = context_from(ctx)
-    st = _prepare_vault_sync(cx, offline=offline)
     bay_dir = cx.framework_root
     vault_file = Path(_vault_file(cx, env, None))
 
-    if not vault_file.exists():
-        raise BayError.config(
-            f"Vault file not found: {vault_file}",
-            hint=f"Create it with: bay vault edit {env}",
-        )
+    # One hold from before the decrypt until the commit: a parallel run that read
+    # the old vault would write it back without this key.
+    with _vault_lock(cx, vault_file, "vault set"):
+        st = _prepare_vault_sync(cx, offline=offline)
+        if not vault_file.exists():
+            raise BayError.config(
+                f"Vault file not found: {vault_file}",
+                hint=f"Create it with: bay vault edit {env}",
+            )
+        real = vault_file.resolve()
+        # Temp file for the decrypted contents (0600, outside the fleet)
+        tmp_fd, tmp_name = tempfile.mkstemp(suffix=".yml")
+        os.close(tmp_fd)
+        tmp_path = Path(tmp_name)
+        sealed: Path | None = None
+        try:
+            ansible.vault_cmd(
+                "decrypt",
+                str(vault_file),
+                bay_dir=bay_dir,
+                output=str(tmp_path),
+                capture=True,
+                message=f"Decrypting vault for {env}...",
+            )
+            tmp_path.write_text(_with_secret(tmp_path.read_text(), env, key, value))
 
-    # Create temp file for decrypted contents
-    tmp_fd, tmp_name = tempfile.mkstemp(suffix=".yml")
-    os.close(tmp_fd)
-    tmp_path = Path(tmp_name)
-
-    try:
-        # Decrypt vault to temp file
-        ansible.vault_cmd(
-            "decrypt",
-            str(vault_file),
-            bay_dir=bay_dir,
-            output=str(tmp_path),
-            capture=True,
-            message=f"Decrypting vault for {env}...",
-        )
-
-        # Read, modify, write
-        data = yaml.safe_load(tmp_path.read_text()) or {}
-        if "secrets" not in data:
-            data["secrets"] = {}
-        data["secrets"][key] = value
-        tmp_path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
-
-        # Re-encrypt back to original file
-        ansible.vault_cmd(
-            "encrypt",
-            str(tmp_path),
-            bay_dir=bay_dir,
-            output=str(vault_file),
-            capture=True,
-            message=f"Encrypting vault for {env}...",
-        )
-
-        console.success(f"Set secret '{key}' in {vault_file}")
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    _finalize_vault_sync(cx, env, vault_file, st, commit=commit, no_push=no_push)
+            # Encrypt beside the vault, then replace it in one step: a stop in
+            # between leaves the old vault, never half a one.
+            sealed = _temp_beside(real)
+            ansible.vault_cmd(
+                "encrypt",
+                str(tmp_path),
+                bay_dir=bay_dir,
+                output=str(sealed),
+                capture=True,
+                message=f"Encrypting vault for {env}...",
+            )
+            if not sealed.is_file() or not sealed.stat().st_size:
+                raise BayError("ansible-vault wrote nothing; the vault was not changed")
+            shutil.copymode(real, sealed)
+            os.replace(sealed, real)
+            console.success(f"Set secret '{key}' in {vault_file}")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+            if sealed is not None:
+                sealed.unlink(missing_ok=True)
+        _finalize_vault_sync(cx, env, vault_file, st, commit=commit, no_push=no_push)

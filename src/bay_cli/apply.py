@@ -61,7 +61,7 @@ import contextlib
 import copy
 import json
 import shutil
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -323,7 +323,8 @@ def unwind_on_error(written: Written) -> Iterator[None]:
 
     Any error, also Ctrl-C (``KeyboardInterrupt``), after the first lock write
     and before the deploy step is over: :func:`unwind`. A refused claim did its
-    own undo, so it passes as it is. :class:`DeployFailed` and every error
+    own undo, and a claim that may be on the remote must not be undone
+    (``claim_unknown``), so both pass as they are. :class:`DeployFailed` and every error
     after the deploy step (``written.settled``) pass too: the receipt step
     records those itself (a deploy refused by its validation is ``failed``,
     not a stopped claim).
@@ -347,7 +348,10 @@ def unwind_on_error(written: Written) -> Iterator[None]:
             and written.root is not None
             and not written.settled
             and not isinstance(exc, DeployFailed)
-            and not (isinstance(exc, fleetsync.SyncError) and exc.undo_failed is not None)
+            and not (
+                isinstance(exc, fleetsync.SyncError)
+                and (exc.undo_failed is not None or exc.claim_unknown)
+            )
         ):
             unwind(written, exc)
         raise
@@ -396,14 +400,11 @@ def _unwind(written: Written, exc: BaseException) -> None:
     if written.claim_started and not written.claimed and written.commit:
         held, problem = fleetsync.landed(root, written.commit, timeout=UNWIND_FETCH_SECONDS)
         if problem is not None:
-            commit = written.commit[:12]
             fleetsync.alert(
-                f"STOPPED DURING THE CLAIM ({what}). Bay cannot tell if fleet commit {commit} "
-                f"reached the remote ({problem}), so it undid nothing. Nothing was deployed. "
-                f"Check with `git -C {root} fetch` and `git -C {root} branch -r --contains "
-                f"{commit}`. If the remote holds it, run `{written.again}` again on this "
-                "machine: it repairs this host's own stopped run. If not, "
-                f"`git -C {root} reset --keep {(written.before or '')[:12]}` puts the fleet back."
+                f"STOPPED DURING THE CLAIM ({what}). "
+                + fleetsync.cannot_tell(
+                    root, written.commit, written.before, problem, written.again
+                )
             )
             return
         written.claimed = held
@@ -504,6 +505,25 @@ def _member_boxes(
     if plan.get("project") is not None:
         mine |= {str(b) for b in scope.get("boxes") or []}
     return mine & env_set if env_set else mine
+
+
+def set_claimed_boxes(
+    record: dict[str, Any], boxes: Iterable[str], move: Mapping[str, Any] | None = None
+) -> None:
+    """``claimed_boxes`` of a pending record: every box this run deploys.
+
+    The boxes of its scope and the old box of its move, which can be in another
+    box env. ``half_boxes`` cannot name that box: it holds only boxes of the
+    plan's box env. Always set anew, so a claim this run takes over leaves no
+    box behind. Goes with the other :data:`CLAIM_KEYS` when the record settles.
+    """
+    claimed = {str(b) for b in boxes}
+    if move is not None and move.get("from"):
+        claimed.add(str(move["from"]))
+    if claimed:
+        record["claimed_boxes"] = sorted(claimed)
+    else:
+        record.pop("claimed_boxes", None)
 
 
 def _half_rest(
@@ -1103,6 +1123,7 @@ def _apply_plan_steps(
         record.update(
             {"commit": commit, "result": "pending", "plan_id": plan["plan_id"], **claim}
         )
+        set_claimed_boxes(record, scope.get("boxes") or [], move)
         if waiting:
             record["half_boxes"] = sorted(waiting)
         else:
@@ -1509,8 +1530,8 @@ def _after_deploy(exc: BayError) -> BayError:
     return exc
 
 
-#: The env record keys of a pending ``bay up``: who started it and when.
-CLAIM_KEYS = ("claimed_by", "claimed_at", "claimed_run")
+#: The env record keys of a pending ``bay up``: who started it, when, and on which boxes.
+CLAIM_KEYS = ("claimed_by", "claimed_at", "claimed_run", "claimed_boxes")
 
 
 def fleet_info(cx: Context) -> dict[str, Any]:
@@ -1571,7 +1592,8 @@ def _claim(
 
     Skipped where step 8 skips the push: ``--no-push``, no remote, a fleet
     inside a bigger repo. Raises :class:`bay_cli.fleetsync.SyncError` after it
-    undid the commit (``claim_refused``, ``remote_unreachable``).
+    undid the commit (``claim_refused``, ``remote_unreachable``), or with
+    ``claim_unknown`` and no undo when the remote may hold the claim.
     """
     if not push or before is None or not fleetsync.can_push(cx.fleet_root):
         return
@@ -2716,6 +2738,8 @@ def _rollback(
         # A rollback moves code backwards on purpose: no forward-only check.
         code_order=False,
         all_boxes=opts.all_boxes,
+        # A rollback over a box move is a move too: --data keep is its answer.
+        data=opts.data,
         # Plain rollback only: the plan names code that no bay up deployed.
         rollback_code=None if to else _rollback_targets(code),
     )

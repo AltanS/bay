@@ -1055,7 +1055,7 @@ def build_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..
 
     cx = SimpleNamespace(framework_root=tmp_path, fleet_root=tmp_path)
     monkeypatch.setattr(build, "context_from", lambda _ctx: cx)
-    monkeypatch.setattr(build, "_is_multi_region", lambda _cx: False)
+    monkeypatch.setattr(build, "_is_multi_region", lambda *_a: False)
     monkeypatch.setattr(ops, "_validate_env", lambda *_: None)
     monkeypatch.setattr(ops, "_read_stack_name", lambda _root: "stack")
 

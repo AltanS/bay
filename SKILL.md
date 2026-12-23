@@ -294,7 +294,7 @@ to reproduce it. The flags that change what a command *means*:
 - `bay alerts` — Inspect and configure Bay's alert surface.
 - `bay alerts disable <pattern>` — Mute one or more alerts.
 - `bay alerts doctor` — Diagnose the failure modes that have actually bitten.
-- `bay alerts enable <pattern>` — Un-mute one or more alerts.
+- `bay alerts enable <pattern>` — Un-mute one or more alerts, timed and permanent.
 - `bay alerts list` — Show every alert with its effective per-recipient state.
 - `bay alerts test [alert_id]` — Show — or with --live, prove — where an alert would be delivered.
 - `bay build` — Inspect and reset the webhook build circuit breaker.

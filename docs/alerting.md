@@ -145,18 +145,22 @@ sudo test -s /etc/bay/alert.env && echo present || echo MISSING
 
 ## Muting alerts
 
-- **Config mute list** (applied on deploy):
+- **Permanent mute** (`bay alerts disable <id> --permanent`, applied on a full deploy). It never ends by itself:
   ```yaml
   alerts_disabled:
     - log.retention_prune
   ```
-- **TTL mute** via `alert_policy` ([defaults](../roles/alert_policy/defaults/main.yml)): `bay alerts disable` writes to `group_vars/all/alerts.yml` (requiring `--permanent` if no `--for` TTL is given; `bay alerts enable` unmutes; `bay alerts doctor` shows remaining TTLs). Apply to hosts via `alert_policy`, which runs in **both** `deploy.yml` and `provision.yml`:
+- **Timed mute** via `alert_policy` ([defaults](../roles/alert_policy/defaults/main.yml)): `bay alerts disable <id> --for <time>` writes only `alert_policy_mute` and `alert_policy_mute_until` to `group_vars/all/alerts.yml`. After the expiry, the alert fires again with no further command. `bay alerts enable` removes both kinds of mute, and `bay alerts list` and `bay alerts doctor` show both. Apply to hosts via `alert_policy`, which runs in **both** `deploy.yml` and `provision.yml`:
   ```bash
   bay alerts disable 'host.disk_warn' --for 24h
   bay deploy production --tags alert_policy
   bay provision production --tags alert_policy   # for provision-only probes
   ```
-  The expiry is one shared value, `alert_policy_mute_until`: each `disable --for` sets it again for all IDs that are in the mute list. `disable` also adds the IDs to `alerts_disabled`, which a full deploy writes into recipient routing. The expiry does not undo that, so run `bay alerts enable <id>` after the window.
+  The expiry is one shared value for all timed mutes. A new `disable --for` drops the IDs whose window is over, then keeps the later of the two times and prints it.
+
+  A timed mute does not stop the alerts that Ansible sends from the control node: `deploy.complete`, `deploy.failed`, `restore.completed`, `restore.failed` and `backup.restore_test_failed`. They read `alerts_disabled` only, so use `--permanent` for them, then `bay alerts enable <id>`.
+
+  Before this change, `disable --for` also wrote the IDs to `alerts_disabled`, so those mutes never ended. `bay alerts doctor` names each ID that is in both lists. Run `bay alerts enable <id>` for it, then a full deploy.
 - **Global opt-in (`alerts_enabled`):** overrides both `enabled_by_default` and a recipient's `min_level`.
 
 Precedence when an ID appears in multiple places:

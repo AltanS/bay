@@ -11,6 +11,7 @@ from rich.panel import Panel
 from bay_cli import console
 from bay_cli.context import context_from
 from bay_cli.errors import BayError
+from bay_cli.inventory import InventoryConfig
 
 app = typer.Typer(help="Manage deployment regions (multi-region inventories).")
 
@@ -185,6 +186,33 @@ def _update_inventory(inventory_path: Path, region_name: str, server_ip: str) ->
     inventory_path.write_text("\n".join(final_lines) + "\n")
 
 
+def _reserved_group_names(root: Path, inventory_path: Path) -> set[str]:
+    """Names a new region cannot have: Ansible's own groups, the inventories, every group."""
+    inv = InventoryConfig()
+    inv.load(inventory_path)
+    reserved = {"all", "ungrouped"}
+    reserved |= {p.name for p in (root / "hosts").glob("*") if p.is_file()}
+    reserved |= {group.split(":", 1)[0] for group in inv.get_groups()}
+    for parent, child_groups in inv.get_children_groups().items():
+        reserved |= {parent, *child_groups}
+    return reserved
+
+
+def _refuse_existing_group_vars(root: Path, region_name: str) -> None:
+    """Stop when the region already has variables: `region add` never replaces them.
+
+    Ansible ignores `group_vars/<name>.yml` as soon as a folder `<name>/`
+    exists, so a flat file counts too.
+    """
+    group_vars = root / "group_vars"
+    for existing in (group_vars / region_name / "main.yml", group_vars / f"{region_name}.yml"):
+        if existing.exists():
+            raise BayError(
+                f"{existing.relative_to(root)} already exists, and 'bay region add' does not replace it",
+                hint="Use a different region name, or move the file away first.",
+            )
+
+
 def _create_region_group_vars(
     root: Path,
     region_name: str,
@@ -206,7 +234,12 @@ def _create_region_group_vars(
     ]
 
     lines.append("")  # trailing newline
-    main_yml.write_text("\n".join(lines))
+    try:
+        # "x": never replace a file that is already there.
+        with main_yml.open("x", encoding="utf-8") as fh:
+            fh.write("\n".join(lines))
+    except FileExistsError:
+        raise BayError(f"{main_yml.relative_to(root)} already exists, it was not changed") from None
     return main_yml
 
 
@@ -247,9 +280,11 @@ def add(
     domain_base = _get_domain_base(root)
     access_gateway = _get_access_gateway(root, cx.framework_root)
 
+    reserved = _reserved_group_names(root, inventory_path)
+
     # Prompt for region name
     while True:
-        region_name = Prompt.ask("  Region name (e.g., eu, ap, us-west)").strip().lower()
+        region_name = Prompt.ask("  Region name (e.g., eu, ap, us)").strip().lower()
         if not region_name:
             console.error("Region name cannot be empty")
             continue
@@ -262,7 +297,13 @@ def add(
         if region_name in existing:
             console.error(f"Region '{region_name}' already exists in inventory")
             continue
+        if region_name in reserved:
+            console.error(
+                f"'{region_name}' cannot be a region name -- it is an Ansible group or an inventory of this fleet"
+            )
+            continue
         break
+    _refuse_existing_group_vars(root, region_name)
 
     # Prompt for server IP
     existing_ips = set(existing.values())

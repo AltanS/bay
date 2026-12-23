@@ -18,8 +18,14 @@ import requests
 
 # ── Repo URL parser ───────────────────────────────────────────────────────
 
-_HTTPS_RE = re.compile(r"https?://github\.com/([^/]+)/([^/.]+?)(?:\.git)?/?$")
-_SSH_RE = re.compile(r"git@github\.com:([^/]+)/([^/.]+?)(?:\.git)?/?$")
+#: ``<owner>/<name>``: a name may hold dots (``example.com``, ``.github``); ``.git`` is cut.
+_OWNER_NAME = r"([^/:@?#\s]+)/([^/?#\s]+?)(?:\.git)?/?"
+#: The user part of an ``https://user:token@`` URL is matched and never captured.
+_HTTPS_RE = re.compile(rf"https?://(?:[^/@\s]+@)?github\.com/{_OWNER_NAME}")
+_SSH_RE = re.compile(rf"git@github\.com:{_OWNER_NAME}")
+_SSH_URL_RE = re.compile(rf"ssh://(?:[^/@\s]+@)?(?:ssh\.)?github\.com(?::\d+)?/{_OWNER_NAME}")
+#: Not a repo name, and a path step in an API URL.
+_NOT_A_NAME = (".", "..", ".git")
 
 
 def parse_repo_owner_name(repo_url: str) -> tuple[str, str] | None:
@@ -30,14 +36,17 @@ def parse_repo_owner_name(repo_url: str) -> tuple[str, str] | None:
     - https://github.com/Org/repo
     - git@github.com:Org/repo.git
     - git@github.com:Org/repo
+    - ssh://git@github.com/Org/repo.git (with or without a port)
 
-    Returns None for non-github.com URLs or unparseable inputs.
+    A name with a dot (``Org/example.com``) is a name. A user or token in the URL
+    is not in the result. Returns None for non-github.com URLs, for a URL with
+    more path parts (``/tree/main``) and for unparseable inputs.
     """
     if not repo_url:
         return None
     url = repo_url.strip()
-    m = _HTTPS_RE.match(url) or _SSH_RE.match(url)
-    if not m:
+    m = _HTTPS_RE.fullmatch(url) or _SSH_RE.fullmatch(url) or _SSH_URL_RE.fullmatch(url)
+    if not m or m.group(1) in _NOT_A_NAME or m.group(2) in _NOT_A_NAME:
         return None
     return m.group(1), m.group(2)
 
@@ -835,6 +844,7 @@ def hook_targets(
     hook: the receiver fans a push out to the siblings.
     """
     from bay_cli.errors import BayError
+    from bay_cli.reposource import redact_url
 
     eligible: dict[str, dict[str, Any]] = {}
     places: dict[str, tuple[str, str]] = {}
@@ -871,7 +881,7 @@ def hook_targets(
         parsed = parse_repo_owner_name(repo_url)
         if parsed is None:
             raise BayError.config(
-                f"{name} builds from {repo_url or 'no repo'}: only github.com repos are "
+                f"{name} builds from {redact_url(repo_url) or 'no repo'}: only github.com repos are "
                 "supported",
                 hint="Register the hook of another git host by hand: payload URL "
                 "https://<webhook domain>/webhook/<container>, the [webhook] secret, "
@@ -972,6 +982,8 @@ class ProjectHooks:
 
 #: The reason words of a skipped container whose hook Bay cannot judge.
 JINJA_STRATEGY = "its build strategy is a Jinja value"
+#: The same for a container of services.yml that no pinned project claims.
+NO_PINNED_PROJECT = "no pinned project claims it"
 
 
 def project_hook_targets(
@@ -1042,29 +1054,51 @@ def fleet_hook_targets(cx: Any) -> tuple[list[ProjectHooks], list[str]]:
     A project env counts when the lock pins it and its pinned bay.toml has
     ``[deploy.<env>]``: only then does a receiver know its containers.
     ``problems`` names each project or env whose targets Bay could not
-    tell (``<project>: <why>``); its hooks are then unknown.
+    tell (``<project>: <why>``); its hooks are then unknown. "No pin" is not
+    a problem: the env never deployed. A pin whose commit cannot be read is
+    one, and so is a services.yml that is missing or edited by hand.
+
+    A services.yml that Bay never wrote (``foreign``) is not a problem: it is
+    the normal state before the first ``bay compile``. Its containers have
+    live hooks that no pin explains, so every container of services.yml that
+    no project claims comes back as ``skipped`` in one last entry
+    (:data:`NO_PINNED_PROJECT`), and :func:`unjudged_names` keeps its hook.
     """
     from bay_cli import lockfile
     from bay_cli import plan as planmod
     from bay_cli.errors import BayError
 
     fleet_doc = planmod.load_fleet_doc(cx)
-    current, _state = planmod.current_services(cx)
+    current, state = planmod.current_services(cx)
     services = current.get("services") or {}
     server = cached_build_server(cx, fleet_doc)
     out: list[ProjectHooks] = []
     problems: list[str] = []
+    if state not in ("generated", "foreign"):
+        why = "is missing" if state == "missing" else "was edited by hand"
+        problems.append(f"{planmod.GENERATED_SERVICES} {why}: run `bay compile`")
     for name in planmod.fleet_projects(cx):
         try:
             proj = planmod.load_project(cx, name, fetch=False)
         except BayError as exc:
             problems.append(f"{name}: {exc}")
             continue
-        base = planmod.doc_at(proj, proj.lock.get("commit")) or {}
-        envs = set(proj.lock.get("envs") or {}) | set(base.get("deploy") or {})
+        # doc_at gives None for "no pin" and for "cannot read the commit", so the
+        # pin is read first. The project pin also gives the list of envs.
+        project_pin = proj.lock.get("commit")
+        base = planmod.doc_at(proj, project_pin)
+        if project_pin and base is None:
+            problems.append(f"{name}: cannot read commit {str(project_pin)[:12]}")
+        envs = set(proj.lock.get("envs") or {}) | set((base or {}).get("deploy") or {})
         for env in sorted(envs):
-            pinned = planmod.doc_at(proj, lockfile.env_pin(proj.lock, env))
-            if pinned is None or env not in (pinned.get("deploy") or {}):
+            pin = lockfile.env_pin(proj.lock, env)
+            if pin is None:
+                continue
+            pinned = planmod.doc_at(proj, pin)
+            if pinned is None:
+                problems.append(f"{name} {env}: cannot read commit {pin[:12]}")
+                continue
+            if env not in (pinned.get("deploy") or {}):
                 continue
             try:
                 out.append(
@@ -1074,16 +1108,26 @@ def fleet_hook_targets(cx: Any) -> tuple[list[ProjectHooks], list[str]]:
                 )
             except BayError as exc:
                 problems.append(f"{name} {env}: {exc}")
+    judged = {m for ph in out for t in ph.targets for m in t.members}
+    judged |= {s["container"] for ph in out for s in ph.skipped}
+    rest = sorted(str(n) for n in services if str(n) not in judged)
+    if rest:
+        out.append(ProjectHooks(
+            "", "", "", "", [], [{"container": n, "reason": NO_PINNED_PROJECT} for n in rest]
+        ))
     return out, problems
 
 
 def unjudged_names(hooks: list[ProjectHooks]) -> set[str]:
-    """Containers whose push target Bay cannot tell (a Jinja strategy): never orphans."""
+    """Containers whose push target Bay cannot tell: never orphans.
+
+    A Jinja build strategy, or a container of services.yml with no pinned project.
+    """
     return {
         s["container"]
         for ph in hooks
         for s in ph.skipped
-        if s.get("reason", "").startswith(JINJA_STRATEGY)
+        if s.get("reason", "").startswith((JINJA_STRATEGY, NO_PINNED_PROJECT))
     }
 
 

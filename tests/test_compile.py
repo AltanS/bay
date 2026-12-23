@@ -608,6 +608,9 @@ def test_need_env_names_the_variable_instead(fleet: Path) -> None:
 def test_expose_publishes_the_container_port(fleet: Path) -> None:
     edit(fleet, SHOP, 'command = "warm --every 5m"', 'command = "warm --every 5m"\nexpose = "loopback"')
     edit(fleet, GATUS, "port = 8080", 'port = 8080\nexpose = "tailnet"')
+    # Staging runs the same service on the same port, so it needs a box of its own.
+    edit_lock(fleet, lambda d: d["envs"]["staging"].update(box="na-1"))
+    edit(fleet, FLEET, 'box = "eu-1"\nimage = "redis:7"', 'box = ["eu-1", "na-1"]\nimage = "redis:7"')
     result = compiled(fleet)
     assert result.unsupported == []
     out = yaml.safe_load(result.body())
@@ -889,7 +892,8 @@ def test_database_collision(fleet: Path) -> None:
 def test_env_var_collision_in_one_container(fleet: Path) -> None:
     edit(fleet, SHOP, 'LOG_LEVEL = "info"', 'LOG_LEVEL = "info"\nDB_HOST = "elsewhere"')
     msgs = problems(fleet)
-    assert any("DB_HOST is set by both env and needs.postgres" in m for m in msgs), msgs
+    # `bay toml validate` finds it, so the compile stops when it loads the file.
+    assert any("needs.postgres: injects DB_HOST, which is also set in env" in m for m in msgs), msgs
 
 
 def test_hand_maintained_key_collision(fleet: Path) -> None:

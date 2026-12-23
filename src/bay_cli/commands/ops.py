@@ -16,7 +16,7 @@ import typer
 import yaml
 from rich.panel import Panel
 
-from bay_cli import ansible, console, guards, paths, runner
+from bay_cli import ansible, console, guards, paths, runner, secrets_check
 from bay_cli.commands.output import LogOpt, route_command_output, take_log_option
 from bay_cli.context import Context, cache_dir_for, context_from
 from bay_cli.errors import BayError
@@ -264,9 +264,51 @@ def _config_files_root(cx: Context, reach: bool) -> Iterator[Path | None]:
         yield comp.files_root
 
 
+#: Short ansible-playbook options that take a value (``-lweb``, ``-e x=1``).
+_SHORT_WITH_VALUE = frozenset("celtifuMT")
+_LONG_WITH_VALUE = frozenset(
+    "--" + name
+    for name in (
+        "become-method become-password-file become-user connection connection-password-file "
+        "extra-vars forks inventory key-file limit module-path private-key scp-extra-args "
+        "sftp-extra-args skip-tags ssh-common-args ssh-extra-args start-at-task tags timeout "
+        "user vault-id vault-password-file"
+    ).split()
+)
+
+
+def _passthrough_options(args: Sequence[str] | None) -> Iterator[str]:
+    """Each option of an ansible passthrough as ``--long`` or ``-x``, without its value."""
+    rest = iter(args or [])
+    for arg in rest:
+        if arg.startswith("--"):
+            name, has_value, _ = arg.partition("=")
+            if name == "--":
+                continue
+            yield name
+            if not has_value and name in _LONG_WITH_VALUE:
+                next(rest, None)
+        elif arg.startswith("-"):
+            for index, letter in enumerate(arg[1:], 1):
+                yield f"-{letter}"
+                if letter in _SHORT_WITH_VALUE:
+                    if index == len(arg) - 1:
+                        next(rest, None)  # the value is the next word
+                    break
+
+
 def _is_dry_run(args: list[str] | None) -> bool:
-    """True when the Ansible passthrough asks for a check-mode run (``--check`` or ``-C``)."""
-    return any(a in ("--check", "-C") for a in (args or []))
+    """True when the Ansible passthrough asks for a check-mode run (``--check`` or ``-C``).
+
+    ``-C`` also counts inside a short group (``-CD``). ``--diff`` alone is a
+    real run.
+    """
+    return any(o in ("--check", "-C") for o in _passthrough_options(args))
+
+
+#: Passthrough options that leave a part of the env out of a run, by tasks or by hosts.
+_TASK_FILTERS = frozenset({"-t", "--tags", "--skip-tags", "--start-at-task", "--step"})
+_HOST_FILTERS = frozenset({"-l", "--limit"})
 
 
 def _fleet_gate(
@@ -426,15 +468,41 @@ def _consumer_ref(root: Path) -> str:
     return "unknown"
 
 
-def _read_rig_cache(cache_dir: Path, *, version: str, consumer_ref: str) -> bool | None:
+_RIG_CACHE_NAME = ".rig-state-cache"
+
+
+def _rig_cache_file(cache_dir: Path, env: str | None) -> Path:
+    """One cache file per env. Without ``env``: the name that older releases wrote."""
+    if env is None:
+        return cache_dir / _RIG_CACHE_NAME
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", env)
+    return cache_dir / f"{_RIG_CACHE_NAME}-{safe}"
+
+
+def _read_rig_cache(
+    cache_dir: Path, *, version: str, consumer_ref: str, env: str | None = None
+) -> bool | None:
     """Cached rig decision, or None if stale/missing/computed-for-other-inputs.
 
     The cache is trusted only when it was computed for the SAME framework
     version and consumer_ref — so a consumer change or framework bump is a cache
-    miss (forcing a fresh check), never a stale skip of a needed rig."""
+    miss (forcing a fresh check), never a stale skip of a needed rig.
+
+    Without ``env`` (the MCP runner) the answer covers every env with a fresh
+    entry: True when one of them needs the rig."""
+    if env is not None:
+        return _read_rig_file(_rig_cache_file(cache_dir, env), version, consumer_ref)
+    found = [
+        choice
+        for path in cache_dir.glob(f"{_RIG_CACHE_NAME}*")
+        if (choice := _read_rig_file(path, version, consumer_ref)) is not None
+    ]
+    return any(found) if found else None
+
+
+def _read_rig_file(cache_file: Path, version: str, consumer_ref: str) -> bool | None:
     from datetime import datetime, timezone
 
-    cache_file = cache_dir / ".rig-state-cache"
     if not cache_file.exists():
         return None
     try:
@@ -450,13 +518,23 @@ def _read_rig_cache(cache_dir: Path, *, version: str, consumer_ref: str) -> bool
         return None
 
 
-def _write_rig_cache(cache_dir: Path, rig_needed: bool, *, version: str, consumer_ref: str) -> None:
+def _write_rig_cache(
+    cache_dir: Path,
+    rig_needed: bool,
+    *,
+    version: str,
+    consumer_ref: str,
+    env: str | None = None,
+) -> None:
     """Write rig state to cache, stamped with the inputs it was computed for."""
     from datetime import datetime, timezone
 
-    cache_file = cache_dir / ".rig-state-cache"
+    cache_file = _rig_cache_file(cache_dir, env)
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
+        if env is not None:
+            # The old shared file would still speak for the read without an env.
+            _rig_cache_file(cache_dir, None).unlink(missing_ok=True)
         cache_file.write_text(json.dumps({
             "rig_needed": rig_needed,
             "version": version,
@@ -467,19 +545,28 @@ def _write_rig_cache(cache_dir: Path, rig_needed: bool, *, version: str, consume
         pass  # non-fatal
 
 
-def _invalidate_rig_cache(cache_dir: Path) -> None:
-    """Drop the cache so the next deploy re-checks (after a partial/tag deploy)."""
-    try:
-        (cache_dir / ".rig-state-cache").unlink(missing_ok=True)
-    except OSError:
-        pass
+def _invalidate_rig_cache(cache_dir: Path, env: str | None = None) -> None:
+    """Drop the cache so the next deploy re-checks (after a partial/tag deploy).
+
+    Without ``env``, every env."""
+    if env is None:
+        files = list(cache_dir.glob(f"{_RIG_CACHE_NAME}*"))
+    else:
+        files = [_rig_cache_file(cache_dir, None), _rig_cache_file(cache_dir, env)]
+    for cache_file in files:
+        try:
+            cache_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def _record_rig_matched(bay_dir: Path, root: Path) -> None:
+def _record_rig_matched(bay_dir: Path, root: Path, env: str | None = None) -> None:
     """After a successful full/skip deploy the server matches the current inputs,
     so cache rig_needed=False — the next deploy correctly skips infra."""
     version = paths.read_installed_version(bay_dir) or "unknown"
-    _write_rig_cache(cache_dir_for(root), False, version=version, consumer_ref=_consumer_ref(root))
+    _write_rig_cache(
+        cache_dir_for(root), False, version=version, consumer_ref=_consumer_ref(root), env=env
+    )
 
 
 def _check_rig_state(env: str, bay_dir: Path, root: Path) -> bool:
@@ -487,20 +574,44 @@ def _check_rig_state(env: str, bay_dir: Path, root: Path) -> bool:
     version = paths.read_installed_version(bay_dir) or "unknown"
     consumer_ref = _consumer_ref(root)
 
-    cached = _read_rig_cache(cache_dir_for(root), version=version, consumer_ref=consumer_ref)
+    cached = _read_rig_cache(
+        cache_dir_for(root), version=version, consumer_ref=consumer_ref, env=env
+    )
     if cached is not None:
         console.info("Using cached rig state (< 1 hour old)")
         return cached
 
     result = _fetch_rig_state(env, bay_dir, root, current_version=version, current_ref=consumer_ref)
-    _write_rig_cache(cache_dir_for(root), result, version=version, consumer_ref=consumer_ref)
+    _write_rig_cache(
+        cache_dir_for(root), result, version=version, consumer_ref=consumer_ref, env=env
+    )
     return result
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_ADHOC_HEADER_RE = re.compile(
+    r"^(\S+) \| (SUCCESS|CHANGED|FAILED!?|UNREACHABLE!?)(?= \||\s*=>)"
+)
+
+
+def _split_adhoc_hosts(stdout: str) -> list[tuple[str, bool, str]]:
+    """``(host, ran, output)`` for each host of an ansible ad-hoc run."""
+    blocks: list[tuple[str, bool, list[str]]] = []
+    for line in _ANSI_RE.sub("", stdout).splitlines():
+        header = _ADHOC_HEADER_RE.match(line)
+        if header:
+            blocks.append((header[1], header[2] in ("SUCCESS", "CHANGED"), []))
+        elif blocks:
+            blocks[-1][2].append(line)
+    return [(host, ran, "\n".join(body)) for host, ran, body in blocks]
 
 
 def _fetch_rig_state(
     env: str, bay_dir: Path, root: Path, *, current_version: str, current_ref: str
 ) -> bool:
-    """Fetch rig state from server via SSH. Returns True if rig is needed."""
+    """Fetch rig state from each host via SSH. Returns True if rig is needed.
+
+    One host that is unreachable, has no readable state or differs is enough."""
     stack_name = _read_stack_name(root)
     rig_state_path = f"/opt/{stack_name}/.rig-state"
 
@@ -513,51 +624,40 @@ def _fetch_rig_state(
             capture=True,
             check=False,
         )
-        raw = result.stdout.strip()
+        hosts = _split_adhoc_hosts(result.stdout)
     except Exception:
         return True  # Can't reach server or read state — rig needed
 
-    if not raw or "__MISSING__" in raw:
-        return True  # No state file — first deploy
+    if not hosts:
+        return True  # No host answered
 
-    # Strip ANSI escape codes from ansible ad-hoc output
-    raw = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+    for host, ran, body in hosts:
+        if not ran:
+            return True  # unreachable or failed
+        try:
+            state, _ = json.JSONDecoder().raw_decode(body.strip())
+        except ValueError:
+            return True  # No state file (first deploy) or a corrupt one
+        if not isinstance(state, dict):
+            return True
 
-    # Extract JSON from ad-hoc output (first line is "host | STATUS | rc=N >>")
-    lines = [l.strip() for l in raw.splitlines()]
-    json_lines = []
-    in_json = False
-    for line in lines:
-        if line.startswith("{"):
-            in_json = True
-        if in_json:
-            json_lines.append(line)
-        if line.startswith("}"):
-            break
+        # Compare framework version (computed by the caller)
+        state_version = state.get("bay_version", "")
+        if current_version != state_version:
+            console.warning(
+                f"Framework updated since last rig of {host} "
+                f"({state_version} \u2192 {current_version})"
+            )
+            return True
 
-    if not json_lines:
-        return True  # No JSON found — rig needed
-
-    try:
-        state = json.loads("\n".join(json_lines))
-    except (json.JSONDecodeError, ValueError):
-        return True  # Corrupt state — rig needed
-
-    # Compare framework version (computed by the caller)
-    state_version = state.get("bay_version", "")
-    if current_version != state_version:
-        console.warning(
-            f"Framework updated since last rig ({state_version} \u2192 {current_version})"
-        )
-        return True
-
-    # Compare consumer config ref (rig-relevant inputs only — see _consumer_ref)
-    state_ref = state.get("consumer_ref", "")
-    if current_ref != state_ref:
-        console.warning(
-            f"Consumer config changed since last rig ({state_ref} \u2192 {current_ref})"
-        )
-        return True
+        # Compare consumer config ref (rig-relevant inputs only — see _consumer_ref)
+        state_ref = state.get("consumer_ref", "")
+        if current_ref != state_ref:
+            console.warning(
+                f"Consumer config changed since last rig of {host} "
+                f"({state_ref} \u2192 {current_ref})"
+            )
+            return True
 
     return False
 
@@ -570,7 +670,7 @@ def deploy(
         None,
         "--region",
         "-r",
-        help="Target a specific region (maps to ansible --limit <host>).",
+        help="Target a region: a group under [<env>:children] (ansible --limit).",
     ),
     rig: bool = typer.Option(
         False,
@@ -679,6 +779,7 @@ def deploy(
     )
 
     _validate_env(env, root)
+    limit = resolve_region_limit(cx, env, region)  # unknown region: stop here
 
     # ── Config files ─────────────────────────────────────────────────
     # deploy_stack copies them from the files/ of a scratch compile, as
@@ -728,7 +829,11 @@ def deploy(
     # _rig_write: controls whether the rig state checkpoint is updated
     #   (only on full rig deploys — tag-filtered runs are partial)
     rig_mode = rig or bool(tags)
-    rig_write = rig and not bool(tags)
+    options = set(_passthrough_options(ctx.args))
+    tag_filtered = bool(tags) or bool(options & _TASK_FILTERS)
+    # A run that leaves tasks or hosts out says nothing about the rig of the env.
+    partial = tag_filtered or limit is not None or bool(options & _HOST_FILTERS)
+    rig_write = rig and not tag_filtered
     extra_args = [a for a in (ctx.args or []) if a not in ("--", "--rig", "--skip-validate", "--skip-healthcheck", "--check-token-scope", "--profile")]
     # The deploy receipt on each box records which fleet and framework
     # commits this run came from (docs/deploy-receipt.md).
@@ -742,11 +847,8 @@ def deploy(
         *planmod.config_files_vars(files_root),
     ] + extra_args
 
-    if region:
-        host = _resolve_target_host(cx, region)
-        if host is None:
-            raise BayError(f"Unknown region '{region}' for env '{env}'")
-        extra_args = ["-l", host] + extra_args
+    if limit:
+        extra_args = ["-l", limit] + extra_args
 
     # Each host hands its reconciler report to a fresh temporary directory
     # outside every working tree (never `<framework>/.reconcile-report/`,
@@ -765,20 +867,20 @@ def deploy(
         # Skip under dry-run (--check / -C) so we don't probe real URLs for
         # a playbook that never mutated state. Also skip if tags filter
         # excluded deploy_stack — there's nothing meaningful to probe.
-        is_dry_run = any(a in ("--check", "-C", "--diff") for a in (ctx.args or []))
+        is_dry_run = _is_dry_run(ctx.args)
         tags_exclude_deploy = tags is not None and "deploy_stack" not in (tags or "")
 
         # ── Refresh rig-state cache (S9) ─────────────────────────────────────
-        # The deploy succeeded (a failure would have raised). After a non-dry,
-        # non-tag deploy the server's rig matches the current inputs — a rig deploy
-        # just wrote .rig-state, a rig-skip deploy already matched — so record that
-        # and the next deploy skips infra. A tag-filtered deploy is partial:
-        # invalidate so the next run re-checks from scratch.
+        # The deploy succeeded (a failure would have raised). After a full,
+        # non-dry deploy the rig of every host of the env matches the current
+        # inputs — a rig deploy just wrote .rig-state, a rig-skip deploy already
+        # matched — so record that and the next deploy of this env skips infra.
+        # After a partial one, invalidate so the next run re-checks from scratch.
         if not is_dry_run:
-            if tags:
-                _invalidate_rig_cache(cache_dir_for(root))
+            if partial:
+                _invalidate_rig_cache(cache_dir_for(root), env)
             else:
-                _record_rig_matched(bay_dir, root)
+                _record_rig_matched(bay_dir, root, env)
 
         if skip_healthcheck:
             console.info("Skipping post-deploy healthcheck (--skip-healthcheck).")
@@ -862,12 +964,10 @@ def _run_post_deploy_healthcheck(
 def _region_extra_args(
     cx: Context, region: str | None, env: str, base_args: list[str]
 ) -> list[str]:
-    if not region:
+    limit = resolve_region_limit(cx, env, region)
+    if limit is None:
         return list(base_args)
-    host = _resolve_target_host(cx, region)
-    if host is None:
-        raise BayError(f"Unknown region '{region}' for env '{env}'")
-    return ["-l", host] + list(base_args)
+    return ["-l", limit] + list(base_args)
 
 
 def provision(
@@ -875,7 +975,7 @@ def provision(
     env: str = typer.Argument(..., help="Target environment (e.g., production)."),
     tags: Optional[str] = typer.Option(None, "--tags", "-t", help="Comma-separated Ansible tags."),
     region: Optional[str] = typer.Option(
-        None, "--region", "-r", help="Target a specific region (maps to ansible --limit <host>)."
+        None, "--region", "-r", help="Target a region: a group under [<env>:children]."
     ),
     profile: bool = typer.Option(
         False,
@@ -933,7 +1033,7 @@ def restore(
     env: str = typer.Argument(..., help="Target environment (e.g., production)."),
     tags: Optional[str] = typer.Option(None, "--tags", "-t", help="Comma-separated Ansible tags."),
     region: Optional[str] = typer.Option(
-        None, "--region", "-r", help="Target a specific region (maps to ansible --limit <host>)."
+        None, "--region", "-r", help="Target a region: a group under [<env>:children]."
     ),
 ) -> None:
     """Run the restore playbook directly (low-level).
@@ -1052,6 +1152,34 @@ def _resolve_target_host(cx: Context, region: str | None) -> str | None:
     return groups.get(region)
 
 
+def resolve_region_limit(cx: Context, env: str, region: str | None) -> str | None:
+    """The ansible ``--limit`` for ``--region``: all hosts of the region.
+
+    The group name, or the host name when the group holds one host. The host
+    name stays exact when two inventory files use the same group name.
+
+    None without a region. A name that is not a child group of ``env`` raises,
+    because no limit would mean every host. :func:`_resolve_target_host` stays
+    for callers that need one host, or None for an unknown name.
+    """
+    if region is None:
+        return None
+    known = secrets_check.child_groups(cx.fleet_root, env)
+    if region in known:
+        inventory = secrets_check.inventory_for(cx.fleet_root, env)
+        assert inventory is not None  # `known` came from it
+        hosts, children = secrets_check.read_inventory(inventory)
+        below = secrets_check.group_tree(children, region)
+        members = list(dict.fromkeys(h for group in below for h in hosts.get(group, [])))
+        return members[0] if len(members) == 1 else region
+    hint = (
+        f"Regions of {env}: {', '.join(known)}"
+        if known
+        else f"{env} has no regions. Leave out --region."
+    )
+    raise BayError(f"Unknown region '{region}' for env '{env}'", field="region", hint=hint)
+
+
 def _all_service_names(root: Path) -> list[str]:
     """Return sorted list of all service and accessory names."""
     from bay_cli.config import StackConfig
@@ -1131,6 +1259,9 @@ def _operator_identity() -> str:
         return "unknown"
 
 
+_SCRUB_MARKER = "__BAY_SCRUB__"
+
+
 def _scrub_count_matches(
     env: str,
     bay_dir: Path,
@@ -1138,48 +1269,67 @@ def _scrub_count_matches(
     service: str,
     pattern: str,
     limit: Optional[str],
+    *,
+    problems: list[str] | None = None,
+    matched: set[str] | None = None,
 ) -> dict[str, int]:
-    """Dry-run: run grep/zgrep on the host and return {filename: count}.
+    """Dry-run: run grep/zgrep on each host and return {"host: filename": count}.
 
     Does NOT touch any file or the archiver timer. Safe to call in
-    dry-run mode. Parses the one-line-per-file output emitted by the
-    remote shell snippet.
+    dry-run mode. ``problems`` gets one line for each host or file that could
+    not be searched, so a zero is only a zero when it is empty. ``matched``
+    gets the hosts that have at least one matching line.
     """
     log_dir = _archive_path_for(stack_name, service).rstrip("/")
-    # grep returns rc=1 on zero matches; `|| echo 0` normalizes.
+    directory, regex = _shell_arg(log_dir), _shell_arg(pattern)
+    # The marker says that the scan ran, also on a host without the folder.
+    # grep returns 1 on zero matches and 2 or more when it could not search.
     snippet = (
-        f"cd {_shell_arg(log_dir)} 2>/dev/null || exit 0; "
+        f"printf '{_SCRUB_MARKER}\\n'; "
+        f"[ -d {directory} ] || exit 0; cd {directory} || exit 1; "
         f"for f in live.log *.log.gz; do "
         f"  [ -e \"$f\" ] || continue; "
         f"  if [ \"${{f##*.}}\" = \"gz\" ]; then "
-        f"    n=$(zgrep -cE -- {_shell_arg(pattern)} \"$f\" 2>/dev/null || echo 0); "
+        f"    n=$(zgrep -cE -- {regex} \"$f\" 2>/dev/null); rc=$?; "
         f"  else "
-        f"    n=$(grep -cE -- {_shell_arg(pattern)} \"$f\" 2>/dev/null || echo 0); "
+        f"    n=$(grep -cE -- {regex} \"$f\" 2>/dev/null); rc=$?; "
         f"  fi; "
+        f"  if [ \"$rc\" -gt 1 ]; then n=error; fi; "
         f"  printf '%s\\t%s\\n' \"$f\" \"$n\"; "
         f"done"
     )
     result = _run_on_host(env, snippet, bay_dir=bay_dir, capture=True, limit=limit, check=False)
+    problems = problems if problems is not None else []
     counts: dict[str, int] = {}
-    # Ansible ad-hoc output has a header line like `host | SUCCESS | rc=0 >>`
-    # before the payload — walk past it. Strip ANSI color codes first;
-    # ansible colorizes stdout by default and "\x1b[0;33mlive.log\t1\x1b[0m"
-    # would otherwise defeat the int() parse and silently produce an empty dict.
-    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
-    for raw in result.stdout.splitlines():
-        line = ansi_re.sub("", raw).strip()
-        if not line or "\t" not in line:
+    hosts = _split_adhoc_hosts(result.stdout)
+    if not hosts:
+        problems.append("no host answered")
+    for host, ran, body in hosts:
+        lines = [line.strip() for line in body.splitlines()]
+        if not ran or _SCRUB_MARKER not in lines:
+            problems.append(f"{host}: unreachable, or the search failed")
             continue
-        name, _, count_str = line.partition("\t")
-        try:
-            counts[name.strip()] = int(count_str.strip())
-        except ValueError:
-            continue
+        for line in lines[lines.index(_SCRUB_MARKER) + 1 :]:
+            name, tab, value = line.partition("\t")
+            if not tab:
+                continue
+            try:
+                count = int(value)
+            except ValueError:
+                problems.append(f"{host}: cannot search {name}")
+                continue
+            counts[f"{host}: {name}"] = count
+            if count and matched is not None:
+                matched.add(host)
     return counts
 
 
 def _print_scrub_dry_run_report(
-    service: str, pattern: str, archive_dir: str, counts: dict[str, int]
+    service: str,
+    pattern: str,
+    archive_dir: str,
+    counts: dict[str, int],
+    problems: Sequence[str] = (),
 ) -> int:
     """Print the dry-run preview. Returns total matches."""
     total = sum(counts.values())
@@ -1187,8 +1337,11 @@ def _print_scrub_dry_run_report(
     console.info(f"  Archive: {archive_dir}")
     console.info(f"  Pattern: {pattern}")
     console.console.print()
+    for problem in problems:
+        console.error(problem)
     if not counts:
-        console.info("  (no archive files found on host — nothing to scrub)")
+        if not problems:
+            console.info("  (no archive files found on host — nothing to scrub)")
         return 0
     # Filter to files with matches + a zero-count summary row for the rest.
     affected = [(f, n) for f, n in sorted(counts.items()) if n > 0]
@@ -1197,11 +1350,11 @@ def _print_scrub_dry_run_report(
         for name, n in affected:
             console.console.print(f"  [yellow]~[/yellow] {name:<30s} {n} matching line(s)")
     else:
-        console.info("  (pattern did not match any lines in any file)")
+        console.info("  (pattern did not match any lines in the files that were read)")
     if unaffected:
         console.console.print(f"  [dim]({unaffected} file(s) scanned, no matches)[/dim]")
     console.console.print()
-    if total > 0:
+    if total > 0 and not problems:
         console.warning(
             f"{total} line(s) would be removed. Re-run with --yes to execute."
         )
@@ -1363,13 +1516,21 @@ def logs(
 
         stack_name = _read_stack_name(root)
         archive_dir = _archive_path_for(stack_name, service)
-        limit = _resolve_target_host(cx, region)
+        limit = resolve_region_limit(cx, env, region)
 
         # Always show the dry-run preview first. Execution is gated on --yes
         # so an operator types `--scrub ... --pattern X` to see what WOULD be
         # removed, then re-runs with `--yes` once the preview checks out.
-        counts = _scrub_count_matches(env, bay_dir, stack_name, service, pattern, limit)
-        total = _print_scrub_dry_run_report(service, pattern, archive_dir, counts)
+        problems: list[str] = []
+        matched: set[str] = set()
+        counts = _scrub_count_matches(
+            env, bay_dir, stack_name, service, pattern, limit, problems=problems, matched=matched
+        )
+        total = _print_scrub_dry_run_report(service, pattern, archive_dir, counts, problems)
+
+        if problems:
+            console.error("The search is not complete. No file was changed.")
+            raise typer.Exit(code=1)
 
         if not yes:
             # Dry-run mode ends here. Exit 0 — no files touched.
@@ -1385,6 +1546,8 @@ def logs(
         # restarted even if the scrub errors out. Each affected file gets
         # a reason=scrub audit line in .prune-log.
         operator = _operator_identity()
+        # Only the hosts with matches: the script fails on a host without the folder.
+        limit = ",".join(sorted(matched)) or limit
         try:
             _scrub_execute(env, bay_dir, stack_name, service, pattern, operator, limit)
         finally:
@@ -1416,7 +1579,7 @@ def logs(
         raise typer.Exit(code=1)
 
     # ── default: forward to `docker logs` on the target host ─────────
-    limit = _resolve_target_host(cx, region)
+    limit = resolve_region_limit(cx, env, region)
 
     parts = ["docker", "logs"]
     parts.extend(["--tail", str(tail)])
@@ -1469,7 +1632,7 @@ def restart(
 
     _validate_env(env, root)
 
-    limit = _resolve_target_host(cx, region)
+    limit = resolve_region_limit(cx, env, region)
 
     # Resolve service list
     services = service or []

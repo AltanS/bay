@@ -187,6 +187,13 @@ def resolve(ctx: typer.Context, project: str | None) -> tuple[Any, Path | None]:
     return proj, (here.parent if here and name == project else None)
 
 
+#: ``--all-boxes`` of a ``plan`` or ``up`` with no project: it changes nothing.
+ALL_BOXES_NOTE = (
+    "--all-boxes changes nothing here: a run with no --project deploys every box of the "
+    "box environment"
+)
+
+
 def whole_env_fleet(
     ctx: typer.Context, project: str | None, at: str | None = None
 ) -> Context | None:
@@ -428,7 +435,7 @@ def run_adopt(
     ctx: typer.Context, name: str, *, toml_path: str | None, check: bool, as_json: bool
 ) -> None:
     """``bay toml move <name> --to repo`` (and its alias ``bay adopt``): run and print."""
-    from bay_cli import adopt as adoptmod
+    from bay_cli import adopt as adoptmod, fleetsync
 
     json_out = console.want_json(as_json)
     try:
@@ -437,7 +444,8 @@ def run_adopt(
     except BayError as exc:
         if not json_out:
             raise
-        _json_error(exc)
+        extra = {"reason": exc.reason} if isinstance(exc, fleetsync.SyncError) else None
+        _json_error(exc, extra)
     if json_out:
         _echo_json(result)
         return
@@ -583,11 +591,14 @@ def plan(
                     box_check=remote,
                     allow_unsupported=allow_unsupported,
                     data=data,
+                    force_code=force_code,
                 )
                 if saved is not None:
                     result = planmod.recheck_env(env_cx, saved, opts, cwd=Path.cwd())
                 else:
                     result = planmod.make_env_plan(env_cx, opts, cwd=Path.cwd())
+                if all_boxes:
+                    result["notes"].append(ALL_BOXES_NOTE)
                 result["fleet_sync"] = pulled.to_dict() if pulled else None
                 planmod.save(env_cx, result)
             else:
@@ -711,11 +722,16 @@ def _apply(
                     project, env_cx = str(saved["project"]), None
             if env_cx is not None:
                 opts = planmod.PlanOptions(
-                    env=env, allow_unsupported=allow_unsupported, data=data
+                    env=env,
+                    allow_unsupported=allow_unsupported,
+                    data=data,
+                    force_code=force_code,
                 )
                 result = applymod.up_env(
                     env_cx, opts, plan_id=plan_id, cwd=Path.cwd(), **common
                 )
+                if all_boxes:
+                    result["notes"] = [*(result.get("notes") or []), ALL_BOXES_NOTE]
             else:
                 proj, cwd_repo = resolve(ctx, project)
                 opts = planmod.PlanOptions(

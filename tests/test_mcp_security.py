@@ -235,7 +235,7 @@ def world(tmp_path: Path, bayd: Bayd, monkeypatch: pytest.MonkeyPatch) -> World:
             super().__init__(args, *rest, **options)
 
     monkeypatch.setattr(tools_read, "run_bay_cli", read_run)
-    monkeypatch.setattr(tools_deploy, "_cached_infra_choice", lambda _fleet: False)
+    monkeypatch.setattr(tools_deploy, "_cached_infra_choice", lambda *_a, **_k: False)
     monkeypatch.setattr(subprocess, "Popen", Recorder)
     return made
 

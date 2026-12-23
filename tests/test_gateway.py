@@ -231,12 +231,13 @@ class TestGetControlHostSingleServer:
         )
         assert _get_control_host(bay_dir) is None
 
-    def test_single_server_with_region_returns_none(self, tmp_path: Path) -> None:
+    def test_single_server_with_region_is_an_error(self, tmp_path: Path) -> None:
         bay_dir = _make_consumer(tmp_path)
         (tmp_path / "hosts" / "production").write_text(
             "[production]\n10.0.0.1\n"
         )
-        assert _get_control_host(bay_dir, region="eu") is None
+        with pytest.raises(BayError, match="Unknown region 'eu'"):
+            _get_control_host(bay_dir, region="eu")
 
     def test_missing_inventory_returns_none(self, tmp_path: Path) -> None:
         bay_dir = _make_consumer(tmp_path)
@@ -276,10 +277,11 @@ class TestGetControlHostMultiRegion:
         (tmp_path / "hosts" / "production").write_text(self._MULTI_REGION_INV)
         assert _get_control_host(bay_dir, region="na") == "5.6.7.8"
 
-    def test_unknown_region_returns_none(self, tmp_path: Path) -> None:
+    def test_unknown_region_is_an_error(self, tmp_path: Path) -> None:
         bay_dir = _make_consumer(tmp_path)
         (tmp_path / "hosts" / "production").write_text(self._MULTI_REGION_INV)
-        assert _get_control_host(bay_dir, region="unknown") is None
+        with pytest.raises(BayError, match="Unknown region 'unknown'.*eu, na"):
+            _get_control_host(bay_dir, region="unknown")
 
     def test_headscale_control_region_in_config(self, tmp_path: Path) -> None:
         bay_dir = _make_consumer(tmp_path)

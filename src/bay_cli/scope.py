@@ -9,11 +9,12 @@ these holds (``docs/plan.md``, "Which boxes a run touches"):
 1. It is the box of the project.
 2. It is the old box of a move.
 3. The plan has a route or tailnet_host step and the box is ``[tailnet] ingress_box``
-   (without one, a tailnet_host step deploys the whole env).
+   (without one, the step deploys the whole env).
 4. The build surface changed (:func:`changed_builds`): every box that renders
    something a push build depends on (:func:`receiver_boxes`).
-5. The plan has a compile step for a container of another project (or of no
-   project) on that box. A planned step must run where it is planned.
+5. The plan has a compile step for a container or a shared resource on that box: of
+   another project, of no project, or of another env of this project. A planned step
+   must run where it is planned. A box that an entry leaves counts too.
 
 A box that shares an inventory host with a box of the scope is in the scope
 too: Ansible deploys hosts, not boxes, so the run reaches it anyway.
@@ -53,8 +54,8 @@ WHY_NO_PROJECT = "no project: the run covers the whole environment"
 WHY_EVERY_HOST = "the scope holds every host of the box environment"
 WHY_TAILNET = "the plan changes the tailnet allowlist of every box"
 WHY_NO_INGRESS = (
-    "the plan changes a tailnet host and bay.fleet.toml names no [tailnet] ingress_box "
-    "(the Headscale box that renders the DNS record)"
+    "the plan changes a route or a tailnet host and bay.fleet.toml names no [tailnet] "
+    "ingress_box (the box that serves the routes and renders the DNS records)"
 )
 WHY_UNPLACED = "a planned step cannot be placed on one box"
 WHY_NO_MAP = "no host map"
@@ -204,13 +205,17 @@ def receiver_boxes(
     return out
 
 
-# ── rule 5: planned steps of other projects ─────────────────────────────────
+# ── rule 5: planned steps ───────────────────────────────────────────────────
 
 
 def _step_regions(
     step: Mapping[str, Any], current: Mapping[str, Any], wanted: Mapping[str, Any]
 ) -> list[str] | None:
-    """The ``regions`` of the entry a compile step changes; [] for every box, None: unknown."""
+    """The ``regions`` of the entry a compile step changes; [] for every box, None: unknown.
+
+    The regions of the old and of the new entry together: a box that the entry
+    leaves must run too, or it keeps the container.
+    """
     kind = step.get("kind")
     name = step.get("container") or step.get("resource")
     if kind == "job":
@@ -219,15 +224,43 @@ def _step_regions(
         name = job.get("of") if isinstance(job, Mapping) else None
     if not name:
         return None
-    entry = _entries(wanted).get(str(name)) or _entries(current).get(str(name))
-    if entry is None:
+    found = [_entries(d).get(str(name)) for d in (current, wanted)]
+    entries = [e for e in found if e is not None]
+    if not entries:
         return None
-    regions = entry.get("regions")
-    return [str(r) for r in regions] if isinstance(regions, list) else []
+    out: list[str] = []
+    for entry in entries:
+        regions = entry.get("regions")
+        if not isinstance(regions, list) or not regions:
+            return []
+        out.extend(str(r) for r in regions if str(r) not in out)
+    return out
+
+
+def region_of(boxes: Mapping[str, Any], name: str) -> str | None:
+    """The region of a box: its ``group``, else its ``env``.
+
+    A box with no ``group`` is alone in its box env, and the env name is an
+    inventory group of its hosts, so the compiler writes it as the region.
+    """
+    box = boxes.get(name) or {}
+    region = box.get("group") or box.get("env")
+    return str(region) if region else None
 
 
 def _groups(boxes: Mapping[str, Any], names: Iterable[str]) -> dict[str, str | None]:
-    return {n: (boxes.get(n) or {}).get("group") for n in names}
+    return {n: region_of(boxes, n) for n in names}
+
+
+def active_on(entry: Mapping[str, Any], region: str | None) -> bool:
+    """True when ``deploy.yml`` runs a compiled entry on a box of ``region``.
+
+    An entry with no ``regions`` runs on every box.
+    """
+    regions = entry.get("regions")
+    if not isinstance(regions, list) or not regions:
+        return True
+    return region is not None and region in [str(r) for r in regions]
 
 
 # ── the scope ───────────────────────────────────────────────────────────────
@@ -286,9 +319,12 @@ def compute(
 
     if all_boxes:
         return Result(whole(WHY_FLAG, everything, reasons))
-    if not isinstance(ingress, str) and any(s.get("kind") == "tailnet_host" for s in steps):
-        # The Headscale box must render the new DNS record, and without an
-        # ingress box Bay cannot name it: deploy every box of the env.
+    if not isinstance(ingress, str) and any(
+        s.get("kind") in ("route", "tailnet_host") for s in steps
+    ):
+        # The old ingress box still serves a removed route, and the Headscale box
+        # must render the DNS records. Without an ingress box Bay cannot name
+        # either one: deploy every box of the env.
         return Result(
             whole(WHY_NO_INGRESS, everything, reasons),
             [f"this run deploys every box of {', '.join(envs)}: {WHY_NO_INGRESS}"],
@@ -299,15 +335,16 @@ def compute(
             [f"this run deploys every box of {', '.join(envs)}: {WHY_TAILNET}"],
         )
 
-    # Rule 5: a compile step of another project (or of none) runs where it is planned.
+    # Rule 5: a compile step runs where it is planned. The services file holds every env
+    # of the project, so a step of another env can sit on another box.
     for step in steps:
         if step.get("source") == "box" or step.get("kind") in ("route", "move", "tailnet"):
             continue
-        if project is not None and step.get("project") == project:
-            continue  # this project's own containers: its box (rule 1) or the old box (rule 2)
         regions = (
             None if step.get("kind") == "fleet" else _step_regions(step, current, wanted or {})
         )
+        if not regions and project is not None and step.get("project") == project:
+            continue  # no region to place it: the project's box (rule 1) or the old one (rule 2)
         if not regions:
             what = step.get("container") or step.get("resource")
             why = f"{WHY_UNPLACED} (step {step.get('kind')} {what})"
@@ -394,6 +431,36 @@ def compute(
         },
         notes,
         maps,
+    )
+
+
+def other_envs(fleet_doc: Mapping[str, Any], envs: Iterable[str | None]) -> list[str]:
+    """The box envs of the fleet that are not in ``envs``."""
+    boxes = fleet_doc.get("boxes") or {}
+    found = {str(b["env"]) for b in boxes.values() if isinstance(b, Mapping) and b.get("env")}
+    return sorted(found - {str(e) for e in envs if e})
+
+
+def lost_ingress_note(
+    fleet_doc: Mapping[str, Any],
+    steps: Sequence[Mapping[str, Any]],
+    envs: Sequence[str | None],
+) -> str | None:
+    """The note of a plan that removes a route while the fleet names no ingress box.
+
+    The run deploys every box of ``envs``. The old ingress box can be in another
+    box env, and Bay cannot tell: bay.fleet.toml does not name it any more.
+    """
+    ingress = (fleet_doc.get("tailnet") or {}).get("ingress_box")
+    if isinstance(ingress, str) or not any(s.get("kind") == "route" for s in steps):
+        return None
+    others = other_envs(fleet_doc, envs)
+    if not others:
+        return None
+    return (
+        "a tailnet route leaves and bay.fleet.toml names no ingress_box; when the old ingress "
+        "box is in another box environment, it still serves the route: run "
+        + " or ".join(f"`bay deploy {e}`" for e in others)
     )
 
 

@@ -29,7 +29,8 @@ from bay_cli.context import cache_dir_for
 REPOS_DIR = "repos"
 
 _SCP_RE = re.compile(r"^(?:[^@/:]+@)?([^/:]+):(?!//)(.+)$")
-_URL_RE = re.compile(r"^[a-z][a-z0-9+.-]*://(?:[^@/]+@)?([^/:]+)(?::\d+)?(/.*)?$", re.IGNORECASE)
+#: The user part ends at the last ``@`` before the path, as in :data:`_USERINFO_RE`.
+_URL_RE = re.compile(r"^[a-z][a-z0-9+.-]*://(?:[^/]*@)?([^/:@]+)(?::\d+)?(/.*)?$", re.IGNORECASE)
 
 
 def normalize_url(url: str) -> str:
@@ -80,6 +81,38 @@ def redact_url(text: str) -> str:
     return _HTTP_USER_RE.sub(r"\1***@", _PASSWORD_RE.sub(r"\1:***@", text))
 
 
+_USERINFO_RE = re.compile(r"^([a-z][a-z0-9+.-]*://)([^/?#]*)@", re.IGNORECASE)
+
+
+def strip_credentials(url: str) -> str:
+    """``url`` with no secret in it, in a form that git can still clone.
+
+    An http(s) URL loses its whole user part (a token can be the user or the
+    password). Any other ``scheme://`` URL loses only the password, because SSH
+    needs its user (``ssh://git@``). ``git@host:path`` and a local path have no
+    password and stay as they are. :func:`redact_url` is for text that a person
+    reads: its ``***@`` cannot be cloned.
+    """
+    match = _USERINFO_RE.match(url)
+    if match is None:
+        return url
+    scheme, userinfo = match.groups()
+    rest = url[match.end() :]
+    if scheme.lower() in ("http://", "https://"):
+        return scheme + rest
+    user = userinfo.partition(":")[0]
+    return f"{scheme}{user}@{rest}" if user else scheme + rest
+
+
+#: The warning of ``bay init`` and ``bay adopt`` when :func:`strip_credentials` took something.
+CREDENTIALS_LEFT_OUT = (
+    "the origin URL has a user part (a user name, a password or a token). Bay left it out of "
+    "the lock, because the fleet repo must hold no secret. A clone of a private repo now needs "
+    "a git credential helper on this machine, and an entry in [repo_tokens] of bay.fleet.toml "
+    "for a build on the box"
+)
+
+
 def cache_slug(url: str) -> str:
     """A directory name for ``url``: readable, and the same for every form of it.
 
@@ -119,12 +152,12 @@ def ensure_cache(fleet_root: Path, url: str, *, fetch: bool) -> tuple[Path | Non
     if not (path / "HEAD").is_file():
         problem = gitrepo.clone_mirror(url, path)
         if problem:
-            return None, f"cannot clone {url} into {path}: {problem}"
+            return None, f"cannot clone {redact_url(url)} into {path}: {problem}"
         return path, None
     if fetch:
         problem = gitrepo.fetch_prune(path)
         if problem:
-            return path, f"cannot fetch {url} into the cache: {problem}"
+            return path, f"cannot fetch {redact_url(url)} into the cache: {problem}"
     return path, None
 
 
@@ -178,7 +211,7 @@ def find_commit(
         if full is not None and cache is not None:
             return Found(cache, full, "cache")
     where = [f"the checkout {checkout}"] if checkout is not None else []
-    where.append(f"the cache of {url}")
+    where.append(f"the cache of {redact_url(url)}")
     detail = f" ({problem})" if problem else ""
     return Found(
         None,

@@ -186,9 +186,13 @@ def pull(ctx: typer.Context) -> None:
             )
         if not st.behind:
             console.success(f"the fleet is up to date with {st.upstream}")
+            console.emit_result({"pulled": 0, "upstream": st.upstream}, command="fleet pull")
             return
         pulled = fleetsync.fast_forward(cx.fleet_root)
         console.success(pulled.line())
+        console.emit_result(
+            {**pulled.to_dict(), "upstream": st.upstream}, command="fleet pull"
+        )
 
 
 def push(ctx: typer.Context) -> None:
@@ -202,11 +206,18 @@ def push(ctx: typer.Context) -> None:
         st = _remote_fleet(cx, "push")
         if not st.ahead:
             console.success(f"nothing to push: the fleet has no commit that {st.upstream} lacks")
+            console.emit_result(
+                {"pushed": 0, "rebased": False, "upstream": st.upstream}, command="fleet push"
+            )
             return
         done = fleetsync.push_with_rebase(cx.fleet_root, attempts=1)
         if done.pushed:
             how = " after a rebase onto the remote" if done.rebased else ""
             console.success(f"pushed {st.ahead} commit(s) to {st.upstream}{how}")
+            console.emit_result(
+                {"pushed": st.ahead, "rebased": bool(done.rebased), "upstream": st.upstream},
+                command="fleet push",
+            )
             return
         files = f" Conflicting files: {', '.join(done.conflicts)}." if done.conflicts else ""
         raise fleetsync.SyncError(

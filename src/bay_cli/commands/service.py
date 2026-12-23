@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import typer
+from rich.markup import escape
 from rich.table import Table
 
 from bay_cli import ansible as _ansible
@@ -262,9 +263,10 @@ def show(ctx: typer.Context, name: str = typer.Argument(help="Service or accesso
     yaml.dump({name: svc}, buf)
 
     console.console.print()
-    console.console.print(f"[bold]{name}[/bold]")
+    console.console.print(f"[bold]{escape(name)}[/bold]", emoji=False)
     console.console.print()
-    console.console.print(buf.getvalue().rstrip())
+    # The YAML of the entry is text: `[/x]` or `[eu]` in it is not Rich markup.
+    console.console.print(buf.getvalue().rstrip(), markup=False, highlight=False, emoji=False)
     console.console.print()
 
     # Show link environment variable names
@@ -278,7 +280,9 @@ def show(ctx: typer.Context, name: str = typer.Argument(help="Service or accesso
         for target, link_cfg in links.items():
             prefix = link_env_var_name(target)
             region = link_cfg.get("region", "?")
-            console.console.print(f"  {target} (region: {region})")
+            console.console.print(
+                f"  {target} (region: {region})", markup=False, highlight=False, emoji=False
+            )
             console.console.print(f"    LINKS_{prefix}_HOST")
             console.console.print(f"    LINKS_{prefix}_PORT")
             console.console.print(f"    LINKS_{prefix}_URL")
@@ -523,6 +527,11 @@ def prune_webhooks(
     ones bay service add-webhook makes, for every pinned project. A hook
     under any other domain is never touched.
 
+    It deletes nothing when it cannot tell the targets: a pinned commit it
+    cannot read, a services.yml that is missing or edited by hand, or a fleet
+    that is behind its remote, diverged, or cannot be fetched. Exit 1 when
+    GitHub refused a delete.
+
     Since 2.28.0 the token comes from your gh login first (gh auth login),
     else from github_admin_token in the vault of --env. It needs write
     access to the webhooks of the repo (classic token: repo or
@@ -538,6 +547,27 @@ def prune_webhooks(
     With --json it cannot ask, so it deletes only with --yes.
     """
     _prune_webhooks(context_or_cwd(ctx), repo, env, dry_run=dry_run)
+
+
+def _stale_fleet(cx: Any) -> str | None:
+    """Why the pins of this checkout may be old (after one fetch), or None.
+
+    A fleet that is no git repo, or has no remote, has nothing to be behind.
+    """
+    from bay_cli import fleetsync
+
+    st = fleetsync.state(cx.fleet_root)
+    if not st.is_git or st.no_remote:
+        return None
+    if st.unreachable:
+        return f"cannot fetch the fleet remote: {st.unreachable}"
+    if st.upstream is None:
+        return "the fleet branch tracks no remote branch"
+    if st.diverged:
+        return fleetsync.diverged_message(st)
+    if st.behind:
+        return f"the fleet is {st.behind} commit(s) behind {st.upstream}"
+    return None
 
 
 def _prune_webhooks(
@@ -608,17 +638,21 @@ def _prune_webhooks(
         raise
     orphans = find_orphan_hooks(hooks, domains, claimed, keep)
 
-    def emit(orphan_rows: list[dict[str, Any]], deleted: list[Any]) -> None:
+    def emit(
+        orphan_rows: list[dict[str, Any]], deleted: list[Any], failed: list[Any] | None = None
+    ) -> None:
         if console.is_json_mode():
             console.emit_result(
                 {
                     "repo": repo,
                     "orphans": orphan_rows,
                     "deleted": deleted,
+                    "failed": failed or [],
                     "dry_run": dry_run,
                     "token_source": token.source,
                 },
                 command="service.prune-webhooks",
+                ok=not failed,
             )
 
     if not orphans:
@@ -651,6 +685,12 @@ def _prune_webhooks(
     ]
 
     if dry_run:
+        stale = _stale_fleet(cx)
+        if stale:
+            console.warning(
+                f"This list may be wrong: {stale}. Another machine may have deployed one of "
+                "these containers."
+            )
         emit(orphan_summary, [])
         return
 
@@ -663,6 +703,15 @@ def _prune_webhooks(
             hint=f"Read the list with: bay --json service prune-webhooks {repo} --dry-run. "
             "Then run it again with bay --yes --json to delete them.",
         )
+    # A pin that another machine pushed is not in this checkout yet: its live
+    # hook looks like an orphan here.
+    stale = _stale_fleet(cx)
+    if stale:
+        raise BayError(
+            f"no hook was deleted: {stale}, so a hook that looks like an orphan here can be live",
+            hint="Bring the fleet in step with its remote (bay fleet pull), then run this again. "
+            "--dry-run shows the list without a delete.",
+        )
     if not console.is_yes_mode():
         if not Confirm.ask(f"Delete {len(orphans)} orphan webhook(s) from {repo}?", default=False):
             console.info("Aborted")
@@ -670,6 +719,7 @@ def _prune_webhooks(
 
     # 8. Delete
     deleted_ids: list[int | str] = []
+    failed_ids: list[int | str] = []
     for h in orphans:
         hook_id = h.get("id")
         hook_url_val = (h.get("config") or {}).get("url", "")
@@ -678,11 +728,14 @@ def _prune_webhooks(
         except BayError as exc:
             # The text of a BayError from GitHubHooks holds no credential.
             console.warning(f"Failed to delete hook {hook_id}: {exc}")
+            failed_ids.append(hook_id)
             continue
         console.success(f"Deleted hook {hook_id}: {hook_url_val}")
         deleted_ids.append(hook_id)
 
-    emit(orphan_summary, deleted_ids)
+    emit(orphan_summary, deleted_ids, failed_ids)
+    if failed_ids:
+        raise typer.Exit(1)
 
 
 # ── add-webhook command (2.27.0) ───────────────────────────────────────────

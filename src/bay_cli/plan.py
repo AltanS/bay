@@ -65,7 +65,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from bay_cli import gitrepo, layout, lockfile, reposource
+from bay_cli import boxvars, gitrepo, layout, lockfile, reposource
 from bay_cli import scope as scopemod
 from bay_cli.context import Context
 from bay_cli.errors import BayError, ErrorCode
@@ -128,6 +128,11 @@ class ProjectRef:
     cwd: Path | None = None
     #: Lines for the reader: a lock move, a cache that could not be fetched.
     notes: list[str] = field(default_factory=list)
+    #: Why the repo cache could not be fetched, when WANTED is read from it. A plan
+    #: with no ``--at`` is then blocked (:func:`stale_cache_blocker`).
+    fetch_problem: str | None = None
+    #: The repo cache for :func:`_order_repos`, fetched once per project read.
+    order_cache: list[Path] | None = field(default=None, repr=False, compare=False)
 
     @property
     def primary_env(self) -> str:
@@ -252,8 +257,25 @@ def load_project(
         )
     ref = ProjectRef(**base, checkout=cache, toml_path=toml_path, source="cache")
     if problem:
+        ref.fetch_problem = problem
         ref.notes.append(f"{problem}; the plan reads what the cache already holds")
     return ref
+
+
+def stale_cache_blocker(proj: ProjectRef, at: str | None) -> str | None:
+    """A blocker when WANTED comes from a repo cache that could not be fetched.
+
+    The cache can be old, and then ``bay up`` moves the project back to an old
+    commit. ``--at`` names the commit, so nothing is guessed: no blocker. The
+    readers (``bay show``) only get the note of :func:`load_project`.
+    """
+    if proj.fetch_problem is None or at is not None:
+        return None
+    return (
+        f"{proj.fetch_problem}; the cache can be old, so the newest commit of {proj.name} is "
+        "not known. Restore the access to the repo, pass --at <commit>, or run the command "
+        "inside a checkout of the repo"
+    )
 
 
 def project_containers(
@@ -746,20 +768,26 @@ def _map_files(
 ) -> None:
     """Copy each file mounted from beside the bay.toml to ``files/<target>`` in the copy.
 
-    ``<target>`` is the adopted path of every env in the lock, else
-    ``<name>/<from>``. A ``from`` that is not beside the toml is left alone:
-    the compiler then reads the old place ``files/<target>``.
+    One ``<target>`` per env, as the compiler reads it: the adopted path that
+    the lock records for that env, else ``<name>/<from>``. An env that the lock
+    records and the bay.toml no longer has keeps its adopted path. A ``from``
+    that is not beside the toml is left alone: the compiler then reads the old
+    place ``files/<target>``.
     """
-    adopted: dict[str, set[str]] = {}
-    for record in ((lock or {}).get("envs") or {}).values():
+    adopted: dict[str, dict[str, str]] = {}
+    for env, record in ((lock or {}).get("envs") or {}).items():
         files = ((record or {}).get("adopted") or {}).get("files") or {}
-        for key, target in files.items():
-            adopted.setdefault(str(key), set()).add(str(target))
+        adopted[str(env)] = {str(key): str(target) for key, target in files.items()}
+    deploy = doc.get("deploy")
+    envs = [str(e) for e in deploy] if isinstance(deploy, Mapping) else []
     for rel in _mount_sources(doc):
         source = toml_dir / rel
         if not source.exists() or ".." in Path(rel).parts:
             continue
-        for target in sorted(adopted.get(rel) or {f"{name}/{rel}"}):
+        own = f"{name}/{rel}"
+        targets = {files[rel] for files in adopted.values() if rel in files}
+        targets |= {own for env in envs if rel not in adopted.get(env, {})}
+        for target in sorted(targets or {own}):
             dest = out.root / FILES_DIR / target
             if dest.is_dir() and not dest.is_symlink():
                 shutil.rmtree(dest)
@@ -787,6 +815,8 @@ def _copy_box_group_vars(src: Path, root: Path) -> None:
         if entry.is_dir():
             paths = sorted([*entry.glob("*.yml"), *entry.glob("*.yaml")])
             dest_dir = root / "group_vars" / entry.name
+            # Also with no plain file in it: the folder hides a flat <group>.yml.
+            dest_dir.mkdir(parents=True, exist_ok=True)
         elif entry.suffix in (".yml", ".yaml"):
             paths = [entry]
             dest_dir = root / "group_vars"
@@ -1046,6 +1076,32 @@ def compiled_fleet(
 
 
 # ── PINNED on disk ──────────────────────────────────────────────────────────
+
+_COMMIT_RE = re.compile(r"[0-9a-f]{7,64}")
+
+
+def services_at(cx: Context, commit: str) -> dict[str, Any] | None:
+    """The services file the fleet held at ``commit``, or None.
+
+    None when the local fleet repo does not know the commit, and for a file
+    that bay did not write (a fleet before ``bay import``): its entries have
+    another form, so a compare would say nothing.
+    """
+    import yaml
+
+    from bay_cli import compiler
+
+    if not _COMMIT_RE.fullmatch(commit):
+        return None  # it comes from a box: never an option or a path for git
+    raw = gitrepo.show_file(cx.fleet_root, commit, GENERATED_SERVICES.as_posix())
+    if raw is None:
+        return None
+    try:
+        recorded, body = compiler.split_header(raw.decode("utf-8"))
+        data = yaml.safe_load(body)
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return None
+    return data if recorded is not None and isinstance(data, dict) else None
 
 
 def current_services(cx: Context) -> tuple[dict[str, Any], str]:
@@ -1322,6 +1378,77 @@ def _egress_ports_step(
     return _step("container", "update", "shared", reason, container=name, project=project)
 
 
+#: Who can reach a container, by :func:`_reach`.
+_REACH_WORDS = ("no route", "tailnet only", "public")
+
+
+def _reach(entry: Mapping[str, Any]) -> int:
+    """0: no route (an ``internal`` service). 1: only the tailnet. 2: the internet.
+
+    A routed entry with no ``access`` is public, as the traefik role reads it.
+    """
+    access = entry.get("access")
+    if access == "vpn":
+        return 1
+    return 2 if access == "public" or entry.get("domains") else 0
+
+
+def _paths(entry: Mapping[str, Any], key: str) -> list[str]:
+    value = entry.get(key)
+    return [str(p) for p in value] if isinstance(value, list) else []
+
+
+def _has_password(entry: Mapping[str, Any]) -> bool:
+    middleware = entry.get("middleware")
+    return isinstance(middleware, Mapping) and bool(middleware.get("basic_auth"))
+
+
+def _exposure_step(
+    name: str, old: Mapping[str, Any], new: Mapping[str, Any], *, project: str | None
+) -> dict[str, Any] | None:
+    """A step of its own when more people can reach a container that exists.
+
+    ``shared``, so ``bay approve`` must name a reason, when the access gets wider
+    (no route, tailnet only, public), the password goes, a locked path of a
+    public site is locked no more, or a path of a tailnet site opens. A narrower
+    exposure is only the ``safe`` container update, and so is a new container:
+    else every first deploy of a site would need an approval.
+    """
+    before, after = _reach(old), _reach(new)
+    if after == 0:
+        return None
+    wider: list[str] = []
+    if after > before:
+        wider.append(f"the access goes from {_REACH_WORDS[before]} to {_REACH_WORDS[after]}")
+    if _has_password(old) and not _has_password(new):
+        wider.append("the password is removed")
+    locked = _paths(old, "vpn_routes") if before == 2 else []
+    if after == 2:
+        unlocked = [p for p in locked if p not in _paths(new, "vpn_routes")]
+        if unlocked:
+            wider.append(f"{', '.join(unlocked)} is no longer locked to the tailnet")
+    else:
+        # A site that was public had every path open but the locked ones.
+        shut = _paths(old, "public_routes")
+        opened = [
+            p
+            for p in _paths(new, "public_routes")
+            if (p in locked if before == 2 else p not in shut)
+        ]
+        if opened:
+            wider.append(f"{', '.join(opened)} opens to the public")
+    if not wider:
+        return None
+    return _step(
+        "container",
+        "update",
+        "shared",
+        f"more people can reach {name}: {'; '.join(wider)}",
+        container=name,
+        project=project,
+    )
+
+
 def _pitr_of(entry: Mapping[str, Any]) -> Mapping[str, Any] | None:
     backup = entry.get("backup")
     pitr = backup.get("pitr") if isinstance(backup, Mapping) else None
@@ -1456,6 +1583,9 @@ def _container_steps(
         )
     ]
 
+    exposure_step = _exposure_step(name, old, new, project=project)
+    if exposure_step is not None:
+        steps.append(exposure_step)
     fleet_step = _egress_fleet_step(name, old, new, project=project)
     if fleet_step is not None:
         steps.append(fleet_step)
@@ -1737,12 +1867,160 @@ def diff_steps(
         steps.append(
             _step("fleet", "update", "shared", "the deploy webhook changes", resource="webhook")
         )
+    allowlist = _allowlist_step(current, wanted)
+    if allowlist is not None:
+        steps.append(allowlist)
     steps.extend(_job_steps(current, wanted, project=project, mine=mine, owners=owners))
     steps.extend(_backup_steps(current, wanted, project=project, mine=mine, owners=owners))
     steps.extend(_volume_owner_steps(current, wanted, project=project, mine=mine, owners=owners))
     for i, step in enumerate(steps, start=1):
         step["id"] = f"s{i}"
     return steps
+
+
+def _allowlist_step(
+    current: Mapping[str, Any], wanted: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """The ``tailnet`` step when the compiled ``tailnet_allowlist`` changes.
+
+    PINNED against WANTED, like every other step, so a committed edit of
+    ``[tailnet] allowlist`` shows too. Not set and an empty list are two
+    settings; the order of the addresses means nothing.
+    """
+
+    def words(value: Any) -> str:
+        if value is None:
+            return "not set"
+        return ", ".join(str(v) for v in value) or "empty"
+
+    before, after = current.get("tailnet_allowlist"), wanted.get("tailnet_allowlist")
+    if (before is None) == (after is None) and set(before or []) == set(after or []):
+        return None
+    return _step(
+        "tailnet",
+        "update",
+        "shared",
+        f"the tailnet allowlist changes from {words(before)} to {words(after)}; it replaces "
+        "vpn_allowed_ips, the vpn-only allowlist of every box",
+        resource="allowlist",
+    )
+
+
+def _box_part(data: Mapping[str, Any], names: set[str], *, hook: bool) -> dict[str, Any]:
+    """The part of a services file that belongs to the containers ``names``.
+
+    Their entries, jobs, backups and volume owners, the tailnet allowlist (every
+    box enforces it), and with ``hook`` the deploy webhook.
+    """
+    out: dict[str, Any] = {}
+    for section, owner_key in (
+        ("accessories", None),
+        ("services", None),
+        ("jobs", "of"),
+        ("volume_backups", "container"),
+        ("volume_owners", "container"),
+    ):
+        block = data.get(section)
+        if isinstance(block, Mapping):
+            out[section] = {
+                k: v
+                for k, v in block.items()
+                if isinstance(v, Mapping) and (str(v.get(owner_key)) if owner_key else k) in names
+            }
+    for key in ("tailnet_allowlist", *(("webhook",) if hook else ())):
+        if key in data:
+            out[key] = data[key]
+    return out
+
+
+#: In the reason of every :func:`catch_up_steps` step, and of no other step.
+BEHIND_WORDS = "still runs fleet commit"
+
+
+def catch_up_steps(
+    cx: Context,
+    boxes: Mapping[str, Any],
+    box_env: str,
+    in_scope: Collection[str],
+    entries: Sequence[Mapping[str, Any]],
+    current: Mapping[str, Any],
+    wanted: Mapping[str, Any],
+    planned: Sequence[Mapping[str, Any]],
+    diff: Callable[[Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
+    host_map: Callable[[], Mapping[str, list[str]] | None],
+) -> list[dict[str, Any]]:
+    """The steps of boxes that run an older fleet commit than PINNED.
+
+    A ``bay up`` writes the services file of the whole fleet and deploys only the
+    boxes of its scope. On a box it skipped, PINNED moved and RUNNING did not,
+    so PINNED against WANTED (``planned``) hides what the next run does there. For
+    each box of ``in_scope`` this compares the services file of the box's own
+    commit (the ``fleet_commit`` of its receipt in ``entries``) with WANTED, for
+    the containers of that box, and returns each step that ``planned`` does not
+    hold, with its own risk and with the box and the commit in the reason.
+
+    Nothing for a box with no receipt or with a commit this repo does not know:
+    :func:`bay_cli.scope.drift_notes` names those. ``diff`` is :func:`diff_steps`
+    with the arguments of the plan. ``host_map`` is asked only when a box lags
+    and the box env has more than one box; None there: no steps.
+    """
+    known: dict[str, dict[str, Any] | None] = {}
+    behind: dict[str, tuple[str, dict[str, Any]]] = {}
+    for entry in entries:
+        receipt = entry.get("receipt")
+        commit = str(receipt.get("fleet_commit") or "") if isinstance(receipt, Mapping) else ""
+        if not commit:
+            continue
+        if commit not in known:
+            known[commit] = services_at(cx, commit)
+        base = known[commit]
+        if base is not None and base != current:
+            behind[str(entry.get("box"))] = (commit, base)
+    if not behind:
+        return []
+    names = scopemod.env_boxes(boxes, box_env)
+    hosts = host_map() if len(names) > 1 else {h: names for h in behind}
+    if hosts is None:
+        return []
+
+    def key(step: Mapping[str, Any], *, words: bool) -> tuple[Any, ...]:
+        # A safe step needs no approval, so one per container and action is enough.
+        # A shared or destructive one counts as planned only with the same reason:
+        # the box can be behind by more than the plan says.
+        kept = ("kind", "action", "risk", "container", "resource")
+        return (*(step.get(k) for k in kept), step.get("reason") if words else None)
+
+    seen = {key(s, words=s.get("risk") != "safe") for s in planned}
+    late: dict[tuple[Any, ...], tuple[dict[str, Any], list[str]]] = {}
+    for name in names:
+        if name not in in_scope:
+            continue
+        region = scopemod.region_of(boxes, name)
+        for host, (commit, base) in sorted(behind.items()):
+            if name not in hosts.get(host, []):
+                continue
+            here = {
+                str(n): e
+                for data in (base, wanted)
+                for n, e in _entries(data).items()
+                if scopemod.active_on(e, region)
+            }
+            hook = any("build" in e for e in here.values())
+            for step in diff(
+                _box_part(base, set(here), hook=hook), _box_part(wanted, set(here), hook=hook)
+            ):
+                same = key(step, words=step["risk"] != "safe")
+                if same in seen:
+                    continue
+                where = f"box {name} {BEHIND_WORDS} {commit[:12]}"
+                places = late.setdefault(same, (step, []))[1]
+                if where not in places:
+                    places.append(where)
+    out = []
+    for step, places in late.values():
+        step["reason"] = f"{step['reason']}; {', '.join(places)}"
+        out.append(step)
+    return out
 
 
 def _owner_of(
@@ -1796,7 +2074,11 @@ def _backup_steps(
     mine: set[str],
     owners: Mapping[str, str],
 ) -> list[dict[str, Any]]:
-    """One ``backup`` step per backup target that is new, changed or gone (update, safe).
+    """One ``backup`` step per backup target that is new, changed or gone (update).
+
+    Risk ``safe``, but ``shared`` when restore history goes: a backup is removed
+    from a container that stays, or it keeps fewer days. A backup that leaves
+    with its container is ``safe`` here: the container step is destructive.
 
     Two kinds: volume backups (``volume_backups``) and database backups of an
     accessory (its ``backup`` block, from ``[services.<x>.backup]`` or a fleet
@@ -1808,6 +2090,7 @@ def _backup_steps(
     raw_old, raw_new = current.get("volume_backups"), wanted.get("volume_backups")
     old_all: Mapping[str, Any] = raw_old if isinstance(raw_old, Mapping) else {}
     new_all: Mapping[str, Any] = raw_new if isinstance(raw_new, Mapping) else {}
+    stays = set(_entries(wanted))
     steps: list[dict[str, Any]] = []
     for name in sorted(set(old_all) | set(new_all)):
         old, new = old_all.get(name), new_all.get(name)
@@ -1815,6 +2098,7 @@ def _backup_steps(
             continue
         container = (new or old or {}).get("container")
         who = _owner_of(container, project=project, mine=mine, owners=owners)
+        risk = "safe"
         if old is None:
             reason = f"new volume backup of {name} ({container})"
         elif new is None:
@@ -1822,10 +2106,14 @@ def _backup_steps(
                 f"volume backup of {name} removed; the backup role removes its timer, "
                 "the restic repo stays"
             )
+            risk = "shared" if str(container) in stays else "safe"
         else:
             reason = f"volume backup of {name} changed: " + ", ".join(_changed_keys(old, new))
+            fewer = _retain_lowered(old, new)
+            if fewer is not None:
+                reason, risk = f"{reason}; {fewer}", "shared"
         steps.append(
-            _step("backup", "update", "safe", reason, container=str(container), project=who)
+            _step("backup", "update", risk, reason, container=str(container), project=who)
         )
 
     def accessory_backups(data: Mapping[str, Any]) -> dict[str, Any]:
@@ -1847,6 +2135,7 @@ def _backup_steps(
         method = (new if isinstance(new, Mapping) else old if isinstance(old, Mapping) else {}).get(
             "method", "auto"
         )
+        risk = "safe"
         if old is None:
             reason = f"new database backup of {name} ({method})"
         elif new is None:
@@ -1854,10 +2143,14 @@ def _backup_steps(
                 f"database backup of {name} removed; the backup role removes its timer, "
                 "the restic repo stays"
             )
+            risk = "shared" if name in stays else "safe"
         elif isinstance(old, Mapping) and isinstance(new, Mapping):
             reason = f"database backup of {name} changed: " + ", ".join(_changed_keys(old, new))
         else:
             reason = f"database backup of {name} changed"
+        fewer = _retain_lowered(old, new) if old is not None and new is not None else None
+        if fewer is not None:
+            reason, risk = f"{reason}; {fewer}", "shared"
         lowered = _pitr_days_lowered(old, new)
         if lowered is not None:
             # History that the next base run forgets cannot come back: approve.
@@ -1868,10 +2161,38 @@ def _backup_steps(
                 f"(base backups older than {after_days + 1} days, WAL older than "
                 f"{after_days + 2} days), and it cannot come back"
             )
-            steps.append(_step("backup", "update", "shared", reason, container=name, project=who))
-            continue
-        steps.append(_step("backup", "update", "safe", reason, container=name, project=who))
+            risk = "shared"
+        steps.append(_step("backup", "update", risk, reason, container=name, project=who))
     return steps
+
+
+#: ``backup_retain`` of ``roles/backup/defaults/main.yml``: the days a backup with
+#: no ``retain`` keeps. A fleet can set another value; the plan does not read it.
+BACKUP_RETAIN_DEFAULT = 30
+
+
+def _retain_lowered(old: Any, new: Any) -> str | None:
+    """Words for a backup that keeps fewer days than before, or None.
+
+    The next backup run then forgets the older copies.
+    """
+
+    def days(backup: Any) -> tuple[int, str] | None:
+        value: Any = backup.get("retain") if isinstance(backup, Mapping) else None
+        if value is None:
+            return BACKUP_RETAIN_DEFAULT, f"{BACKUP_RETAIN_DEFAULT} (the default)"
+        try:
+            return int(value), str(int(value))
+        except (TypeError, ValueError):
+            return None
+
+    before, after = days(old), days(new)
+    if before is None or after is None or after[0] >= before[0]:
+        return None
+    return (
+        f"it keeps {after[1]} days, not {before[1]}: the next backup run deletes the older "
+        "copies, and they cannot come back"
+    )
 
 
 def _pitr_days_lowered(old: Any, new: Any) -> tuple[int, int] | None:
@@ -2011,54 +2332,10 @@ def _truthy(value: Any) -> bool:
 def _group_var(cx: Context, box_env: str, key: str) -> Any:
     """``key`` from plain group_vars YAML: ``<box_env>`` first, then ``all``. None when unset.
 
-    Vault files and Jinja values are read as they are written; a key set
-    only in a vault file reads as unset.
+    Read in Ansible's order (:mod:`bay_cli.boxvars`). A Jinja value is returned
+    as it is written; a key set only in a vault file reads as unset.
     """
-    import yaml
-
-    for group in (box_env, "all"):
-        base = cx.fleet_root / "group_vars"
-        files = [base / f"{group}.yml"]
-        folder = base / group
-        if folder.is_dir():
-            files += sorted(folder.glob("*.yml")) + sorted(folder.glob("*.yaml"))
-        for path in files:
-            if not path.is_file():
-                continue
-            try:
-                text = path.read_text()
-                if text.startswith("$ANSIBLE_VAULT"):
-                    continue
-                data = yaml.safe_load(text)
-            except (OSError, UnicodeDecodeError, yaml.YAMLError):
-                continue
-            if isinstance(data, Mapping) and key in data:
-                return data[key]
-    return None
-
-
-def tailnet_step(cx: Context, fleet_doc: Mapping[str, Any]) -> dict[str, Any] | None:
-    """A change of the fleet's tailnet allowlist since the fleet's last commit.
-
-    Only ``allowlist``: a route change is a ``route`` step of its own.
-    """
-    data = gitrepo.show_file(cx.fleet_root, "HEAD", f"./{FLEET_FILE}")
-    if data is None:
-        return None
-    try:
-        before = (tomllib.loads(data.decode("utf-8")).get("tailnet") or {}).get("allowlist")
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return None
-    if before == (fleet_doc.get("tailnet") or {}).get("allowlist"):
-        return None
-    return _step(
-        "tailnet",
-        "update",
-        "shared",
-        "the tailnet allowlist in bay.fleet.toml changed since the last fleet commit; "
-        "it replaces vpn_allowed_ips, the vpn-only allowlist of every box",
-        resource="allowlist",
-    )
+    return boxvars.group_var(cx.fleet_root, (box_env, "all"), key)[1]
 
 
 # ── RUNNING ─────────────────────────────────────────────────────────────────
@@ -2243,29 +2520,97 @@ def code_order(repos: Sequence[Path], pin: str, running: str) -> str:
     return "unknown"
 
 
-def _code_orderer(proj: ProjectRef) -> CodeOrder:
-    """:func:`code_order` for ``proj``: the checkout first, then the repo cache.
+def _order_cache(proj: ProjectRef) -> list[Path]:
+    """The fleet's repo cache of ``proj``, fetched once; empty when it is the checkout.
 
-    A checkout may be stale: a push deployed a commit it never fetched. So
-    when the checkout cannot order the two, the fleet's repo cache is fetched
-    (once per plan) and asked.
+    A checkout may be stale: a push deployed a commit it never fetched. So the
+    cache is asked when the checkout cannot order two commits.
     """
-    cache: list[Path] | None = None
+    if proj.in_fleet or not proj.repo:
+        return []
+    if proj.order_cache is None:
+        path, _ = reposource.ensure_cache(
+            proj.cx.fleet_root, proj.repo, fetch=proj.source != "cache"
+        )
+        same = path is not None and path.resolve() == proj.checkout.resolve()
+        proj.order_cache = [path] if path is not None and not same else []
+    return proj.order_cache
+
+
+def _code_orderer(proj: ProjectRef) -> CodeOrder:
+    """:func:`code_order` for ``proj``: the checkout first, then the repo cache."""
 
     def order(pin: str, running: str) -> str:
-        nonlocal cache
         where = code_order([proj.checkout], pin, running)
-        if where != "unknown" or proj.in_fleet or not proj.repo:
+        if where != "unknown":
             return where
-        if cache is None:
-            path, _ = reposource.ensure_cache(
-                proj.cx.fleet_root, proj.repo, fetch=proj.source != "cache"
-            )
-            same = path is not None and path.resolve() == proj.checkout.resolve()
-            cache = [path] if path is not None and not same else []
+        cache = _order_cache(proj)
         return code_order(cache, pin, running) if cache else where
 
     return order
+
+
+def descends(proj: ProjectRef, older: str, newer: str) -> bool | None:
+    """Is ``newer`` a descendant of ``older`` (or the same commit)? None: Bay cannot tell.
+
+    Unlike :func:`code_order` it keeps two answers apart: two commits on
+    different branches (False) and a commit that no repo holds (None).
+    """
+    answer = gitrepo.is_ancestor(proj.checkout, older, newer)
+    if answer is None:
+        for repo in _order_cache(proj):
+            answer = gitrepo.is_ancestor(repo, older, newer)
+    return answer
+
+
+def pin_order(
+    proj: ProjectRef, env: str, pinned: str | None, wanted: str | None
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(steps, notes)``: a ``destructive`` step when WANTED is not newer than PINNED.
+
+    A stale checkout, an old ``--at`` or a rewritten history would move the
+    config and the code of the project back. ``bay rollback`` is the verb for
+    that, so ``bay up`` needs an approval. A project in the fleet compares the
+    last commits that touched its folder. A note and no step when no repo holds
+    both commits.
+    """
+    if not pinned or not wanted:
+        return [], []
+    if proj.in_fleet:
+        pinned = gitrepo.last_change(proj.checkout, proj.scope_spec, pinned) or pinned
+    if wanted.startswith(pinned):
+        return [], []
+    old, new = pinned[:12], wanted[:12]
+    forward = descends(proj, pinned, wanted)
+    if forward is None:
+        return [], [
+            f"Bay cannot tell whether WANTED {new} is newer than the pinned commit {old}: "
+            "no repo it reads holds both"
+        ]
+    if forward:
+        return [], []
+    how = (
+        "is older than"
+        if descends(proj, wanted, pinned)
+        else "is on another branch than, or a rewrite of,"
+    )
+    return [
+        _step(
+            "image",
+            "update",
+            "destructive",
+            f"WANTED {new} {how} the pinned commit {old}: bay up moves the config and the code "
+            f"of {proj.name} back. Pull the checkout to deploy the newest commit; to go back on "
+            f"purpose, use bay rollback {env} --project {proj.name}",
+            resource=f"{old} -> {new}",
+            project=proj.name,
+        )
+    ], []
+
+
+#: In the reason of the step that ``--force-code`` makes, and of no other step:
+#: :func:`saved_force_code` finds the flag of a saved plan by it.
+FORCE_CODE_WORDS = "--force-code moves the code to"
 
 
 @dataclass
@@ -2387,6 +2732,7 @@ def code_status(
     order: CodeOrder | None = None,
     force_code: bool = False,
     no_input_change: Collection[str] = (),
+    forward: Callable[[str, str], bool | None] | None = None,
 ) -> CodeStatus:
     """Code against config.
 
@@ -2405,7 +2751,9 @@ def code_status(
         with ``force_code`` a step ``image`` of risk destructive.
     * ``track = "pin"`` (bay.toml in the app repo): the code must be the
       commit ``bay up`` pins, backwards included. A container that runs
-      another commit is a step ``image``, risk safe.
+      another commit is a step ``image``: risk safe, but destructive when
+      ``forward(running, wanted)`` (:func:`descends`) says that the box runs code
+      that the pinned commit does not hold.
     * ``frozen`` (the env record, when ``bay rollback`` froze it): one info
       line that says pushes do not deploy.
     """
@@ -2421,19 +2769,28 @@ def code_status(
     if track == "pin" and not in_fleet and wanted_commit:
         target = wanted_commit[:12]
         for name in sorted(known):
-            if known[name] != target:
-                steps.append(
-                    _step(
-                        "image",
-                        "update",
-                        "safe",
-                        f"the box runs code {known[name]}; bay up deploys {target} "
-                        '(track = "pin")',
-                        container=name,
-                        project=project,
-                        source="box",
-                    )
+            if known[name] == target:
+                continue
+            holds = forward(known[name], wanted_commit) if forward is not None else True
+            back = holds is False
+            if holds is None:
+                info.append(
+                    f"Bay cannot tell whether {target} holds the code {known[name]} that {name} "
+                    "runs: no repo it reads holds both"
                 )
+            steps.append(
+                _step(
+                    "image",
+                    "update",
+                    "destructive" if back else "safe",
+                    f"the box runs code {known[name]}; bay up deploys {target} "
+                    '(track = "pin")'
+                    + (f", and {target} does not hold that code: it goes back" if back else ""),
+                    container=name,
+                    project=project,
+                    source="box",
+                )
+            )
         return out
     if order is not None and not in_fleet and wanted_commit:
         target = wanted_commit[:12]
@@ -2473,7 +2830,7 @@ def code_status(
                         "image",
                         "update",
                         "destructive",
-                        f"{problem}; --force-code moves the code to {target}, which may be "
+                        f"{problem}; {FORCE_CODE_WORDS} {target}, which may be "
                         "older than what runs",
                         container=name,
                         project=project,
@@ -2883,22 +3240,17 @@ def stack_name(cx: Context, box_env: str | None) -> str:
 
     The deploy names a volume ``<stack_name>_<volume>`` (``bay_prefix_volumes``).
     ``stack_name`` comes from ``group_vars/<box_env>/`` when set there, else
-    ``group_vars/all/``, else ``bay`` (the templates' default).
+    ``group_vars/all/``, else ``bay`` (the templates' default). Read in Ansible's
+    order (:mod:`bay_cli.boxvars`); a secrets file is never opened.
     """
-    import yaml
+
+    def skip(path: Path) -> bool:
+        return path.name.startswith(("secrets", "vault")) or path.name == "services.yml"
 
     for env in ([box_env] if box_env else []) + ["all"]:
-        folder = cx.env_dir(env)
-        files = sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]) if folder.is_dir() else []
-        for path in files:
-            if path.name.startswith(("secrets", "vault")) or path.name == "services.yml":
-                continue
-            try:
-                data = yaml.safe_load(path.read_text())
-            except (OSError, yaml.YAMLError):
-                continue
-            if isinstance(data, dict) and isinstance(data.get("stack_name"), str):
-                return data["stack_name"]
+        _, value, _ = boxvars.group_var(cx.fleet_root, (env,), "stack_name", skip=skip)
+        if isinstance(value, str):
+            return value
     return "bay"
 
 
@@ -3186,6 +3538,8 @@ class _Diff:
         default_factory=lambda: {"checked": False, "containers": [], "errors": []}
     )
     wanted_data: dict[str, Any] = field(default_factory=dict)
+    #: The digest of the compiled services file (its body), or None: no compile.
+    services_sha256: str | None = None
     #: The scope of a one-project plan (:mod:`bay_cli.scope`), set before the box check.
     scope: scopemod.Result | None = None
 
@@ -3212,16 +3566,18 @@ def _compile_and_diff(
     notes: list[str],
     check_box: BoxCheck | None,
     fleet_doc: Mapping[str, Any],
+    receipt_entries: Sequence[Mapping[str, Any]] = (),
     scope_of: ScopeOf | None = None,
     keep_compiled: CompiledCache | None = None,
 ) -> _Diff:
     """Compile the fleet copy, diff it against PINNED, check secrets and (``--remote``) the box.
 
     ``names`` are the containers of the planned project(s) in the env.
+    ``receipt_entries`` are the receipts of ``box_env``, for :func:`catch_up_steps`.
     ``scope_of`` (a one-project plan) computes the scope from the compile
     before the box check, so the check runs on the hosts ``bay up`` deploys.
     """
-    from bay_cli import secrets_check
+    from bay_cli import compiler, secrets_check
 
     out = _Diff()
     with ExitStack() as local_stack:
@@ -3243,9 +3599,9 @@ def _compile_and_diff(
                 "(see unsupported); remove them or pass --allow-unsupported"
             )
         out.wanted_data = comp.result.data()
-        out.steps = diff_steps(
-            current,
-            out.wanted_data,
+        out.services_sha256 = compiler.body_digest(comp.result.body())
+        diff_of = partial(
+            diff_steps,
             project=project,
             mine=mine,
             resources=resources,
@@ -3253,6 +3609,7 @@ def _compile_and_diff(
             owners=comp.owners,
             running_scope=names,
         )
+        out.steps = diff_of(current, out.wanted_data)
         # A changed build repo keeps its "changed: build" step and gets a note:
         # the box follows the new repo from the next push (rebuild.sh).
         notes.extend(repo_change_notes(current, out.wanted_data, out.steps))
@@ -3264,9 +3621,37 @@ def _compile_and_diff(
         )
         out.steps.extend(route_steps)
         blockers.extend(route_blockers)
+        if scope_of is not None:
+            out.scope = scope_of(out.wanted_data, out.steps)
         if box_env is not None:
+            fleet_boxes: Mapping[str, Any] = fleet_doc.get("boxes") or {}
+            deployed = set(scopemod.env_boxes(fleet_boxes, box_env))
+            if out.scope is not None:
+                deployed &= set(out.scope.scope["boxes"])
+
+            def host_map() -> Mapping[str, list[str]] | None:
+                read = out.scope.maps.get(box_env) if out.scope is not None else None
+                return read if read is not None else scopemod.host_map(cx, box_env)[0]
+
+            out.steps.extend(
+                catch_up_steps(
+                    cx,
+                    fleet_boxes,
+                    box_env,
+                    deployed,
+                    receipt_entries,
+                    current,
+                    out.wanted_data,
+                    out.steps,
+                    diff_of,
+                    host_map,
+                )
+            )
+            # The vault of the box env holds the secrets of every deploy env on its
+            # boxes, so one read checks them all.
+            checked = names | _stepped_names(out.steps, out.wanted_data, fleet_boxes, deployed)
             out.missing, problem = _missing_secrets(
-                cx, box_env, out.wanted_data, names, secrets_check
+                cx, box_env, out.wanted_data, checked, secrets_check
             )
             if problem:
                 blockers.append(problem)
@@ -3278,8 +3663,6 @@ def _compile_and_diff(
             pitr_off = pitr_backup_disabled(cx, box_env, out.wanted_data, names)
             if pitr_off is not None:
                 blockers.append(pitr_off)
-        if scope_of is not None:
-            out.scope = scope_of(out.wanted_data, out.steps)
         if opts.box_check and box_env is not None and not blockers:
             services_file = comp.services_file()
             assert services_file is not None
@@ -3319,12 +3702,8 @@ def _finish(
     box_checked: bool,
     box_env: str | None,
 ) -> dict[str, Any]:
-    """The tail both plan kinds share: tailnet step, ids, notes, dirty gate, id, verdict."""
+    """The tail both plan kinds share: step ids, notes, dirty gate, id, verdict."""
     steps, blockers, notes = plan["steps"], plan["blockers"], plan["notes"]
-    if state.is_git:
-        t_step = tailnet_step(cx, fleet_doc)
-        if t_step is not None:
-            steps.append(t_step)
     for i, step in enumerate(steps, start=1):
         step["id"] = f"s{i}"
     if not box_checked:
@@ -3339,6 +3718,20 @@ def _finish(
     backup_note = backup_disabled_note(cx, box_env, steps)
     if backup_note is not None:
         notes.append(backup_note)
+    if box_env is not None:
+        reached = [box_env, *(m.get("from_box_env") for m in plan.get("moves") or [])]
+        others = scopemod.other_envs(fleet_doc, reached)
+        # Not for a box that only catches up: the other boxes can have the list already.
+        changes = any(s["kind"] == "tailnet" and BEHIND_WORDS not in s["reason"] for s in steps)
+        if others and changes:
+            notes.append(
+                "the tailnet allowlist is for every box of the fleet, and this run deploys "
+                f"{box_env} only; {', '.join(others)} takes it with its next deploy: run "
+                + " and ".join(f"`bay deploy {e}`" for e in others)
+            )
+        lost = scopemod.lost_ingress_note(fleet_doc, steps, reached)
+        if lost is not None:
+            notes.append(lost)
     if state.dirty and any(s["risk"] == "destructive" for s in steps):
         blockers.append(
             "the fleet repo has uncommitted changes and a step is destructive; "
@@ -3483,10 +3876,13 @@ def foreign_claim(
     A record whose ``claimed_run`` is this process's is its own (not counted). One
     that this machine can prove is gone (:func:`bay_cli.fleetsync.claim_state`:
     same machine, same pid namespace, the pid gone or reused) is not counted
-    and is appended to ``dead``. When ``scoped_boxes`` is given, a pending claim
-    whose ``half_boxes`` cover only disjoint boxes in the same env does not
-    block (whole-env claims without ``half_boxes`` still cover every box of the
-    env and block). Every other fresh pending record counts.
+    and is appended to ``dead``. A record blocks each box env that holds one of its
+    ``claimed_boxes`` (every box its run deploys, the old box of a move
+    included); a record with no such list blocks the env of its ``box``. When
+    ``scoped_boxes`` is given, a pending claim whose ``claimed_boxes`` and
+    ``half_boxes`` cover only disjoint boxes does not block (a claim with
+    neither list covers every box of the env and blocks). Every other fresh
+    pending record counts.
     ``claimed_by`` is never compared.
     """
     from datetime import timedelta
@@ -3510,14 +3906,24 @@ def foreign_claim(
         for env, record in sorted((raw.get("envs") or {}).items()):
             if not fleetsync.fresh_claim(record, now):
                 continue
-            box = record.get("box")
-            box_env = (boxes.get(box) or {}).get("env") if isinstance(box, str) else None
-            if box_env not in box_envs:
+            listed = record.get("claimed_boxes")
+            claimed = {str(b) for b in listed} if isinstance(listed, list) else set()
+            own = {record["box"]} if isinstance(record.get("box"), str) else set()
+            own_env = {(boxes.get(b) or {}).get("env") for b in own}
+            hit = {(boxes.get(b) or {}).get("env") for b in claimed or own} & box_envs
+            if not hit:
                 continue
+            # The project's own box env when it is hit, else the old one of its move.
+            box_env = min(str(e) for e in hit & own_env or hit)
             if scoped_boxes is not None:
-                env_box_list = scopemod.env_boxes(boxes, str(box_env))
-                claimed_boxes = set(lockfile.half_boxes(record, env_box_list))
-                if claimed_boxes and not (claimed_boxes & scoped_boxes):
+                # With claimed_boxes, an old half list still counts, a missing one does not.
+                half = (
+                    set(record.get("half_boxes") or [])
+                    if claimed
+                    else set(lockfile.half_boxes(record, scopemod.env_boxes(boxes, box_env)))
+                )
+                touched = claimed | half
+                if touched and not (touched & scoped_boxes):
                     continue
             state = fleetsync.claim_state(record)
             if state == fleetsync.CLAIM_OWN:
@@ -3622,6 +4028,9 @@ def make_plan(
     notes: list[str] = list(proj.notes)
 
     # WANTED
+    stale_cache = stale_cache_blocker(proj, opts.at)
+    if stale_cache is not None:
+        blockers.append(stale_cache)
     wanted = read_wanted(proj, opts.at, env)
     blockers.extend(wanted.problems)
     if wanted.commit and not wanted.problems and commit_on_remote(proj, wanted.commit) is not True:
@@ -3662,7 +4071,6 @@ def make_plan(
     )
 
     # The scope (spec 2026-11-06): the boxes this run needs, from the compile.
-    t_step = tailnet_step(cx, proj.fleet) if state.is_git else None
     old_moves = [(place.move[0], box_and_env(proj.fleet, place.move[0])[1])] if place.move else []
 
     def scope_of(data: Mapping[str, Any] | None, found: list[dict[str, Any]]) -> scopemod.Result:
@@ -3673,7 +4081,7 @@ def make_plan(
             box=place.box,
             box_env=place.box_env,
             moves=old_moves,
-            steps=[*found, *([t_step] if t_step else [])],
+            steps=found,
             current=current,
             wanted=data,
             all_boxes=opts.all_boxes,
@@ -3700,6 +4108,7 @@ def make_plan(
             notes=notes,
             check_box=check_box,
             fleet_doc=proj.fleet,
+            receipt_entries=receipt_entries,
             scope_of=scope_of,
             keep_compiled=keep_compiled,
         )
@@ -3722,6 +4131,9 @@ def make_plan(
                 cx.framework_root,
             )
         )
+    order_steps, order_notes = project_order(proj, wanted, env, opts)
+    diff.steps.extend(order_steps)
+    notes.extend(order_notes)
     keep: list[str] = []
     code = project_code(proj, wanted, env, env_names, diff, receipt_entries, opts)
     if code is not None:
@@ -3776,6 +4188,9 @@ def make_plan(
             "commit": wanted.commit,
             "toml_sha256": wanted.toml_sha256,
             "dirty": wanted.dirty,
+            # Hashed: a fleet-level step does not hold every new value in its text,
+            # so an approval binds to the content bay up writes.
+            "services_sha256": diff.services_sha256,
         },
         "pinned": {"commit": pinned_commit, "lock_sha256": lock_sha},
         "running": running,
@@ -3801,6 +4216,21 @@ def make_plan(
         # Hashed: it changes what bay up does with the code.
         plan["code"] = {"keep": keep}
     return _finish(cx, plan, state, proj.fleet, diff.box_checked, place.box_env)
+
+
+def project_order(
+    proj: ProjectRef, wanted: Wanted, env: str, opts: PlanOptions
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """:func:`pin_order` for one project of a plan; nothing for a ``bay rollback``
+    (``code_order`` is off) and for the adopt commit, which moves no code."""
+    if (
+        not opts.code_order
+        or wanted.doc is None
+        or wanted.problems
+        or adopt_pending(proj, env, wanted.commit)
+    ):
+        return [], []
+    return pin_order(proj, env, lockfile.env_pin(proj.lock, env), wanted.commit)
 
 
 def project_code(
@@ -3860,6 +4290,9 @@ def project_code(
         else None,
         force_code=opts.force_code,
         no_input_change=unchanged,
+        forward=partial(descends, proj)
+        if opts.code_order and not adopt_pending(proj, env, wanted.commit)
+        else None,
     )
     explained = {str(s["container"]) for s in diff.steps if s["container"]}
     diff.steps.extend(
@@ -4115,12 +4548,16 @@ def make_env_plan(
             blockers.append(f"{name}: {exc}")
             continue
         notes.extend(f"{name}: {n}" for n in proj.notes if not n.startswith("fleet layout"))
-        wanted = read_wanted(proj, (ats or {}).get(name), env)
+        at = (ats or {}).get(name)
+        wanted = read_wanted(proj, at, env)
         if wanted.doc is None:
             blockers.extend(f"{name}: {p}" for p in wanted.problems)
             continue
         if env not in (wanted.doc.get("deploy") or {}):
             continue
+        stale_cache = stale_cache_blocker(proj, at)
+        if stale_cache is not None:
+            blockers.append(f"{name}: {stale_cache}")
         blockers.extend(f"{name}: {p}" for p in wanted.problems)
         _check_wanted_doc(proj, wanted, env, blockers, fleet_doc)
         if wanted.commit and commit_on_remote(proj, wanted.commit) is not True:
@@ -4204,6 +4641,7 @@ def make_env_plan(
             notes,
             check_box,
             fleet_doc,
+            receipt_entries=receipt_entries,
             keep_compiled=keep_compiled,
         )
     elif members and not any(w.problems for _, w in members):
@@ -4224,11 +4662,15 @@ def make_env_plan(
             notes=notes,
             check_box=check_box,
             fleet_doc=fleet_doc,
+            receipt_entries=receipt_entries,
             keep_compiled=keep_compiled,
         )
     # Code against config, per project, as the one-project plan does it.
     keep: list[str] = []
     for proj, wanted in members:
+        order_steps, order_notes = project_order(proj, wanted, env, opts)
+        diff.steps.extend(order_steps)
+        notes.extend(f"{proj.name}: {line}" for line in order_notes)
         code = project_code(proj, wanted, env, env_names[proj.name], diff, receipt_entries, opts)
         if code is None:
             continue
@@ -4288,6 +4730,7 @@ def make_env_plan(
             "commit": None,
             "toml_sha256": None,
             "dirty": any(bool(w.dirty) for _, w in members),
+            "services_sha256": diff.services_sha256,
         },
         "pinned": {"commit": None, "lock_sha256": None},
         "running": running,
@@ -4323,6 +4766,7 @@ def _route_only_diff(
     check_box: BoxCheck | None,
     fleet_doc: Mapping[str, Any],
     *,
+    receipt_entries: Sequence[Mapping[str, Any]] = (),
     keep_compiled: CompiledCache | None = None,
 ) -> _Diff:
     """The diff of a route-only plan: the whole fleet at its pins against PINNED.
@@ -4349,6 +4793,7 @@ def _route_only_diff(
         notes=notes,
         check_box=check_box,
         fleet_doc=fleet_doc,
+        receipt_entries=receipt_entries,
         keep_compiled=keep_compiled,
     )
     owned = sorted({str(s["project"]) for s in diff.steps if s.get("project")})
@@ -4359,6 +4804,29 @@ def _route_only_diff(
             "run bay up for those projects first"
         )
     return diff
+
+
+def _stepped_names(
+    steps: Sequence[Mapping[str, Any]],
+    wanted: Mapping[str, Any],
+    boxes: Mapping[str, Any],
+    deployed: Collection[str],
+) -> set[str]:
+    """The containers that a step of the plan touches and that run on a ``deployed`` box.
+
+    Another deploy env of the project (or another project) on the same box: the
+    run creates or changes its containers too, so their secrets must be there. A
+    container with no step already runs, and it must not block this plan.
+    """
+    entries = _entries(wanted)
+    regions = [scopemod.region_of(boxes, b) for b in deployed]
+    out: set[str] = set()
+    for step in steps:
+        name = str(step.get("container") or step.get("resource"))
+        if step.get("kind") in ("container", "resource", "secret", "database") and name in entries:
+            if any(scopemod.active_on(entries[name], r) for r in regions):
+                out.add(name)
+    return out
 
 
 def _missing_secrets(
@@ -4602,6 +5070,45 @@ def _absorb_migration(cx: Context, saved: Mapping[str, Any], fresh: dict[str, An
     fresh["approval"] = find_approval(cx, fresh)
 
 
+def saved_force_code(saved: Mapping[str, Any]) -> bool:
+    """True when the saved plan was made with ``--force-code`` (read from its steps).
+
+    Only the step that the flag makes: another destructive ``image`` step (WANTED
+    older than the pin, a rollback) needs an approval and says nothing of the flag.
+    """
+    return any(
+        s.get("kind") == "image" and FORCE_CODE_WORDS in str(s.get("reason"))
+        for s in saved.get("steps") or []
+    )
+
+
+def _refuse_other_env(saved: Mapping[str, Any], opts: PlanOptions) -> None:
+    """The env a person types with ``--plan-id`` must be the env of the plan."""
+    env = saved.get("env")
+    if opts.env is not None and opts.env != env:
+        raise BayError(
+            f"plan {saved.get('plan_id')} deploys {env}, not {opts.env}",
+            hint=f"Run it with {env} or with no environment, or make a plan for {opts.env}: "
+            f"bay plan {opts.env}",
+        )
+
+
+def _refuse_other_commit(proj: ProjectRef, saved: Mapping[str, Any], at: str | None) -> None:
+    """``--at`` with ``--plan-id`` must name the commit of the plan (a short one too)."""
+    if at is None:
+        return
+    env, planned = str(saved["env"]), saved["wanted"]["commit"]
+    asked = read_wanted(proj, at, env).commit
+    if asked is None or asked != planned:
+        found = f"is {asked[:12]}" if asked else f"names no commit of {proj.name}"
+        raise BayError(
+            f"plan {saved.get('plan_id')} deploys commit {str(planned)[:12]}, and --at {at} "
+            f"{found}",
+            hint="Leave --at out, or make a plan for that commit: "
+            f"bay plan {env} --project {proj.name} --at {at}",
+        )
+
+
 def recheck(
     proj: ProjectRef,
     saved: Mapping[str, Any],
@@ -4615,13 +5122,16 @@ def recheck(
 
     A plan made with a box check is checked again on the box, so the two bodies
     can match. Without that the ``box_checked`` and ``box_prediction`` fields
-    would always differ and the plan would look stale.
+    would always differ and the plan would look stale. An env or an ``--at``
+    that differs from the plan is refused.
     """
     _refuse_remove_plan(saved)
     if saved.get("project") != proj.name:
         raise BayError(
             f"plan {saved.get('plan_id')} is for project {saved.get('project')}, not {proj.name}"
         )
+    _refuse_other_env(saved, opts)
+    _refuse_other_commit(proj, saved, opts.at)
     refuse_all_boxes(saved, opts.all_boxes)
     again = PlanOptions(
         env=str(saved["env"]),
@@ -4633,11 +5143,7 @@ def recheck(
         data=opts.data or saved_data_mode(saved),
         # A plan made with --force-code carries its destructive image step;
         # re-plan with the flag so the two bodies match.
-        force_code=opts.force_code
-        or any(
-            s.get("kind") == "image" and s.get("risk") == "destructive"
-            for s in saved.get("steps") or []
-        ),
+        force_code=opts.force_code or saved_force_code(saved),
         code_order=opts.code_order,
         # The saved plan's scope: a plan made with --all-boxes is checked with it.
         all_boxes=opts.all_boxes or saved_all_boxes(saved),
@@ -4673,12 +5179,20 @@ def recheck_env(
             "not for a whole environment",
             hint="Pass --project with that name.",
         )
+    _refuse_other_env(saved, opts)
+    if opts.at is not None:
+        raise BayError(
+            f"plan {saved.get('plan_id')} covers the whole environment, and --at names the "
+            "commit of one project",
+            hint="Leave --at out, or plan one project with --project <name> --at <commit>.",
+        )
     again = PlanOptions(
         env=str(saved["env"]),
         read_running=opts.read_running or bool(saved["running"].get("checked")),
         box_check=opts.box_check or bool(saved.get("box_checked")),
         allow_unsupported=opts.allow_unsupported,
         data=opts.data or saved_data_mode(saved),
+        force_code=opts.force_code or saved_force_code(saved),
     )
     ats = {p["name"]: p["wanted"]["commit"] for p in saved["projects"] if p["wanted"]["commit"]}
     fresh = make_env_plan(
