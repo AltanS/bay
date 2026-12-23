@@ -598,7 +598,8 @@ def test_docs_example_is_the_corrected_fixture():
 #: One phrase per ruling from the blind-reader run. Each must stay in the reference doc.
 RULING_PHRASES = [
     "bay.toml never names an adopted database, user or volume",
-    "Bay probes the health path directly on the container, not through the route",
+    "With `bay up`, `health` does not change the container check",
+    "With `bay v3`, a `health` path also becomes the container check",
     "bay.toml never names a box port",
     "never\n  `0.0.0.0`",
     "`WEB_URL`",

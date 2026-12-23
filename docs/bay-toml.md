@@ -221,14 +221,20 @@ Jobs and release:
 
 Health and deploy:
 
-- Bay probes the health path directly on the container, not through the route.
+- `health` is the path of the public check. After `bay up` or `bay deploy`, Bay requests it through the public route and reports the result. A failed public check does not undo the deploy.
+- With `bay up`, `health` does not change the container check. Bay reads the health state from Docker, so the image needs its own `HEALTHCHECK`. Without one, the new container has to keep running for a short time.
+- With `bay v3`, a `health` path also becomes the container check: `curl` requests the path on the container `port`, inside the container. The image needs `curl`.
 - The password bypass for the health path matters only when the path is also routed.
-- `health` for a service with a `port` defaults to `/`.
-- The check gates that service's deploy the same way as the main container's check.
-- When a health check fails during a deploy, Bay removes the new container and starts the
+- `health` for a service with a `port` defaults to `/` in the public check. With `bay v3`, no `health` means no container check from Bay.
+- The container check works the same way for a service as for the main container.
+- With `zero_downtime = true` the previous container runs until the new one is healthy. When
+  the container check fails, Bay removes only the new container, so there is no gap.
+- With `zero_downtime = false` there is a gap while the previous container is down. `bay up`
+  does not wait for the container check then. When the new container cannot start, Bay
+  removes the new container and starts the
   previous container again.
-- With `zero_downtime = false` there is a gap while the previous container is down.
-- With `zero_downtime = true` the previous container never stopped, so there is no gap.
+- A deploy after a push (webhook) waits for the container check. When it fails, Bay goes back
+  to the previous image.
 
 Services:
 
@@ -281,7 +287,7 @@ publish = false                # true = other projects may `needs = ["myapp"]` (
 port = 3000                    # container port that receives traffic
 command = "node server.js"     # default: image CMD
 release = "npx prisma migrate deploy"  # once per deploy before traffic moves; failure aborts, old container stays
-health = "/healthz"            # default "/"; "none" disables. Bay probes it on the container, not through the route.
+health = "/healthz"            # default "/"; "none" = no path. Bay requests it through the public route after a deploy; bay v3 also inside the container.
                                # Required explicit when [access.password] is set. The route bypasses the password for it only if the path is routed.
 replicas = 1
 memory = "512m"                # default none; swap never allowed

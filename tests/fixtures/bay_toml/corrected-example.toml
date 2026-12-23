@@ -8,7 +8,7 @@ publish = false                # true = other projects may `needs = ["myapp"]` (
 port = 3000                    # container port that receives traffic
 command = "node server.js"     # default: image CMD
 release = "npx prisma migrate deploy"  # once per deploy before traffic moves; failure aborts, old container stays
-health = "/healthz"            # default "/"; "none" disables. Bay probes it on the container, not through the route.
+health = "/healthz"            # default "/"; "none" = no path. Bay requests it through the public route after a deploy; bay v3 also inside the container.
                                # Required explicit when [access.password] is set. The route bypasses the password for it only if the path is routed.
 replicas = 1
 memory = "512m"                # default none; swap never allowed
