@@ -326,11 +326,12 @@ def _inspect_cli_json_support() -> tuple[list[str], list[str], list[str]]:
 
 def render_v3_reference() -> str:
     """Compile docs/reference-v3.md from bayd, telemetry, MCP, and CLI sources."""
-    from bay_cli.v3_mcp import _tool_definitions
+    from bay_cli.mcp.protocol import SUPPORTED_PROTOCOL_VERSIONS
+    from bay_cli.mcp.server import build_registry
 
     routes = _parse_bayd_routes()
     metrics = _parse_bayd_metrics()
-    tools = _tool_definitions()
+    tools = build_registry().public_tool_definitions()
     local_json, global_only, text_only = _inspect_cli_json_support()
 
     out: list[str] = [
@@ -340,7 +341,7 @@ def render_v3_reference() -> str:
         "",
         "Machine-compiled from [`src/bayd/server.py`](../src/bayd/server.py), "
         "[`src/bayd/telemetry.py`](../src/bayd/telemetry.py), "
-        "[`src/bay_cli/v3_mcp.py`](../src/bay_cli/v3_mcp.py), and "
+        "[`src/bay_cli/mcp/`](../src/bay_cli/mcp/), and "
         "[`src/bay_cli/cli.py`](../src/bay_cli/cli.py). "
         "Rebuilt by `make docs-ref` and checked in CI.",
         "",
@@ -376,12 +377,20 @@ def render_v3_reference() -> str:
         "",
         "## Native MCP Tools (`bay mcp`)",
         "",
-        "Source: [`src/bay_cli/v3_mcp.py`](../src/bay_cli/v3_mcp.py). "
-        "JSON-RPC 2.0 over stdio; `bay_apply` is strictly policy-gated via `PolicySpec`.",
+        "Source: [`src/bay_cli/mcp/`](../src/bay_cli/mcp/). JSON-RPC 2.0 over stdio, "
+        "protocol versions " + ", ".join(f"`{v}`" for v in SUPPORTED_PROTOCOL_VERSIONS) + ". "
+        "`bay mcp --mode knowledge|read-only|deploy` sets what the server offers "
+        "(default `read-only`); each mode includes the ones before it. "
+        "`bay mcp --print-config <client>` prints the client setup.",
         "",
-        "| Tool | Mode | Required Args | Optional Args | Description |",
-        "|---|---|---|---|---|",
     ])
+    if tools:
+        out.extend([
+            "| Tool | Mode | Required Args | Optional Args | Description |",
+            "|---|---|---|---|---|",
+        ])
+    else:
+        out.append("This version registers no tools; it serves the Bay skill as a resource.")
     for tool in tools:
         schema = tool.get("inputSchema", {})
         props = schema.get("properties", {})
@@ -396,10 +405,8 @@ def render_v3_reference() -> str:
             else:
                 opt_parts.append(f"`{k}`")
         opt_str = ", ".join(opt_parts) or "—"
-        ann = tool.get("annotations", {})
-        mode = "read-only" if ann.get("readOnlyHint") else "**mutating / policy-gated**"
         out.append(
-            f"| `{tool['name']}` | {mode} | {req_str} | {opt_str} | "
+            f"| `{tool['name']}` | `{tool['minMode']}` | {req_str} | {opt_str} | "
             f"{_md_escape(tool.get('description', ''), 140)} |"
         )
 

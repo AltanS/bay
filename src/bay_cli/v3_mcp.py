@@ -1,17 +1,9 @@
-"""Native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for Bay v3.
+"""Compatibility names for the MCP server, which now lives in :mod:`bay_cli.mcp`.
 
-Exposes read-only and strictly policy-gated SRE tools for AI coding agents with
-zero external MCP SDK dependency:
-
-- ``bay_fleet_status`` (read-only)
-- ``bay_plan`` (read-only)
-- ``bay_forensics_list`` (read-only)
-- ``bay_forensics_get`` (read-only)
-- ``bay_logs`` (read-only, secret-scrubbed by default)
-- ``bay_acl_audit`` (read-only)
-- ``bay_apply`` (strictly policy-gated: refuses any action requiring human
-  approval under :class:`bay_spec.models.PolicySpec` unless a valid approval
-  token or Ed25519-signed approval record is provided)
+``serve_mcp_stdio`` starts the new server. ``BayMcpServer`` and ``_tool_definitions`` are
+the v3.4 server with its seven tools, ``bay_apply`` included. ``bay mcp`` no longer uses
+them, because they accept any ``fleet_dir`` and run every call on the reading thread.
+They stay for callers that import them.
 """
 from __future__ import annotations
 
@@ -21,6 +13,18 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TextIO
 
+from bay_cli.mcp.protocol import (
+    ERR_INVALID_PARAMS,
+    ERR_INVALID_REQUEST,
+    ERR_METHOD_NOT_FOUND,
+    ERR_PARSE,
+    MCP_SERVER_NAME,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    negotiate_protocol_version,
+    server_version,
+)
+from bay_cli.mcp.protocol import jsonrpc_error as _jsonrpc_error
+from bay_cli.mcp.protocol import jsonrpc_result as _jsonrpc_result
 from bay_cli.v3_control import (
     ClientFactory,
     audit_fleet_acl,
@@ -32,15 +36,20 @@ from bay_cli.v3_control import (
 )
 from bay_spec.models import PolicySpec
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
-MCP_SERVER_NAME = "bay-mcp"
-MCP_SERVER_VERSION = "3.0.0"
+MCP_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+MCP_SERVER_VERSION = server_version()
 
-# Standard JSON-RPC 2.0 error codes
-ERR_PARSE = -32700
-ERR_INVALID_REQUEST = -32600
-ERR_METHOD_NOT_FOUND = -32601
-ERR_INVALID_PARAMS = -32602
+__all__ = [
+    "ERR_INVALID_PARAMS",
+    "ERR_INVALID_REQUEST",
+    "ERR_METHOD_NOT_FOUND",
+    "ERR_PARSE",
+    "MCP_PROTOCOL_VERSION",
+    "MCP_SERVER_NAME",
+    "MCP_SERVER_VERSION",
+    "BayMcpServer",
+    "serve_mcp_stdio",
+]
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -207,23 +216,6 @@ def _tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
-def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "result": result}
-
-
-def _jsonrpc_error(
-    req_id: Any,
-    code: int,
-    message: str,
-    *,
-    data: Any = None,
-) -> dict[str, Any]:
-    err: dict[str, Any] = {"code": code, "message": message}
-    if data is not None:
-        err["data"] = data
-    return {"jsonrpc": "2.0", "id": req_id, "error": err}
-
-
 def _tool_response(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
     return {
         "content": [
@@ -238,7 +230,7 @@ def _tool_response(payload: dict[str, Any], *, is_error: bool = False) -> dict[s
 
 
 class BayMcpServer:
-    """Zero-dependency MCP JSON-RPC 2.0 server over stdio."""
+    """The v3.4 server. New code uses :class:`bay_cli.mcp.server.BayMcpServer`."""
 
     def __init__(
         self,
@@ -416,11 +408,12 @@ class BayMcpServer:
             return None
 
         if method == "initialize":
-            client_proto = str(params_map.get("protocolVersion") or MCP_PROTOCOL_VERSION)
             return _jsonrpc_result(
                 req_id,
                 {
-                    "protocolVersion": client_proto or MCP_PROTOCOL_VERSION,
+                    "protocolVersion": negotiate_protocol_version(
+                        params_map.get("protocolVersion")
+                    ),
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {
                         "name": MCP_SERVER_NAME,
@@ -499,6 +492,14 @@ def serve_mcp_stdio(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> None:
-    """Entrypoint for ``bay mcp`` stdio server."""
-    server = BayMcpServer(default_fleet_dir=fleet_dir)
-    server.serve(stdin=stdin, stdout=stdout)
+    """Start the current server in read-only mode, locked to ``fleet_dir`` when given."""
+    from bay_cli.mcp.config import McpConfig, capture_runtime_env_secrets, resolve_startup_fleet
+    from bay_cli.mcp.server import serve_mcp_stdio as serve
+
+    fleet = resolve_startup_fleet(fleet_dir) if fleet_dir is not None else None
+    config = McpConfig(
+        startup_fleet_dir=fleet.path if fleet else None,
+        startup_fleet_name=fleet.name if fleet else None,
+        extra_secrets=capture_runtime_env_secrets(),
+    )
+    serve(config, stdin=stdin, stdout=stdout)

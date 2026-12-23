@@ -1514,14 +1514,81 @@ def create_approval_record(
     return record
 
 
+_NO_SIGNER_REASON = (
+    "signed approval required, but the fleet has no usable signer key "
+    f"in {KEYS_PUBLIC_FILE}"
+)
+
+
+def _digests_equal(provided: str, expected: str) -> bool:
+    # Compare bytes: compare_digest() raises TypeError on a non-ASCII str.
+    return hmac.compare_digest(
+        provided.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+    )
+
+
+def _approval_signature_valid(record: Mapping[str, Any], public_key_b64: str) -> bool:
+    """Verify ``record["signature"]`` against one Ed25519 public key. Never raises."""
+    sig_b64 = record.get("signature")
+    if not isinstance(sig_b64, str) or not sig_b64 or not public_key_b64:
+        return False
+    try:
+        raw_pub = base64.b64decode(public_key_b64.encode("ascii"), validate=True)
+        raw_sig = base64.b64decode(sig_b64.encode("ascii"), validate=True)
+        Ed25519PublicKey.from_public_bytes(raw_pub).verify(
+            raw_sig, _canonical_approval_bytes(record)
+        )
+    except (InvalidSignature, ValueError, binascii.Error):
+        return False
+    return True
+
+
+def _verified_approval_signer(
+    record: Mapping[str, Any],
+    authorized_signers: Mapping[str, str],
+    fallback_public_key_b64: str,
+) -> str | None:
+    """Name the trusted key that signed ``record``, or ``None``.
+
+    Same resolution order as :func:`bay_spec.signing.verify_manifest_any`, so the
+    CLI and ``bayd`` trust the same keys: the signer named by ``signer_key_id``,
+    then every other authorized signer, then the legacy fleet key.
+    """
+    key_id = str(record.get("signer_key_id") or "")
+    names = sorted(authorized_signers, key=lambda name: name != key_id)
+    for name in names:
+        if _approval_signature_valid(record, authorized_signers[name]):
+            return name
+    if _approval_signature_valid(record, fallback_public_key_b64):
+        return "legacy fleet key"
+    return None
+
+
 def verify_approval(
     expected_digest: str,
     *,
     approval_token: str | None = None,
     approval_record: Mapping[str, Any] | None = None,
     signing_public_key_b64: str | None = None,
+    authorized_signers: Mapping[str, str] | None = None,
+    require_signed: bool = False,
 ) -> tuple[bool, str]:
-    """Verify a human approval token or signed approval record fail-closed."""
+    """Verify a human approval token or signed approval record fail-closed.
+
+    A signature is mandatory when the fleet has any signer key (an entry in
+    ``authorized_signers`` or the legacy ``signing_public_key_b64``) or when
+    ``require_signed`` is set. A bare digest token or an unsigned record is then
+    refused. ``require_signed`` without any signer key refuses everything.
+
+    ``approval_token`` may still carry a signed record as JSON or base64url.
+    """
+    signers = {name: pub for name, pub in (authorized_signers or {}).items() if pub}
+    legacy_pub = signing_public_key_b64 or ""
+    # An entry without a usable key still means that the fleet expects signatures.
+    must_sign = require_signed or bool(legacy_pub) or bool(authorized_signers)
+    if must_sign and not signers and not legacy_pub:
+        return False, _NO_SIGNER_REASON
+
     rec: Mapping[str, Any] | None = approval_record
 
     if rec is None and approval_token:
@@ -1537,13 +1604,13 @@ def verify_approval(
             except ValueError:
                 return False, "malformed JSON approval token"
         elif token.startswith("sha256:"):
-            if signing_public_key_b64:
+            if must_sign:
                 return (
                     False,
                     "cryptographically signed approval record required when "
                     "fleet signing key is configured",
                 )
-            if hmac.compare_digest(token, expected_digest):
+            if _digests_equal(token, expected_digest):
                 return True, "digest approval token verified"
             return False, "approval token digest does not match current plan"
         else:
@@ -1559,22 +1626,20 @@ def verify_approval(
         return False, "no human approval provided"
 
     provided_digest = str(rec.get("approval_digest") or "")
-    if not provided_digest or not hmac.compare_digest(provided_digest, expected_digest):
+    if not provided_digest or not _digests_equal(provided_digest, expected_digest):
         return False, "approval record digest does not match current plan"
 
-    if signing_public_key_b64:
-        sig_b64 = str(rec.get("signature") or "")
-        if not sig_b64:
+    if must_sign:
+        if not rec.get("signature"):
             return False, "approval record missing Ed25519 signature"
-        try:
-            raw_pub = base64.b64decode(signing_public_key_b64.encode("ascii"), validate=True)
-            raw_sig = base64.b64decode(sig_b64.encode("ascii"), validate=True)
-            pub = Ed25519PublicKey.from_public_bytes(raw_pub)
-            pub.verify(raw_sig, _canonical_approval_bytes(rec))
-            approver_name = rec.get("approver", "unknown")
-            return True, f"cryptographic approval verified (approver={approver_name})"
-        except (InvalidSignature, ValueError, binascii.Error, UnicodeEncodeError):
+        signer = _verified_approval_signer(rec, signers, legacy_pub)
+        if signer is None:
             return False, "approval record Ed25519 signature verification failed"
+        approver_name = rec.get("approver", "unknown")
+        return (
+            True,
+            f"cryptographic approval verified (approver={approver_name}, signer={signer})",
+        )
 
     return True, f"approval record verified (approver={rec.get('approver', 'unknown')})"
 
@@ -1752,8 +1817,15 @@ def direct_up(
     box_clients: Mapping[str, Any] | None = None,
     client_factory: ClientFactory | None = None,
     max_workers: int = 8,
+    require_signed: bool = False,
 ) -> dict[str, Any]:
-    """Verify policy approval, sign & seal manifests, and push directly to ``bayd`` in parallel."""
+    """Verify policy approval, sign & seal manifests, and push directly to ``bayd`` in parallel.
+
+    ``require_signed`` is for callers that must not approve their own plan, such
+    as an agent. It refuses every apply on a fleet without a signer key, also an
+    auto-approvable one, and it refuses any supplied approval that is not signed.
+    A plan that ``PolicySpec`` auto-approves still needs no approval record.
+    """
     root = Path(fleet_dir)
     fleet_doc = load_fleet_doc(root)
     selected_boxes = target_boxes_for_env(fleet_doc, env, box_filter=box, fleet_dir=root)
@@ -1806,16 +1878,53 @@ def direct_up(
         if pub_keys.get("signing_public_key_b64")
         else None
     )
+    authorized_signers = _extract_authorized_signers(pub_keys)
+    # A malformed "authorized_signers" extracts to nothing. Fail closed on it
+    # instead of treating the fleet as one without signers.
+    must_sign = require_signed or bool(pub_keys.get("authorized_signers"))
+    no_signer = require_signed and not signing_pub and not authorized_signers
+    approval_supplied = bool(approval_token) or approval_record is not None
 
     approval_status = "auto_approved"
-    if pol_eval["requires_human_approval"]:
+    if (
+        pol_eval["requires_human_approval"]
+        or no_signer
+        or (require_signed and approval_supplied)
+    ):
         ok_approval, reason = verify_approval(
             str(pol_eval["approval_digest"]),
             approval_token=approval_token,
             approval_record=approval_record,
             signing_public_key_b64=signing_pub,
+            authorized_signers=authorized_signers,
+            require_signed=must_sign,
         )
         if not ok_approval:
+            refusal_actions = plan_res["next_actions"]
+            if no_signer:
+                # The plan suggests its own digest as the token, which cannot work here.
+                # Placeholders only: a caller that can run this as is could make
+                # itself a signer and approve its own plan.
+                refusal_actions = [
+                    {
+                        "id": "configure_signer",
+                        "description": (
+                            "A human operator must register their own signing key for "
+                            "this fleet, then sign the approval record with it."
+                        ),
+                        "argv": [
+                            "bay",
+                            "v3",
+                            "keys",
+                            "add-signer",
+                            "<operator-name>",
+                            "--pub",
+                            "<operator-public-key>",
+                            "--fleet",
+                            str(root),
+                        ],
+                    }
+                ]
             return {
                 "ok": False,
                 "policy_refused": True,
@@ -1826,7 +1935,7 @@ def direct_up(
                 "policy_evaluation": pol_eval,
                 "boxes": {},
                 "forensics": [],
-                "next_actions": plan_res["next_actions"],
+                "next_actions": refusal_actions,
             }
         approval_status = reason
 

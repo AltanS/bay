@@ -48,6 +48,11 @@ def _str_tuple(raw: object) -> tuple[str, ...]:
     raise ValueError(f"expected list or tuple of strings, got {type(raw).__name__}")
 
 
+def _str_tuple_or(raw: object, default: tuple[str, ...]) -> tuple[str, ...]:
+    """``default`` only when ``raw`` is absent (None); an explicit empty list stays empty."""
+    return default if raw is None else _str_tuple(raw)
+
+
 def _int_tuple(raw: object) -> tuple[int, ...]:
     if raw is None:
         return ()
@@ -658,10 +663,13 @@ class PolicySpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        # An explicit [] is a decision, not a missing value: no risk level is
+        # auto-allowed. Falling back to the default there would fail open, and
+        # would change the canonical bytes a signed manifest is verified over.
         return cls(
-            auto_allowed_risks=_str_tuple(data.get("auto_allowed_risks")) or ("low",),
-            require_human_approval=(
-                _str_tuple(data.get("require_human_approval")) or ("high", "critical")
+            auto_allowed_risks=_str_tuple_or(data.get("auto_allowed_risks"), ("low",)),
+            require_human_approval=_str_tuple_or(
+                data.get("require_human_approval"), ("high", "critical")
             ),
             max_auto_blast_radius=int(data.get("max_auto_blast_radius", 3)),
             allow_agent_rollback=bool(data.get("allow_agent_rollback", True)),

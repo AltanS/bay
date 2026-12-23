@@ -26,6 +26,28 @@ from bay_cli.errors import BayError
 # value before it crosses an ansible ad-hoc boundary) is explicit.
 shlex_quote = shlex.quote
 
+# A "{" that would open a Jinja block: "{{", "{%" or "{#".
+_JINJA_OPEN_RE = re.compile(r"\{(?=[{%#])")
+
+
+def _shell_arg(value: object) -> str:
+    """Quote one value for a command string that goes to `_run_on_host`.
+
+    The string passes through Ansible before it reaches the root shell on the
+    box, so shell quoting alone is not enough:
+
+    - Ansible renders `{{ ... }}` in the string on the machine that runs `bay`,
+      also inside shell quotes. A closed and reopened quote (`{''{`) keeps the
+      two braces apart for Ansible, and the shell joins them again.
+    - Ansible reads a bare `chdir=/x` or `creates=/x` word as a module option
+      and drops it from the command. Quotes prevent that.
+    """
+    text = str(value)
+    quoted = shlex_quote(text)
+    if quoted == text and "=" in text:
+        quoted = f"'{text}'"
+    return _JINJA_OPEN_RE.sub("{''", quoted)
+
 
 def _rescue_interspersed_args(
     ctx: typer.Context,
@@ -486,7 +508,7 @@ def _fetch_rig_state(
     try:
         result = _run_on_host(
             env,
-            f"cat {rig_state_path} 2>/dev/null || echo '__MISSING__'",
+            f"cat {_shell_arg(rig_state_path)} 2>/dev/null || echo '__MISSING__'",
             bay_dir=bay_dir,
             capture=True,
             check=False,
@@ -1048,6 +1070,25 @@ def _all_service_names(root: Path) -> list[str]:
 # still forward to `docker logs --since` as originally shipped.
 _DATE_SINCE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# Everything `--since` may hold. Both are matched with `fullmatch`, so no shell
+# metacharacter, quote, space or newline can get through.
+_DURATION_SINCE_RE = re.compile(r"(?:[0-9]{1,9}(?:\.[0-9]{1,9})?(?:ns|us|ms|s|m|h|d)){1,8}")
+_TIMESTAMP_SINCE_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?"
+)
+
+
+def _validate_since(since: str) -> str:
+    """Return `since` if it is a Docker duration or an RFC 3339 date/time, else raise."""
+    if _DURATION_SINCE_RE.fullmatch(since) or _TIMESTAMP_SINCE_RE.fullmatch(since):
+        return since
+    raise BayError(
+        f"Invalid --since value {since!r}",
+        field="since",
+        hint="Use a duration (30m, 2h, 1h30m) or an RFC 3339 time (2026-04-20T10:00:00Z).",
+    )
+
 
 def _is_date_shaped(since: str) -> bool:
     """Return True if --since looks like a calendar date (YYYY-MM-DD).
@@ -1107,13 +1148,13 @@ def _scrub_count_matches(
     log_dir = _archive_path_for(stack_name, service).rstrip("/")
     # grep returns rc=1 on zero matches; `|| echo 0` normalizes.
     snippet = (
-        f"cd {log_dir} 2>/dev/null || exit 0; "
+        f"cd {_shell_arg(log_dir)} 2>/dev/null || exit 0; "
         f"for f in live.log *.log.gz; do "
         f"  [ -e \"$f\" ] || continue; "
         f"  if [ \"${{f##*.}}\" = \"gz\" ]; then "
-        f"    n=$(zgrep -cE -- {shlex_quote(pattern)} \"$f\" 2>/dev/null || echo 0); "
+        f"    n=$(zgrep -cE -- {_shell_arg(pattern)} \"$f\" 2>/dev/null || echo 0); "
         f"  else "
-        f"    n=$(grep -cE -- {shlex_quote(pattern)} \"$f\" 2>/dev/null || echo 0); "
+        f"    n=$(grep -cE -- {_shell_arg(pattern)} \"$f\" 2>/dev/null || echo 0); "
         f"  fi; "
         f"  printf '%s\\t%s\\n' \"$f\" \"$n\"; "
         f"done"
@@ -1192,10 +1233,9 @@ def _scrub_execute(
     with the comments here so the split-surface lesson applies (if
     the path convention changes, both sides must update together).
     """
-    script = f"/opt/{stack_name}/bin/scrub-logs.sh"
-    pattern_q = shlex_quote(pattern)
-    operator_q = shlex_quote(operator)
-    cmd = f"{script} {service} /opt/{stack_name} {pattern_q} {operator_q}"
+    stack_dir = f"/opt/{stack_name}"
+    args = [f"{stack_dir}/bin/scrub-logs.sh", service, stack_dir, pattern, operator]
+    cmd = " ".join(_shell_arg(a) for a in args)
     _run_on_host(env, cmd, bay_dir=bay_dir, capture=False, limit=limit)
 
 
@@ -1297,6 +1337,8 @@ def logs(
 
     _validate_env(env, root)
     _validate_service_name(service, root)
+    if since:
+        since = _validate_since(since)
 
     # ── --path: archive helper mode ───────────────────────────────────
     if path:
@@ -1353,7 +1395,7 @@ def logs(
             try:
                 _run_on_host(
                     env,
-                    f"systemctl start bay-logarchive@{service}.timer",
+                    f"systemctl start {_shell_arg(f'bay-logarchive@{service}.timer')}",
                     bay_dir=bay_dir,
                     capture=True,
                     limit=limit,
@@ -1384,7 +1426,7 @@ def logs(
         parts.extend(["--since", since])
     parts.append(service)
 
-    cmd = " ".join(parts)
+    cmd = " ".join(_shell_arg(p) for p in parts)
 
     _run_on_host(
         env,
@@ -1457,7 +1499,7 @@ def restart(
     parts = ["docker", "restart"]
     parts.extend(services)
 
-    cmd = " ".join(parts)
+    cmd = " ".join(_shell_arg(p) for p in parts)
 
     _run_on_host(
         env,
@@ -1511,7 +1553,7 @@ def admin_shell(
         )
         typer.confirm("Continue?", abort=True)
 
-    cmd = ["ssh", f"{admin_user}@{target_ip}"]
+    cmd = ["ssh", "--", f"{admin_user}@{target_ip}"]
     import os
     env_override = dict(os.environ)
     env_override["DEVOPS_SSH_USER"] = admin_user

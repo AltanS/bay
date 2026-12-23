@@ -9,12 +9,14 @@ from __future__ import annotations
 import json
 import os
 import sys
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 
 from bay_cli import console
+from bay_cli.errors import BayError
 
 v3_app = typer.Typer(
     name="v3",
@@ -747,12 +749,134 @@ def preview_down(
 # ── bay mcp ─────────────────────────────────────────────────────────────────
 
 
+class McpModeOption(StrEnum):
+    """The choices of ``bay mcp --mode``. The same names as ``bay_cli.mcp.config.McpMode``."""
+
+    knowledge = "knowledge"
+    read_only = "read-only"
+    deploy = "deploy"
+
+
+def _named_fleet(ctx: typer.Context, fleet: Path | None) -> Path | None:
+    """``--fleet`` as the operator wrote it, after ``mcp`` or before it."""
+    if fleet is not None:
+        return fleet
+    root_fleet = getattr(ctx.find_root().obj, "fleet", None)
+    return root_fleet if isinstance(root_fleet, Path) else None
+
+
 def mcp_cmd(
     ctx: typer.Context,
-    fleet: _FleetOpt = None,
+    harness: Annotated[
+        str | None,
+        typer.Argument(
+            help=(
+                "Only with --print-config: claude, codex, cursor, gemini, opencode, pi, "
+                "windsurf or generic (the default)."
+            ),
+            show_default=False,
+        ),
+    ] = None,
+    fleet: Annotated[
+        Path | None,
+        typer.Option(
+            "--fleet",
+            help=(
+                "Fleet folder or registered name. Locks the server to this fleet. "
+                "Default: BAY_FLEET, else every registered fleet, by name."
+            ),
+        ),
+    ] = None,
+    mode: Annotated[
+        McpModeOption,
+        typer.Option(
+            "--mode",
+            help=(
+                "knowledge: skill and docs. read-only: adds plans, status and logs. "
+                "deploy: adds the tools that change boxes."
+            ),
+        ),
+    ] = McpModeOption.read_only,
+    log_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--log-file",
+            help="Keep the server's own output in this file (mode 0600). Default: discard it.",
+        ),
+    ] = None,
+    print_config: Annotated[
+        bool,
+        typer.Option(
+            "--print-config",
+            help="Print the config snippet for HARNESS and exit.",
+        ),
+    ] = False,
 ) -> None:
-    """Start the native Bay v3 Model Context Protocol (MCP) JSON-RPC 2.0 stdio server."""
-    from bay_cli.v3_mcp import serve_mcp_stdio
+    """Start the Bay Model Context Protocol (MCP) server on stdio, read-only by default.
 
-    fleet_dir = _resolve_fleet_dir(ctx, fleet)
-    serve_mcp_stdio(fleet_dir=fleet_dir)
+    An MCP client starts this command; a person only needs --print-config, which
+    prints what to put into the client's settings:
+
+        bay mcp --print-config claude
+    """
+    named = _named_fleet(ctx, fleet)
+    if print_config:
+        _print_mcp_config(harness or "generic", named, mode)
+        return
+    if harness is not None:
+        raise typer.BadParameter("HARNESS goes with --print-config", param_hint="HARNESS")
+
+    try:
+        _serve_mcp(named or os.environ.get("BAY_FLEET"), mode, log_file)
+    except BayError as exc:
+        # Bay reports errors on stdout, and here that is the protocol pipe.
+        typer.echo(f"bay mcp: {exc}" + (f"\nHint: {exc.hint}" if exc.hint else ""), err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+
+
+def _serve_mcp(pinned: Path | str | None, mode: McpModeOption, log_file: Path | None) -> None:
+    import logging
+
+    from bay_cli.mcp.config import McpConfig, capture_runtime_env_secrets, resolve_startup_fleet
+    from bay_cli.mcp.server import serve_mcp_stdio
+    from bay_cli.mcp.transport import StdioIsolation
+
+    startup = resolve_startup_fleet(pinned) if pinned else None
+    config = McpConfig(
+        mode=mode.value,
+        startup_fleet_dir=startup.path if startup else None,
+        startup_fleet_name=startup.name if startup else None,
+        log_file=log_file,
+        extra_secrets=capture_runtime_env_secrets(),
+    )
+    try:
+        with StdioIsolation(log_file=log_file) as stdio:
+            logging.basicConfig(stream=stdio.log_stream, level=logging.INFO)
+            finished = serve_mcp_stdio(config, stdin=stdio.proto_in, stdout=stdio.proto_out)
+    except KeyboardInterrupt:
+        os._exit(130)
+    if not finished:
+        # A tool ignored its cancel. A normal exit would wait for its thread.
+        os._exit(0)
+
+
+def _print_mcp_config(harness: str, fleet: Path | None, mode: McpModeOption) -> None:
+    """The snippet on stdout, where to put it on stderr."""
+    from bay_cli.mcp.config import registered_fleets
+    from bay_cli.mcp.server import CLIENT_FORMATS, render_client_config
+
+    if harness not in CLIENT_FORMATS:
+        raise typer.BadParameter(
+            f"unknown client {harness!r}; choose one of {', '.join(CLIENT_FORMATS)}",
+            param_hint="HARNESS",
+        )
+    fleet_arg = None
+    if fleet is not None:
+        # A client starts the server in its own folder, so a relative path would break.
+        registered = str(fleet) in registered_fleets()
+        fleet_arg = str(fleet) if registered else str(fleet.expanduser().resolve())
+    typer.echo(render_client_config(harness, fleet=fleet_arg, mode=mode.value), nl=False)
+    client = CLIENT_FORMATS[harness]
+    typer.echo(f"# {client.label}: put this in {client.path}", err=True)
+    if client.note:
+        typer.echo(f"# {client.note}", err=True)

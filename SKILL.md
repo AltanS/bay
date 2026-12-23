@@ -230,7 +230,7 @@ to reproduce it. The flags that change what a command *means*:
 ### Bay v3
 
 - `bay dev` — Render (and optionally write) a local-to-prod docker compose dev twin from bay.toml.
-- `bay mcp` — Start the native Bay v3 Model Context Protocol (MCP) JSON-RPC 2.0 stdio server.
+- `bay mcp [harness]` — Start the Bay Model Context Protocol (MCP) server on stdio, read-only by default.
 - `bay migrate` — Zero-downtime, reversible v2-to-v3 server migration workflow.
 - `bay migrate cutover <box_name>` — Apply signed manifest via bayd, verify v2 receipt, and switch box engine to bayd.
 - `bay migrate preflight` — Verify fleet readiness and classify boxes into v2 (ansible) vs v3 (bayd).

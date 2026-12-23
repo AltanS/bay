@@ -395,6 +395,19 @@ class SdkDockerClient:
             local_image_id=self._local_image_id((ctr.attrs.get("Config") or {}).get("Image"), {}),
         )
 
+    def logs(self, name: str, *, tail: int = 200) -> str:
+        # NotFound propagates on purpose: bayd's /v1/logs route turns it into a
+        # 404, and forensics catches it. An "" here would read as "no output".
+        raw = self._c.containers.get(name).logs(tail=tail)
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+    def inspect_raw(self, name: str) -> dict[str, Any]:
+        try:
+            ctr = self._c.containers.get(name)
+        except docker.errors.NotFound:
+            return {}
+        return dict(ctr.attrs)
+
     def pull(self, image: str) -> None:
         # present-aware: only contact the registry when the image is absent
         try:

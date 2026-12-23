@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shlex
 import ssl
 import subprocess
@@ -461,6 +462,38 @@ _REMOTE_RECONCILE_SHIM = (
     "raise SystemExit(rc)"
 )
 
+# Constant source: the env name arrives as ``sys.argv[1]`` and is never part of
+# the code. Keep it that way, this runs on the box as root.
+_REMOTE_RECEIPT_SHIM = (
+    "import json, pathlib, sys; "
+    "p = pathlib.Path('/var/lib/bay/receipts') / (sys.argv[1] + '.json'); "
+    "print(p.read_text() if p.is_file() else json.dumps({'ok': True, 'receipt': None}))"
+)
+
+# Neither pattern lets a value start with "-", so ssh cannot read it as an option.
+_SAFE_SSH_USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
+# Hostname, ssh_config alias, IPv4, or IPv6 (optionally bracketed / with a zone).
+_SAFE_SSH_HOST_RE = re.compile(r"[A-Za-z0-9_:\[][A-Za-z0-9._:%\[\]-]{0,254}")
+
+
+def _validate_ssh_target(user: str, host: str) -> None:
+    """Refuse an SSH user or host that could change what ``ssh`` runs (fail-closed)."""
+    if not isinstance(user, str) or not _SAFE_SSH_USER_RE.fullmatch(user):
+        raise BayError(
+            f"invalid ssh_user {user!r}",
+            code=ErrorCode.VALIDATION_ERROR,
+            field="ssh_user",
+            hint="Use a plain Unix account name: letters, digits, '.', '_' or '-', "
+            "and no leading '-'.",
+        )
+    if not isinstance(host, str) or not _SAFE_SSH_HOST_RE.fullmatch(host):
+        raise BayError(
+            f"invalid SSH host {host!r}",
+            code=ErrorCode.VALIDATION_ERROR,
+            field="ssh_host",
+            hint="Use a hostname, an ssh_config alias or an IP address.",
+        )
+
 
 @dataclass
 class SshBridgeClient:
@@ -477,6 +510,9 @@ class SshBridgeClient:
     timeout: float = 120.0
     runner: SubprocessRunner | None = None
 
+    def __post_init__(self) -> None:
+        _validate_ssh_target(self.user, self.host)
+
     def _resolved_control_path(self) -> str:
         if self.control_path:
             return self.control_path
@@ -485,6 +521,8 @@ class SshBridgeClient:
 
     def build_ssh_argv(self, remote_cmd: str) -> list[str]:
         """Build a multiplexed ``ssh -o ControlMaster=auto`` command argv."""
+        # Checked again here because the dataclass fields are mutable.
+        _validate_ssh_target(self.user, self.host)
         argv = [
             "ssh",
             "-o",
@@ -504,8 +542,8 @@ class SshBridgeClient:
         ]
         if self.identity_file:
             argv.extend(["-i", self.identity_file])
-        argv.append(f"{self.user}@{self.host}")
-        argv.append(remote_cmd)
+        # "--" ends option parsing, so the destination is never read as an option.
+        argv.extend(["--", f"{self.user}@{self.host}", remote_cmd])
         return argv
 
     def _run(self, remote_cmd: str, *, stdin_data: str = "") -> subprocess.CompletedProcess[str]:
@@ -599,12 +637,19 @@ class SshBridgeClient:
     def status(self, *, env: str | None = None) -> dict[str, Any]:
         """Read the latest v2/v3 deploy receipt over SSH."""
         target_env = env or "prod"
-        remote_script = (
-            "import json, pathlib, sys; "
-            f"p = pathlib.Path('/var/lib/bay/receipts/{target_env}.json'); "
-            "print(p.read_text() if p.is_file() else json.dumps({'ok': True, 'receipt': None}))"
+        # The env names one file in the receipts directory. A separator would
+        # leave that directory, and NUL cannot travel in an argv.
+        if "/" in target_env or "\0" in target_env:
+            raise BayError(
+                f"invalid env {target_env!r}",
+                code=ErrorCode.VALIDATION_ERROR,
+                field="env",
+                hint="Use the environment name, for example 'prod'.",
+            )
+        proc = self._run(
+            f"{shlex.quote(self.python_bin)} -c {shlex.quote(_REMOTE_RECEIPT_SHIM)} "
+            f"{shlex.quote(target_env)}"
         )
-        proc = self._run(f"{shlex.quote(self.python_bin)} -c {shlex.quote(remote_script)}")
         receipt: dict[str, Any] | None = None
         if proc.returncode == 0 and (proc.stdout or "").strip():
             try:

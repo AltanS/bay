@@ -7,7 +7,7 @@ FakeDockerClient with no daemon, and the real SDK-backed implementation
 """
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from .models import ContainerSpec, ContainerState
 
@@ -67,5 +67,31 @@ class DockerClient(Protocol):
         image ENTRYPOINT and is passed as its arguments
         (``models.release_command_kwargs``). Returns ``(exit code, last log
         lines)``; the exit code is None when the run passed ``timeout`` seconds.
+        """
+        ...
+
+
+@runtime_checkable
+class DiagnosticDockerClient(DockerClient, Protocol):
+    """A DockerClient that can also read container logs and raw inspect data.
+
+    Kept apart from ``DockerClient`` because the reconciler never needs these
+    reads: bayd's log route and crash forensics look them up as optional hooks,
+    so a client without them still satisfies ``DockerClient``.
+    """
+
+    def logs(self, name: str, *, tail: int = 200) -> str:
+        """Return the last ``tail`` lines of stdout and stderr, unscrubbed.
+
+        Raises when the container does not exist, so a caller can tell a
+        missing container from one that logged nothing.
+        """
+        ...
+
+    def inspect_raw(self, name: str) -> dict[str, Any]:
+        """Return the docker inspect attrs of ``name``, or ``{}`` when it is absent.
+
+        The attrs hold the container's environment, secrets included. Never
+        log them or return them to a caller whole.
         """
         ...
