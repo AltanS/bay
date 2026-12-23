@@ -11,6 +11,7 @@ needing manual action is called out under **Upgrade notes**. Entries for
 ## [Unreleased]
 
 ### Added
+- **A new Bay website and glossary (`website/`, `docs/glossary.md`, `scripts/build_docs_site.py`).** Adds the landing page, `/how-it-works/`, `/compare/`, `/docs/`, `/glossary/` (feeding `bay://glossary` in `bay mcp`), 50 custom icons, three animated architecture graphics, light/dark themes, and build-time link/asset checks while keeping `llms.txt`, `llms-full.txt`, raw markdown, and JSON Schema publishing; `.github/workflows/docs.yml` reads the Pages URL via `actions/configure-pages`.
 - **A new MCP server behind `bay mcp` (`src/bay_cli/mcp/`), with no new dependency.** It speaks protocol versions `2025-11-25`, `2025-06-18` and `2024-11-05`, and has three modes: `--mode knowledge`, `read-only` (default) and `deploy`. See [`docs/install.md`](docs/install.md#the-mcp-server).
 - **Skill and docs over MCP, with or without a fleet.** `bay://` resources (skill, docs, glossary, JSON Schemas, alert registry), the Skills extension (`skill://bay/`, `skills/list`, `skills/get`), ranked (BM25) doc search and three static prompts (`bay_deploy`, `bay_debug`, `bay_author_toml`). The glossary comes from `docs/glossary.md`, else from `docs/README.md`.
 - **15 tools.** `knowledge`: `bay_context`, `bay_docs_search`, `bay_docs_read`, `bay_check`. `read-only` adds `bay_status`, `bay_plan`, `bay_v3_plan`, `bay_logs`, `bay_forensics`, `bay_op_status`. `deploy` adds `bay_up`, `bay_rollback`, `bay_deploy`, `bay_restart`, `bay_op_cancel`.
