@@ -17,5 +17,6 @@ network:
           scope: link
         - to: default
           via: "{{ netplan_gateway }}"
+          on-link: true
       nameservers:
         addresses: {{ netplan_dns_servers | to_yaml | trim }}

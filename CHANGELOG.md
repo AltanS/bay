@@ -8,6 +8,15 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [3.5.1] - 2026-12-24
+
+### Fixed
+- **Netplan `/32` default route race (`roles/netplan/templates/51-static.yaml.j2`).** Added `on-link: true` (`GatewayOnLink=true`) to the `default` route so `systemd-networkd` no longer races installing `0.0.0.0/0` against the `/32` link route and failing with `Nexthop has invalid gateway. Network is unreachable` (`eth0: routable (failed)` and dropped IPv4 default routing) on `netplan apply` or reboot.
+- **CI test isolation (`tests/test_first_image_role.py`).** Pass `ANSIBLE_COLLECTIONS_PATH` pointing at `vendor/collections` inside `World.run()` so `community.docker.docker_login` resolves under the isolated temporary `HOME`.
+
+### Upgrade notes
+- **Hosts with `netplan_enabled: true`:** run `bay provision <env> --tags netplan` so `/etc/netplan/51-static.yaml` picks up `on-link: true` and `systemd-networkd` marks `eth0` `routable (configured)`.
+
 ## [3.5.0] - 2026-12-23
 
 ### Added

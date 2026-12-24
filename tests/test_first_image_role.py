@@ -315,6 +315,7 @@ class World:
             "BAYSCRATCH_DOCKER_LOG": str(self.log),
             "ANSIBLE_CONFIG": str(self.tmp / "ansible.cfg"),
             "ANSIBLE_ROLES_PATH": str(ROOT / "roles"),
+            "ANSIBLE_COLLECTIONS_PATH": str(ROOT / "vendor" / "collections"),
             "ANSIBLE_FILTER_PLUGINS": str(ROOT / "filter_plugins"),
             "ANSIBLE_NOCOLOR": "1",
             "ANSIBLE_FORCE_COLOR": "0",
