@@ -1,9 +1,0 @@
-plan e4a7710c5b2f  shop production -> box eu-1 (production)
-  WANTED  4f2c91e7ab03
-  PINNED  a81d03b65c2e
-  RUNNING receipt e09b5d7712ca
-
-  STEP  FROM     RISK  ACTION  PROJECT  WHAT            WHY
-  s1    compile  safe  update  shop     container shop  changed: environment
-blocked: secret SHOP_STRIPE_KEY is missing in the fleet for production (used by shop)
-verdict: blocked (exit 20); fix the blockers above

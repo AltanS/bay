@@ -1,9 +1,0 @@
-plan 7c1e90b2d4fa  shop production -> box eu-1 (production)
-  WANTED  4f2c91e7ab03
-  PINNED  a81d03b65c2e
-  RUNNING receipt e09b5d7712ca
-
-  STEP  FROM     RISK  ACTION  PROJECT  WHAT            WHY
-  s1    compile  safe  update  shop     container shop  changed: environment
-  s2    box      safe  update  shop     image shop      the box runs code a81d03b65c2e; bay up deploys 4f2c91e7ab03 (track = "pin")
-verdict: auto (exit 0); bay up may apply it

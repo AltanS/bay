@@ -214,7 +214,7 @@ Adds per-operator multi-signer support (`authorized_signers`) for Bay v3 so each
 
 ### Upgrade notes
 - Fully backward-compatible with `v3.0.0` single-key `bayd` installations.
-- To enroll a second workstation (e.g. `minibuch`), generate its key locally on that host, register its public key via `bay v3 keys add-signer minibuch --pub <b64>`, and redeploy `--tags bayd` (zero container restarts).
+- To enroll a second workstation (e.g. `workstation-2`), generate its key locally on that host, register its public key via `bay v3 keys add-signer workstation-2 --pub <b64>`, and redeploy `--tags bayd` (zero container restarts).
 
 ## [3.0.0] - 2026-12-07
 

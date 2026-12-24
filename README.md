@@ -9,7 +9,7 @@ Hardened Docker fleet management combining **Ansible host provisioning** with **
 - **Hardened out of the box:** Traefik (host networking), self-hosted Headscale with automatic split-DNS, `nftables` + CrowdSec IDS/IPS, encrypted restic backups with automated scratch restore testing, and fail-open alerting.
 - **Agent-native:** Built-in `bay mcp` (stdio MCP server: skill and docs over MCP, read-only by default, plan-gated deploy tools with `--mode deploy`, client setup with `bay mcp --print-config`), `bay skill install` (`SKILL.md` for Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Pi, Windsurf, and `~/.agents`), JSON Schemas and `llms-full.txt` published on the docs site (`schemas/latest/`), and `--json` output across inspection and deploy commands (see [docs/reference-v3.md](docs/reference-v3.md)).
 
-**Docs site:** [https://altans.github.io/bay/](https://altans.github.io/bay/) · **Local index:** [docs/README.md](docs/README.md)
+**Documentation:** [docs/README.md](docs/README.md) · **Glossary:** [docs/glossary.md](docs/glossary.md)
 
 ## Architecture
 
