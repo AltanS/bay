@@ -8,6 +8,14 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [3.5.3] - 2026-12-24
+
+### Changed
+- **Public website links (`README.md`, `docs/README.md`, `scripts/leak-scan.sh`).** Linked `README.md` and `docs/README.md` directly to the new docs website at `https://bay.sprqvntrs.com`, and allowlisted that exact host in `scripts/leak-scan.sh` (with regression tests ensuring subdomains and the apex remain blocked).
+
+### Upgrade notes
+- No host or fleet action required.
+
 ## [3.5.2] - 2026-12-24
 
 ### Removed

@@ -212,9 +212,13 @@ pattern=$(IFS='|'; echo "${TERMS[*]}")
 # — it is the clone URL every adopter needs — but a bare `SPRQVNTRS` or a
 # bare account name ANYWHERE ELSE still fails, which is the point.
 REPO_SLUG_RE='(github\.com[:/])?(SPRQVNTRS|AltanS)/(argo|bay)(\.git)?|altans\.github\.io/bay'  # kept-argo: old slug still a leak vector
+# The public Bay docs website lives at exact host `bay.sprqvntrs.com`. Strip ONLY that
+# exact host (never a subdomain like `eu.bay.sprqvntrs.com`, never a bare org name).
+DOCS_HOST_RE='(^|[^a-zA-Z0-9.-])bay\.sprqvntrs\.com($|[^a-zA-Z0-9.-])'
 hits=$(ggrep -IinE "$pattern" -- "${EXCLUDES[@]}" \
         | strip_ref \
         | sed -E "s#${REPO_SLUG_RE}##g" \
+        | sed -E "s#${DOCS_HOST_RE}#\1\2#Ig" \
         | grep -iE "$pattern" \
         | grep -vE '^LICENSE:[0-9]+:\s*(Copyright \(c\)|Licensor:|The Licensed Work is)')
 if [ -n "$hits" ]; then
@@ -536,6 +540,7 @@ bad_hosts=$( { ggrep -IihoE "\\b[a-z0-9][a-z0-9-]*(\\.[a-z0-9-]+)*\\.(${APEX_TLD
               ggrep -IihoE "\\b[a-z0-9][a-z0-9-]*(\\.[a-z0-9-]+)+\\.(${CHAIN_TLDS})\\b" \
                 -- "${NO_LOCK[@]}"; } \
               | tr 'A-Z' 'a-z' \
+              | grep -vFx 'bay.sprqvntrs.com' \
               | sed -E "s/.*\\.([a-z0-9-]+\\.(${APEX_TLDS}|${CHAIN_TLDS}))\$/\\1/" \
               | sort -u | grep -vE "^($ALLOWED_DOMAINS)$" || true)
 

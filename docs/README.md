@@ -2,7 +2,7 @@
 
 Bay is an infrastructure framework and **v3 signed host control plane** (`bayd`) for running hardened Docker fleets across one or many Linux servers.
 
-> New here? Start with **[install.md](install.md)** and **[onboarding.md](onboarding.md)**, or read **[architecture.md](architecture.md)** to see how Bay v3 works. Release notes live in [CHANGELOG.md on GitHub](https://github.com/AltanS/bay/blob/main/CHANGELOG.md).
+> New here? Browse the published site at **[bay.sprqvntrs.com](https://bay.sprqvntrs.com)**, start with **[install.md](install.md)** and **[onboarding.md](onboarding.md)**, or read **[architecture.md](architecture.md)** to see how Bay v3 works. Release notes live in [CHANGELOG.md on GitHub](https://github.com/AltanS/bay/blob/main/CHANGELOG.md).
 
 ## Start Here
 

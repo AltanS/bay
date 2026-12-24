@@ -303,3 +303,28 @@ def test_pem_fixture_does_not_shield_another_pem_banner(scratch):
     _plant(scratch, "planted.py", f'a = ["{HISTORIC_PEM_FIXTURE}", "{other}"]\n')
     result = _scan(scratch)
     assert result.returncode != 0, result.stdout + result.stderr
+
+
+def test_public_docs_host_is_allowlisted(scratch):
+    """Exact host bay.sprqvntrs.com is allowed in README and docs."""
+    org_apex = "sprq" + "vntrs" + "." + "com"
+    _plant(scratch, "README.md", f"Docs: https://bay.{org_apex}/docs/onboarding\n")
+    result = _scan(scratch)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "eu.bay.",
+        "deploy.infra.bay.",
+        "",
+        "other.",
+    ],
+)
+def test_public_docs_host_does_not_shield_subdomains_or_apex(scratch, prefix):
+    """Allowlisting the public docs host must never hide infra subdomains or apex."""
+    org_apex = "sprq" + "vntrs" + "." + "com"
+    _plant(scratch, "README.md", f"Host: https://{prefix}{org_apex}/\n")
+    result = _scan(scratch)
+    assert result.returncode != 0, result.stdout + result.stderr
