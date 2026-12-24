@@ -8,6 +8,17 @@ needing manual action is called out under **Upgrade notes**. Entries for
 1.x and older describe the earlier model: a clone of Bay in `.bay/` and a
 `bin/bay` wrapper, which 2.0 removes.
 
+## [3.5.2] - 2026-12-24
+
+### Removed
+- **Retired the in-repo GitHub Pages site (`website/`, `scripts/build_docs_site.py`, `tests/test_docs_site.py`, `.github/workflows/docs.yml`).** The standalone docs site is now hosted outside this repository; all Markdown docs, `docs/glossary.md`, `SKILL.md`, and `schemas/` remain in-repo for `bay mcp`, `bay skill`, and downstream docs builds.
+
+### Fixed
+- **Changelog hygiene (`CHANGELOG.md`, `scripts/leak-scan.sh`).** Replaced an example workstation hostname in the `v3.1.0` upgrade note with `workstation-2`, updated `README.md` to point to `docs/README.md` and `docs/glossary.md`, and removed the retired `website/` entries from the leak-scan domain allowlist.
+
+### Upgrade notes
+- No host or fleet action required.
+
 ## [3.5.1] - 2026-12-24
 
 ### Fixed
